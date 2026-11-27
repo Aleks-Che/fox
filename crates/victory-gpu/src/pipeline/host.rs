@@ -1052,7 +1052,14 @@ fn root_signature(
     unsafe {
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
-        if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
+        let serialized = if let Ok(cfg) =
+            windows::core::Interface::cast::<ID3D12DeviceConfiguration>(device)
+        {
+            cfg.SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error))
+        } else {
+            D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error))
+        };
+        if let Err(e) = serialized {
             if let Some(error) = error {
                 let text = std::slice::from_raw_parts(
                     error.GetBufferPointer().cast::<u8>(),
@@ -1224,6 +1231,10 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
+        if !host.shader_model_6_6() {
+            eprintln!("no host SM 6.6 support (run `cargo xtask agility` on Windows 10); skipped");
+            return;
+        }
         if !host.depth_bounds() {
             eprintln!("no host depth bounds support; skipped");
             return;

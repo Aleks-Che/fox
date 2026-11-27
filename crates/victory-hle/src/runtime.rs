@@ -229,6 +229,28 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
+#[cfg(windows)]
+fn disable_power_throttling(control_mask: u32) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: control_mask,
+        StateMask: 0,
+    };
+    // SAFETY: plain process setting; `state` outlives the call.
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        ) != 0
+    }
+}
+
 /// Gives the process the console's millisecond timers. Titles pace
 /// themselves with short waits (the title's audio mixer sleeps
 /// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
@@ -239,33 +261,23 @@ pub fn title() -> Title {
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
     };
+    // Split into two calls: `IGNORE_TIMER_RESOLUTION` was added in Windows 11,
+    // so combining both flags in one `SetProcessInformation` call fails with
+    // `ERROR_INVALID_PARAMETER` on Windows 10 and leaves `EXECUTION_SPEED` unset.
+    let _ = disable_power_throttling(PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
     // Also: the system does not run this process at reduced speed (its
     // "efficiency mode": lower clock, the slow cores of a hybrid processor)
     // when its window is not the one in front, as while its owner works in
     // another window or streams. The console has eight cores alike and no
     // such mode. `VICTORY_EFFICIENCY_MODE=1` leaves the system its choice.
-    let execution = if std::env::var_os("VICTORY_EFFICIENCY_MODE").is_some_and(|v| v == "1") {
-        0
-    } else {
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED
-    };
-    let keep = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION | execution,
-        StateMask: 0,
-    };
-    // SAFETY: plain process settings; `keep` outlives the call.
+    if !std::env::var_os("VICTORY_EFFICIENCY_MODE").is_some_and(|v| v == "1") {
+        let _ = disable_power_throttling(PROCESS_POWER_THROTTLING_EXECUTION_SPEED);
+    }
+    // SAFETY: plain process timer resolution request.
     unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
-        );
         timeBeginPeriod(1);
     }
     ahead_of_other_programs();
@@ -327,5 +339,14 @@ mod tests {
         assert_eq!(t.id, 0x639A_A8DD);
         assert_eq!(t.store_id, "9&C");
         assert_eq!(t.storage_bytes, 1024 << 20);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn execution_speed_power_throttling_call_succeeds_on_windows_10_plus() {
+        use windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        assert!(disable_power_throttling(
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        ));
     }
 }
