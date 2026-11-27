@@ -18,6 +18,12 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+// Plain release builds use mimalloc directly; diagnostics builds wrap mimalloc
+// inside `victory_gpu::copystat::Counting` as the single global allocator.
+#[cfg(not(all(windows, feature = "diagnostics")))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(
     name = "victory",

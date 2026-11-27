@@ -44,9 +44,11 @@ pub(crate) struct Host {
     submitted: Mutex<u64>,
     event: HANDLE,
     rtvs: ID3D12DescriptorHeap,
+    rtv_start: D3D12_CPU_DESCRIPTOR_HANDLE,
     rtv_size: u32,
     /// A ring of depth views, used as `rtvs`.
     dsvs: ID3D12DescriptorHeap,
+    dsv_start: D3D12_CPU_DESCRIPTOR_HANDLE,
     dsv_size: u32,
     next_dsv: AtomicU32,
     /// With `VICTORY_D3D12_DEBUG` set (diagnostics builds): the debug
@@ -57,6 +59,15 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Cached `QueryVideoMemoryInfo` snapshot `(timestamp_ms, [local_budget,
+    /// local_used, shared_budget, shared_used])` with a short TTL.
+    video_memory_cache: Mutex<Option<(u64, [u64; 4])>>,
+    /// Deduplicated root signatures keyed by their serialized DXBC blob so
+    /// pipelines with identical layouts share one COM object and skip
+    /// redundant `Set*RootSignature` calls.
+    root_signatures: Mutex<std::collections::HashMap<Vec<u8>, ID3D12RootSignature>>,
+    /// Cached `D3D12_FEATURE_D3D12_OPTIONS19::AnisoFilterWithPointMipSupported`.
+    aniso_point_mip: OnceLock<bool>,
     /// 1-descriptor shader-visible fallback heaps bound when a command list
     /// omits a view or sampler heap while using directly-indexed root signatures.
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
@@ -956,6 +967,7 @@ fn create() -> windows::core::Result<Host> {
                 NumDescriptors: RTV_RING,
                 ..Default::default()
             })?;
+        let rtv_start = rtvs.GetCPUDescriptorHandleForHeapStart();
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let dsvs: ID3D12DescriptorHeap =
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -963,6 +975,7 @@ fn create() -> windows::core::Result<Host> {
                 NumDescriptors: RTV_RING,
                 ..Default::default()
             })?;
+        let dsv_start = dsvs.GetCPUDescriptorHandleForHeapStart();
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
@@ -975,14 +988,19 @@ fn create() -> windows::core::Result<Host> {
             submitted: Mutex::new(0),
             event,
             rtvs,
+            rtv_start,
             rtv_size,
             dsvs,
+            dsv_start,
             dsv_size,
             next_dsv: AtomicU32::new(0),
             messages,
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
+            video_memory_cache: Mutex::new(None),
+            root_signatures: Mutex::default(),
+            aniso_point_mip: OnceLock::new(),
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
             texture_readbacks: ReadbackPool::new(),
@@ -1157,6 +1175,11 @@ const BATCHES: u32 = 8;
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// Cached newer list interfaces (avoids per-call `QueryInterface` on
+    /// `OMSetDepthBounds`, `WriteBufferImmediate`, `DispatchMesh`).
+    pub(crate) list1: Option<ID3D12GraphicsCommandList1>,
+    list2: Option<ID3D12GraphicsCommandList2>,
+    pub(crate) list6: Option<ID3D12GraphicsCommandList6>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -4255,7 +4278,6 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
-    card_steps::log(frames);
     crate::port::log(frames);
     crate::port_cbv::log(frames);
     crate::watch::port_guard_line(frames);
@@ -4701,9 +4723,15 @@ impl Host {
                     ),
                 );
             }
+            let list1 = list.cast::<ID3D12GraphicsCommandList1>().ok();
+            let list2 = list.cast::<ID3D12GraphicsCommandList2>().ok();
+            let list6 = list.cast::<ID3D12GraphicsCommandList6>().ok();
             Ok(HostList {
                 allocator,
                 list,
+                list1,
+                list2,
+                list6,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -5888,6 +5916,49 @@ impl Host {
         number
     }
 
+    /// Lightweight async flight for a pure Present copy/compose list: submits
+    /// directly onto the direct queue and registers a fence-only flight so
+    /// `Present` never pays for full title-submission prep (`card_steps`,
+    /// `ask_once`, `victory-heap-sync`, `card_before`, or 1.5 s `sweep` stalls).
+    fn execute_present(&self, list: &HostList) -> u64 {
+        late_threads();
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let number = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        *submitted += 1;
+        let target_fence = *submitted;
+        let cmd: ID3D12CommandList = list.list.cast().expect("graphics list is a command list");
+        // SAFETY: `list` is a closed host command list; `self.fence` is ours.
+        let signalled = unsafe {
+            self.queue.ExecuteCommandLists(&[Some(cmd)]);
+            self.queue.Signal(&self.fence, target_fence)
+        };
+        awake::sent(&self.device);
+        if let Err(e) = signalled {
+            fail(format_args!("a present submission could not be followed by a signal ({e})"));
+        }
+        {
+            let mut line = line();
+            let Line { line: items, lists: flying, target, .. } = &mut *line;
+            *flying += 1;
+            *target = target_fence;
+            items.push(Late::Run(Flight {
+                number,
+                fence: target_fence,
+                lists: Vec::new(),
+                order: Vec::new(),
+                card: None,
+                back: Vec::new(),
+                own: None,
+                texture_back_ranges: Vec::new(),
+            }));
+        }
+        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        LINE_MOVED.notify_one();
+        RELAY_MOVED.notify_one();
+        drop(submitted);
+        number
+    }
+
     /// Waits for the card to run every flight in the air ([`late`]) and
     /// does what they left to do, as [`Host::execute`] does for one
     /// submission after its wait: the pieces their shaders wrote in copies
@@ -6711,6 +6782,39 @@ impl Host {
         first_error
     }
 
+    /// Returns a cached root signature for `bytes`, creating one on first use.
+    pub(crate) fn root_signature(&self, bytes: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
+        {
+            let cache = self.root_signatures.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = cache.get(bytes) {
+                return Ok(existing.clone());
+            }
+        }
+        // SAFETY: `bytes` is a freshly serialized D3D12 root signature blob.
+        let created: ID3D12RootSignature = unsafe { self.device.CreateRootSignature(0, bytes)? };
+        let mut cache = self.root_signatures.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(cache.entry(bytes.to_vec()).or_insert(created).clone())
+    }
+
+    /// Whether the host GPU supports anisotropic filtering with point mip
+    /// sampling (`D3D12_FEATURE_D3D12_OPTIONS19`), queried once per device.
+    pub(crate) fn aniso_point_mip_supported(&self) -> bool {
+        *self.aniso_point_mip.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+            // SAFETY: the feature query writes the structure of the given size.
+            // Older runtimes may not recognize OPTIONS19; that means no support.
+            unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS19,
+                    (&raw mut options).cast(),
+                    size_of_val(&options) as u32,
+                )
+            }
+            .is_ok()
+                && options.AnisoFilterWithPointMipSupported.as_bool()
+        })
+    }
+
     /// A host render target view of `resource`, valid until it is recorded.
     pub(crate) fn rtv(
         &self,
@@ -6718,15 +6822,16 @@ impl Host {
         desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         let slot = self.next_rtv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
+        let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.rtv_start.ptr + (slot * self.rtv_size) as usize,
+        };
         // SAFETY: a slot of our heap and a live resource, or none with a
         // description (a typed null view).
         unsafe {
-            let mut handle = self.rtvs.GetCPUDescriptorHandleForHeapStart();
-            handle.ptr += (slot * self.rtv_size) as usize;
             self.device
                 .CreateRenderTargetView(resource, desc.map(|d| d as *const _), handle);
-            handle
         }
+        handle
     }
 
     /// A host depth view of `resource`, valid until it is recorded.
@@ -6736,14 +6841,15 @@ impl Host {
         desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         let slot = self.next_dsv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
+        let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.dsv_start.ptr + (slot * self.dsv_size) as usize,
+        };
         // SAFETY: a slot of our heap and a live resource.
         unsafe {
-            let mut handle = self.dsvs.GetCPUDescriptorHandleForHeapStart();
-            handle.ptr += (slot * self.dsv_size) as usize;
             self.device
                 .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
-            handle
         }
+        handle
     }
 
     /// 1-descriptor shader-visible CBV/SRV/UAV fallback heap for directly-indexed root signatures.
@@ -7752,7 +7858,7 @@ impl HostList {
         if !card_budget() {
             return None;
         }
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+        self.list2.as_ref()?;
         let buffer = host()?.uav_buffer(256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -7762,7 +7868,7 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
+        let Some(list2) = self.list2.as_ref() else {
             return;
         };
         // SAFETY: a live buffer.
@@ -9605,10 +9711,13 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    /// Cached back-buffer handles; cleared before `ResizeBuffers`.
+    buffers: Vec<ID3D12Resource>,
+    allow_tearing: bool,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -10018,10 +10127,17 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            // Release all cached back-buffer references before `ResizeBuffers`.
+            p.buffers.clear();
+            let swap_flags = if p.allow_tearing {
+                DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
+            } else {
+                DXGI_SWAP_CHAIN_FLAG(0)
+            };
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(BUFFERS, width, height, format, swap_flags)
             };
             match resized {
                 Ok(()) => {
@@ -10029,6 +10145,10 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
+                    // SAFETY: the swap chain was just resized to `BUFFERS` buffers.
+                    p.buffers = (0..BUFFERS)
+                        .filter_map(|i| unsafe { p.swap_chain.GetBuffer::<ID3D12Resource>(i).ok() })
+                        .collect();
                     tracing::info!(
                         width,
                         height,
@@ -10058,9 +10178,11 @@ impl Host {
         // SAFETY: our swap chain, list and live source texture(s).
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
-                return None;
-            };
+            let back = p
+                .buffers
+                .get(index as usize)
+                .cloned()
+                .or_else(|| p.swap_chain.GetBuffer::<ID3D12Resource>(index).ok())?;
             // Sent ahead ([`late_free_present`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
@@ -10215,7 +10337,7 @@ impl Host {
             copy.close();
             let flown = match slot {
                 Some(i) => {
-                    let flown = self.execute_own(copy);
+                    let flown = self.execute_present(copy);
                     p.ahead[i].1 = flown;
                     flown
                 }
@@ -10237,7 +10359,12 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let present_flags = if p.allow_tearing {
+                DXGI_PRESENT_ALLOW_TEARING
+            } else {
+                DXGI_PRESENT(0)
+            };
+            let _ = p.swap_chain.Present(0, present_flags);
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
             p.panel.frame(p.meter.line_due());
@@ -10264,6 +10391,16 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let allow_tearing = factory.cast::<IDXGIFactory5>().ok().is_some_and(|f5| {
+                let mut allow = 0u32;
+                f5.CheckFeatureSupport(
+                    DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                    (&raw mut allow).cast(),
+                    size_of_val(&allow) as u32,
+                )
+                .is_ok()
+                    && allow != 0
+            });
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -10275,17 +10412,36 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: if allow_tearing {
+                    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
+                } else {
+                    0
+                },
                 ..Default::default()
             };
             let swap_chain = factory
                 .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
                 .cast::<IDXGISwapChain3>()?;
+            // Keep windowed flip-model active so `DXGI_PRESENT_ALLOW_TEARING` stays legal.
+            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            let buffers: Vec<ID3D12Resource> = (0..BUFFERS)
+                .filter_map(|i| swap_chain.GetBuffer::<ID3D12Resource>(i).ok())
+                .collect();
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, "presenting to a window");
+            tracing::info!(
+                width,
+                height,
+                format = format.0,
+                buffers = BUFFERS,
+                allow_tearing,
+                "presenting to a window"
+            );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                buffers,
+                allow_tearing,
                 width,
                 height,
                 format,
@@ -10352,8 +10508,24 @@ impl Host {
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
     /// PC's memory shared with the card (where the system moves what does
-    /// not fit on the card).
+    /// not fit on the card). Cached for 32 ms so hot allocation/upload loops
+    /// avoid redundant DXGI kernel queries.
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
+        const TTL_MS: u64 = 32;
+        let now = now_ms();
+        {
+            let cache = self.video_memory_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, info)) = *cache
+                && now.saturating_sub(at) < TTL_MS
+            {
+                return Some(info);
+            }
+        }
+        self.video_memory_fresh()
+    }
+
+    /// Uncached `QueryVideoMemoryInfo` query (also refreshes the short-lived cache).
+    pub(crate) fn video_memory_fresh(&self) -> Option<[u64; 4]> {
         let adapter = self.adapter.as_ref()?;
         let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
         let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
@@ -10386,7 +10558,9 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
-        Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        let result = [own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage];
+        *self.video_memory_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((now_ms(), result));
+        Some(result)
     }
 
     /// Both of the system's memory groups for this process, in bytes: for

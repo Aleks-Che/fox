@@ -1279,7 +1279,7 @@ pub(crate) fn tick() {
             };
             let mb = std::env::var("VICTORY_INPLACE_PROBE_MB").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(64usize);
             let took = std::time::Instant::now();
-            let probe = probe(&host.device, &|| host.video_memory(), mb.min(1024));
+            let probe = probe(&host.device, &|| host.video_memory_fresh(), mb.min(1024));
             for line in &probe.lines {
                 tracing::info!("in place probe: {line}");
             }

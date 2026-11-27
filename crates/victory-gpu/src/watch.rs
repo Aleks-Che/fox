@@ -3287,11 +3287,17 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    if len == 0 {
+        return KernelWrite(0, 0);
+    }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
-        open(&g, at, at.saturating_add(len));
-        if len != 0 {
+        if !light() || PROTECTED.any(first, last) {
+            open(&g, at, at.saturating_add(len));
+        }
+        // Avoid allocating when no absent blocks fall in this range (common case).
+        if g.absent.range(first..last).next().is_some() {
             // Nothing known of them stands while they are left alone.
             let absent: Vec<usize> = g.absent.range(first..last).collect();
             for block in absent {
@@ -3300,11 +3306,11 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
                     PUBLISHED.clear(block);
                 }
             }
-            g.kernel.push((first, last));
         }
+        g.kernel.push((first, last));
     }
     crate::descriptor::host::remapped(at, len);
-    KernelWrite(first, if len == 0 { first } else { last })
+    KernelWrite(first, last)
 }
 
 impl Drop for KernelWrite {

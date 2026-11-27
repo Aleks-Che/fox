@@ -208,6 +208,7 @@ fn wide(path: *const u16) -> Wide {
 }
 
 /// Every title path at debug level, with the host path if rewritten.
+#[cfg(feature = "diagnostics")]
 fn trace(path: &[u16], host: Option<&[u16]>) {
     tracing::debug!(
         path = %String::from_utf16_lossy(path),
@@ -215,6 +216,10 @@ fn trace(path: &[u16], host: Option<&[u16]>) {
         "title path"
     );
 }
+
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+fn trace(_path: &[u16], _host: Option<&[u16]>) {}
 
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
 /// drive, as a wide host path.
@@ -228,6 +233,7 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
         [letter, b':', ..] if letter.is_ascii_alphabetic() => {}
         _ => {
+            #[cfg(feature = "diagnostics")]
             tracing::debug!(path = %String::from_utf8_lossy(bytes), "title path");
             return None;
         }

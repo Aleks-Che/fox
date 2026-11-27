@@ -1363,8 +1363,11 @@ extern "system" fn submit(this: QueueRef) {
         return;
     };
     let mut lanes = scheduler.lock();
-    let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
-    tracing::debug!(commands = pending, "dstorage: submit");
+    #[cfg(feature = "diagnostics")]
+    {
+        let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
+        tracing::debug!(commands = pending, "dstorage: submit");
+    }
     lanes.submit(id, false);
     scheduler.work.notify_all();
 }
@@ -1429,6 +1432,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
+    #[cfg(feature = "diagnostics")]
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
