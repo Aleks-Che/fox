@@ -239,6 +239,59 @@ fn screen_budget() -> Duration {
     })
 }
 
+/// Per-frame wait cap for compute pipelines when [`compute_waits`] is on
+/// (`VICTORY_COMPUTE_WAIT_MS`, default 12 s; `unlimited`: no cap). Stays below
+/// the title's 30 s hang watchdog on cold caches (e.g. first-run RT shaders)
+/// while still waiting for normal multi-second one-time compute dispatches.
+fn compute_budget() -> Option<Duration> {
+    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
+    *BUDGET.get_or_init(|| parse_compute_budget(std::env::var("VICTORY_COMPUTE_WAIT_MS").ok().as_deref()))
+}
+
+fn parse_compute_budget(value: Option<&str>) -> Option<Duration> {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("unlimited") => None,
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .map(Duration::from_millis)
+            .or(Some(Duration::from_millis(12_000))),
+        None => Some(Duration::from_millis(12_000)),
+    }
+}
+
+/// Non-blocking compilation state of a [`Pending`] pipeline.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum State {
+    Pending,
+    Ready,
+    Failed,
+}
+
+/// Inspects `p` without blocking.
+pub(crate) fn probe(p: &Pending) -> State {
+    if p.left_out.is_some() {
+        return State::Failed;
+    }
+    match p.made.get() {
+        None => State::Pending,
+        Some(Some(_)) => State::Ready,
+        Some(None) => State::Failed,
+    }
+}
+
+/// Queues `p` for high-priority background compilation and notes it for the
+/// next launch's early list, without waiting.
+pub(crate) fn request(p: &Arc<Pending>) {
+    if p.left_out.is_some() || p.made.get().is_some() {
+        return;
+    }
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+    }
+    start(p, REQUESTED);
+}
+
 /// Whether passes over the screen go before the others.
 fn screens_first() -> bool {
     !screen_budget().is_zero()
@@ -267,12 +320,20 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let age_at_request = p.made.get().is_none().then(|| p.created_at.elapsed().as_millis() as u64);
     if age_at_request.is_some() {
         start(p, REQUESTED);
-        if p.required_initialization || (p.graphics.is_none() && compute_waits()) {
+        if p.required_initialization {
             // OnceLock waits for a worker already compiling this pipeline,
             // or compiles it here if workers have not taken it yet. The
-            // ordinary shared frame budget cannot discard a one-time write
-            // or a compute dispatch.
+            // ordinary shared frame budget cannot discard a required one-time
+            // initialization write.
             p.make();
+        } else if p.graphics.is_none() && compute_waits() {
+            if p.shaders.is_empty() {
+                p.make();
+            } else if let Some(budget) = compute_budget() {
+                wait_with(p, crate::frame::current(), WaitKind::Compute(budget));
+            } else {
+                p.make();
+            }
         } else {
             wait(p, crate::frame::current());
         }
@@ -353,17 +414,36 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+#[derive(Clone, Copy)]
+enum WaitKind {
+    Draw,
+    Screen,
+    Compute(Duration),
+}
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
-    let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let kind = if p.screen && screens_first() {
+        WaitKind::Screen
+    } else {
+        WaitKind::Draw
+    };
+    wait_with(p, frame, kind);
+}
+
+fn wait_with(p: &Pending, frame: u64, kind: WaitKind) {
+    let (slot, budget, screen) = match kind {
+        WaitKind::Draw => (0, wait_budget(), false),
+        WaitKind::Screen => (1, screen_budget(), true),
+        WaitKind::Compute(budget) => (2, budget, false),
+    };
     if budget.is_zero() {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
-    let spent_of = &SPENT[usize::from(screen)];
+    // taken by a thread waiting now): draws, passes over the screen, compute.
+    static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
+    let spent_of = &SPENT[slot];
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
@@ -810,5 +890,23 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn compute_budget_parses_defaults_limits_and_unlimited() {
+        assert_eq!(parse_compute_budget(None), Some(Duration::from_millis(12_000)));
+        assert_eq!(parse_compute_budget(Some("0")), Some(Duration::ZERO));
+        assert_eq!(parse_compute_budget(Some("5000")), Some(Duration::from_millis(5000)));
+        assert_eq!(parse_compute_budget(Some("unlimited")), None);
+        assert_eq!(parse_compute_budget(Some("UNLIMITED")), None);
+        assert_eq!(parse_compute_budget(Some("bogus")), Some(Duration::from_millis(12_000)));
+    }
+
+    #[test]
+    fn probe_reports_pending_and_failed_without_blocking() {
+        let p = Pending::new(Vec::new(), None);
+        assert_eq!(probe(&p), State::Pending);
+        p.make();
+        assert_eq!(probe(&p), State::Failed);
     }
 }

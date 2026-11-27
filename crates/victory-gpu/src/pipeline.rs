@@ -330,6 +330,8 @@ struct Builder {
     off: usize,
     /// No stage runs before this frame.
     rests: u64,
+    /// Logged once while pipelines are compiling in the background.
+    waiting_logged: bool,
 }
 
 #[cfg(windows)]
@@ -338,7 +340,14 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
     whole: false,
     off: 0,
     rests: 0,
+    waiting_logged: false,
 });
+
+#[cfg(windows)]
+fn builder_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
 
 /// Whether `shaders` are a pipeline of the structure builder.
 #[cfg(windows)]
@@ -389,38 +398,68 @@ pub(crate) fn builder_rests(why: &'static str) {
 }
 
 /// At a dispatch of a builder pipeline: whether the builder runs (see
-/// [`Builder`]).
+/// [`Builder`]). Compiles builder pipelines on the background worker pool
+/// instead of blocking the title thread (preventing the title's 30 s hang
+/// watchdog on a cold cache); all-or-none still holds until every builder
+/// pipeline is ready.
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !builder_allowed() {
         return false;
     }
-    let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
-    if b.off == b.pipelines.len() || crate::frame::current() < b.rests {
-        return false;
+    let to_queue: Vec<Arc<make::Pending>> = {
+        let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+        if b.off == b.pipelines.len() || crate::frame::current() < b.rests {
+            return false;
+        }
+        if b.whole {
+            return true;
+        }
+        let mut pending = Vec::new();
+        let mut failed = Vec::new();
+        for p in &b.pipelines {
+            match make::probe(p) {
+                make::State::Ready => {}
+                make::State::Pending => pending.push(p.clone()),
+                make::State::Failed => failed.push(make::hashes(p)),
+            }
+        }
+        if !failed.is_empty() {
+            b.off = b.pipelines.len();
+            b.waiting_logged = false;
+            tracing::warn!(
+                missing = failed.len(),
+                of = b.pipelines.len(),
+                which = ?failed,
+                "the ray-tracing structure builder stays off: not all of its programs have a host pipeline, and its stages run all or none"
+            );
+            return false;
+        }
+        if !pending.is_empty() {
+            if !b.waiting_logged {
+                b.waiting_logged = true;
+                tracing::info!(
+                    pending = pending.len(),
+                    of = b.pipelines.len(),
+                    "the ray-tracing structure builder is compiling its pipelines in the background"
+                );
+            }
+            pending
+        } else {
+            b.off = 0;
+            b.waiting_logged = false;
+            tracing::info!(
+                pipelines = b.pipelines.len(),
+                "the ray-tracing structure builder runs: all of its programs have host pipelines"
+            );
+            b.whole = true;
+            return true;
+        }
+    };
+    for p in &to_queue {
+        make::request(p);
     }
-    if b.whole {
-        return true;
-    }
-    let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
-    if !missing.is_empty() {
-        b.off = b.pipelines.len();
-        tracing::warn!(
-            missing = missing.len(),
-            of = b.pipelines.len(),
-            which = ?missing,
-            "the ray-tracing structure builder stays off: not all of its programs have a host pipeline, and its stages run all or none"
-        );
-        return false;
-    }
-    b.off = 0;
-    tracing::info!(
-        pipelines = b.pipelines.len(),
-        "the ray-tracing structure builder runs: all of its programs have host pipelines"
-    );
-    b.whole = true;
-    true
+    false
 }
 
 /// Whether a console program can store to buffer memory: it has a buffer,
@@ -636,10 +675,15 @@ fn hand_out(
     let builder = of_builder(&shaders);
     #[cfg(windows)]
     if builder {
-        // Another stage: the group is looked at again at its next dispatch.
+        // Another stage: queue immediately on background workers when RT is
+        // enabled, and re-check the group on its next dispatch.
+        if builder_allowed() {
+            make::request(&host);
+        }
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
         b.pipelines.push(host.clone());
         b.whole = false;
+        b.waiting_logged = false;
     }
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
