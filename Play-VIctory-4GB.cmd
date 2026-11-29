@@ -10,6 +10,15 @@ if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
 )
 set "runner=%~dp0target\release\victory.exe"
 if not exist "%runner%" set "runner=%~dp0victory-3d-rtx-pareto-residency.exe"
+if not exist "%runner%" (
+  echo Extract the Windows release or run cargo build --release --locked -p victory. 1>&2
+  exit /b 2
+)
+for %%I in ("%runner%") do set "runner_dir=%%~dpI"
+if not exist "%runner_dir%D3D12\D3D12Core.dll" (
+  echo Warning: "%runner_dir%D3D12\D3D12Core.dll" not found. 1>&2
+  echo Run "cargo xtask agility" to install the DirectX 12 Agility SDK ^(required on Windows 10^). 1>&2
+)
 
 set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
 set "VICTORY_AMBIENT_AIR=1.5"

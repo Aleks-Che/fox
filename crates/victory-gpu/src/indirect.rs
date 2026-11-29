@@ -275,26 +275,39 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// The title's tile lists are dispatches of one group per tile, and two of
 /// them are classes of the picture's 8x4 tiles, 115,200 in all at
 /// 2560x1440: in a captured frame 67,440 and 47,760 (the program
-/// 2dc364df5d3278b8 and 940c2635dc1312f4). Cut to 65,535 the first list lost
-/// its last 1,905 tiles, the lowest of the picture. The console runs what it
-/// is asked (its dispatch counts are 32 bits), and so does an AMD card, whose
-/// dispatch packets and group numbers are the same; D3D12 does not look at
-/// indirect counts. Other cards stay at 65,535.
-fn widest(amd: bool) -> u32 {
+/// 2dc364df5d3278b8 and 940c2635dc1312f4), and `CS_FinalGather` likewise
+/// appends up to 115,200 8x4 groups across the screen. Cut to 65,535 a list
+/// loses every tile past group 65,535, leaving the lower part of the picture
+/// stale. The console runs what it is asked (its dispatch counts are 32 bits),
+/// and so do AMD and NVIDIA cards (whose hardware X grid limits exceed
+/// 65,535 and whose indirect dispatch packets carry 32-bit counts); D3D12
+/// does not look at indirect counts. Other cards stay at 65,535.
+fn widest(wide: bool) -> u32 {
     let on = std::env::var_os("VICTORY_INDIRECT_WIDE").is_none_or(|v| v != "0");
-    if amd && on { 1 << 20 } else { 65_535 }
+    if wide && on { 1 << 20 } else { 65_535 }
 }
 
-/// Whether `device` is an AMD card's.
-pub(crate) fn amd(device: &ID3D12Device) -> bool {
+fn vendor_id(device: &ID3D12Device) -> Option<u32> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
     unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x1002)
+            .ok()
+            .map(|d| d.VendorId)
     }
+}
+
+/// Whether `device` is an AMD card's.
+pub(crate) fn amd(device: &ID3D12Device) -> bool {
+    vendor_id(device) == Some(0x1002)
+}
+
+/// Whether `device` executes 1D indirect compute dispatches wider than 65,535
+/// groups in X without clamping or wrapping (AMD RDNA/GCN and NVIDIA GPUs).
+fn wide_indirect(device: &ID3D12Device) -> bool {
+    matches!(vendor_id(device), Some(0x1002 | 0x10DE))
 }
 
 /// Whether a record that does not fit in what is left of its list's budget
@@ -310,7 +323,7 @@ fn rest() -> u32 {
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let batched = source == batch::SOURCE;
     let root = root_signature(device, batched)?;
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(wide_indirect(device)), rest());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -3031,8 +3044,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         sig.unwrap()
     }
 
-    /// An AMD card runs every group of an indirect dispatch of more than
-    /// 65,535, each under its own number: the title's tile lists
+    /// An AMD or NVIDIA card runs every group of an indirect dispatch of more
+    /// than 65,535, each under its own number: the title's tile lists
     /// ([`widest`]), clamped one by one and in a batch. Others are not asked.
     #[test]
     fn card_runs_wide_indirect_dispatches() {
@@ -3049,13 +3062,29 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     seen.InterlockedAdd(16 + group.x * 4, 1, was);
 }
 "#;
+        const CS_8X4: &str = r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer seen : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 4, 1)]
+void main(uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 thread : SV_DispatchThreadID) {
+    uint was;
+    seen.InterlockedAdd(0, 1, was);
+    if (gtid.x == 7 && gtid.y == 3) {
+        seen.InterlockedMax(4, group.x, was);
+        seen.InterlockedMax(8, thread.x, was);
+        seen.InterlockedAdd(16 + group.x * 4, 1, was);
+    }
+}
+"#;
         let Some(mut gpu) = WarpHarness::on(false) else {
             return;
         };
-        if !amd(&gpu.device) || widest(true) == 65_535 {
+        if !wide_indirect(&gpu.device) || widest(true) == 65_535 {
             return;
         }
         let worker = compile_cs(&gpu.device, CS).expect("the worker must compile");
+        let worker_8x4 = compile_cs(&gpu.device, CS_8X4).expect("the 8x4 worker must compile");
         let pass = make_from(&gpu.device, batch::SOURCE).expect("the batched clamp must compile");
         let sig = gpu.signature(2, 12);
         for asked in [67_440u32, 115_200, 1 << 20, (1 << 20) + 1] {
@@ -3097,6 +3126,43 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 let wrong = (0..runs as usize).find(|&g| word(4 + g) != 1);
                 assert_eq!((wrong, word(4 + runs as usize)), (None, 0), "every group once, asked for {asked}");
             }
+        }
+        // Also verify CS_FinalGather's exact shape: numthreads(8, 4, 1) x 115,200 groups (2560x1440).
+        {
+            let asked = 115_200u32;
+            let (_src, src_ptr, src_gpu) = gpu.shared_buffer(1024);
+            let (_budget, budget_ptr, budget_gpu) = gpu.shared_buffer(256);
+            let (_table, table_ptr, table_gpu) = gpu.shared_buffer(batch::TABLE);
+            let size = 16 + u64::from(asked + 4) * 4;
+            let seen = gpu.default_uav(size);
+            let (back, back_ptr, _) = gpu.shared_buffer(size);
+            let dst = gpu.default_uav(64 << 10);
+            // SAFETY: mapped buffers, open list, live resources.
+            unsafe {
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                for (w, word) in [asked, 1, 1].into_iter().enumerate() {
+                    src_ptr.cast::<u32>().add(w).write_volatile(word);
+                }
+                batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+                assert_eq!(batch::Table::new(table_ptr, 0, [1, 0, 0, 0]).place(1, 0, 2), Some(0));
+                gpu.list.SetComputeRootSignature(&worker_8x4.root);
+                gpu.list.SetPipelineState(&worker_8x4.pso);
+                gpu.list.SetComputeRootUnorderedAccessView(0, seen.GetGPUVirtualAddress());
+                gpu.list.ExecuteIndirect(&sig, 1, &dst, 0, None, 0);
+                gpu.list.ResourceBarrier(&[uav_barrier()]);
+                gpu.list.ResourceBarrier(&[transition(&seen, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                gpu.list.CopyBufferRegion(&back, 0, &seen, 0, size);
+            }
+            gpu.submit_and_wait();
+            // SAFETY: the list has run; mapped words.
+            let word = |i: usize| unsafe { back_ptr.cast::<u32>().add(i).read_volatile() };
+            assert_eq!(
+                [word(0), word(1), word(2)],
+                [asked * 32, asked - 1, (asked - 1) * 8 + 7],
+                "8x4 x {asked} groups"
+            );
+            let wrong = (0..asked as usize).find(|&g| word(4 + g) != 1);
+            assert_eq!((wrong, word(4 + asked as usize)), (None, 0), "every 8x4 group once");
         }
     }
 

@@ -101,11 +101,41 @@ const VIEW: u64 = 256 << 10;
 const BUILT: u64 = 4 << 20;
 /// The biggest title buffer whose builder results come back.
 const BACK: u64 = 256 << 10;
-/// Pages taken from the faults, of one frame and in all, at most: a ray in a
-/// structure that is not right goes anywhere, and 2,048 a frame took all the
-/// pages there are in the first seconds (run light-4).
-const FAULTS: usize = 128;
-const FAULTS_ALL: usize = 2048;
+/// Default pages taken from shader faults, per frame and in total
+/// (`VICTORY_MEMORY_FAULTS` / `VICTORY_MEMORY_FAULTS_ALL` override).
+/// A ray in a corrupt structure can touch wild addresses, so per-frame
+/// intake is bounded and [`MOST`] caps total arena pages; 2,048 total
+/// (128 MiB) was exhausted in the opening 19 seconds on streamed cutscenes,
+/// leaving subsequent BVH/geometry pages permanently reading zero (`made=0`).
+const DEFAULT_FAULTS: usize = 256;
+const DEFAULT_FAULTS_ALL: usize = 16_384;
+
+fn parse_limit(value: Option<&str>, default: usize) -> usize {
+    value
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(default)
+        .min(MOST)
+}
+
+fn faults_per_frame() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        parse_limit(
+            std::env::var("VICTORY_MEMORY_FAULTS").ok().as_deref(),
+            DEFAULT_FAULTS,
+        )
+    })
+}
+
+fn faults_total() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        parse_limit(
+            std::env::var("VICTORY_MEMORY_FAULTS_ALL").ok().as_deref(),
+            DEFAULT_FAULTS_ALL,
+        )
+    })
+}
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
@@ -675,8 +705,10 @@ impl Memory {
         }
         pages.sort_unstable();
         let mut made = 0;
+        let per_frame = faults_per_frame();
+        let total = faults_total();
         for &page in &pages {
-            if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
+            if made < per_frame && self.faulted < total && self.copy_of(page).is_none() && self.map(page) {
                 made += 1;
                 self.faulted += 1;
                 self.bring(page, page + 1);
@@ -1300,5 +1332,14 @@ mod tests {
         assert_eq!(packed_len(header(0x8102_0007, 5)), None);
         assert_eq!(packed_len(header(0x8102_0006, 0)), None);
         assert_eq!(packed_len(header(0x8102_0006, 1 << 21)), None);
+    }
+
+    #[test]
+    fn fault_limits_parse_and_clamp() {
+        assert_eq!(parse_limit(None, DEFAULT_FAULTS), DEFAULT_FAULTS);
+        assert_eq!(parse_limit(Some(" 512 "), DEFAULT_FAULTS), 512);
+        assert_eq!(parse_limit(Some("bogus"), DEFAULT_FAULTS_ALL), DEFAULT_FAULTS_ALL);
+        assert_eq!(parse_limit(Some("9999999"), DEFAULT_FAULTS_ALL), MOST);
+        assert_eq!(parse_limit(Some("0"), DEFAULT_FAULTS), 0);
     }
 }

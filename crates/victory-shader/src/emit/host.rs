@@ -58,8 +58,122 @@ fn target_format(e: &SigElement) -> DXGI_FORMAT {
     }
 }
 
+const D3D12_ERROR_INVALID_REDIST: windows::core::HRESULT =
+    windows::core::HRESULT(0x887E_0003_u32 as i32);
+
+/// Must match `apps/victory/src/main.rs` and `xtask/src/agility.rs`.
+const AGILITY_SDK_VERSION: u32 = 620;
+
 fn err(e: windows::core::Error) -> String {
+    if e.code() == D3D12_ERROR_INVALID_REDIST {
+        let expected = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")))
+            .map_or_else(
+                || ".\\D3D12\\D3D12Core.dll".to_owned(),
+                |p| p.display().to_string(),
+            );
+        return format!(
+            "D3D12_ERROR_INVALID_REDIST (0x887E0003): DirectX 12 Agility SDK runtime \
+             not found or version mismatch (expected `{expected}`); run `cargo xtask agility`"
+        );
+    }
     e.message().to_string()
+}
+
+/// Free-threaded wrapper for a process-wide Agility SDK device factory.
+struct AgilityFactory(ID3D12DeviceFactory);
+
+// SAFETY: `ID3D12DeviceFactory` is free-threaded per the D3D12 Agility SDK spec.
+unsafe impl Send for AgilityFactory {}
+// SAFETY: as above.
+unsafe impl Sync for AgilityFactory {}
+
+/// Loads the staged Agility SDK (`D3D12\D3D12Core.dll`) via
+/// `ID3D12SDKConfiguration1::CreateDeviceFactory` when the executable itself
+/// did not export `D3D12SDKVersion` (for example `cargo test` binaries on
+/// Windows 10, where inbox `D3D12Core.dll` stops at Shader Model 6.5).
+fn agility_factory() -> Option<&'static ID3D12DeviceFactory> {
+    static FACTORY: std::sync::OnceLock<Option<AgilityFactory>> = std::sync::OnceLock::new();
+    FACTORY
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            let exe_dir = exe.parent()?;
+            let mut candidates: Vec<CString> = Vec::new();
+            for (rel, dir) in [
+                (".\\D3D12\\", Some(exe_dir.join("D3D12"))),
+                ("..\\D3D12\\", exe_dir.parent().map(|p| p.join("D3D12"))),
+            ] {
+                if let Some(dir) = dir
+                    && dir.join("D3D12Core.dll").is_file()
+                {
+                    if let Some(abs) = dir.to_str()
+                        && let Ok(c) = CString::new(format!("{abs}\\"))
+                    {
+                        candidates.push(c);
+                    }
+                    if let Ok(c) = CString::new(rel) {
+                        candidates.push(c);
+                    }
+                }
+            }
+            if candidates.is_empty() {
+                return None;
+            }
+            // SAFETY: plain D3D12 Agility SDK factory creation with NUL-terminated ASCII paths.
+            unsafe {
+                let mut config: Option<ID3D12SDKConfiguration1> = None;
+                D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut config).ok()?;
+                let config = config?;
+                for path in candidates {
+                    if let Ok(factory) = config.CreateDeviceFactory::<_, ID3D12DeviceFactory>(
+                        AGILITY_SDK_VERSION,
+                        PCSTR(path.as_ptr().cast()),
+                    ) {
+                        if std::env::var_os("VICTORY_D3D12_DEBUG").is_some()
+                            && let Ok(debug) =
+                                factory.GetConfigurationInterface::<ID3D12Debug>(&CLSID_D3D12Debug)
+                        {
+                            debug.EnableDebugLayer();
+                        }
+                        return Some(AgilityFactory(factory));
+                    }
+                }
+            }
+            None
+        })
+        .as_ref()
+        .map(|f| &f.0)
+}
+
+fn shader_model(device: &ID3D12Device) -> windows::core::Result<D3D_SHADER_MODEL> {
+    let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_6,
+    };
+    // SAFETY: writes `sm` of the given size.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_SHADER_MODEL,
+            (&raw mut sm).cast(),
+            size_of_val(&sm) as u32,
+        )?;
+    }
+    Ok(sm.HighestShaderModel)
+}
+
+fn is_software_device(device: &ID3D12Device) -> Result<bool, String> {
+    // SAFETY: plain DXGI query on the device's LUID.
+    unsafe {
+        let factory: IDXGIFactory4 =
+            CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
+        if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
+            && let Ok(desc) = adapter.GetDesc1()
+            && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl Host {
@@ -102,22 +216,25 @@ impl Host {
                     }
                 }
             }
-            let device = device.ok_or("no device")?;
-            let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
-                HighestShaderModel: D3D_SHADER_MODEL_6_6,
-            };
-            device
-                .CheckFeatureSupport(
-                    D3D12_FEATURE_SHADER_MODEL,
-                    (&raw mut sm).cast(),
-                    size_of_val(&sm) as u32,
-                )
-                .map_err(err)?;
-            if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
-                return Err(format!(
-                    "the device supports SM {:#x} only",
-                    sm.HighestShaderModel.0
-                ));
+            let mut device = device.ok_or("no device")?;
+            let mut highest = shader_model(&device).map_err(err)?;
+            if highest.0 < D3D_SHADER_MODEL_6_6.0
+                && !warp
+                && let Some(factory) = agility_factory()
+            {
+                let mut agility_device: Option<ID3D12Device> = None;
+                if factory
+                    .CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut agility_device)
+                    .is_ok()
+                    && let Some(agility_device) = agility_device
+                    && !is_software_device(&agility_device)?
+                {
+                    highest = shader_model(&agility_device).map_err(err)?;
+                    device = agility_device;
+                }
+            }
+            if highest.0 < D3D_SHADER_MODEL_6_6.0 {
+                return Err(format!("the device supports SM {:#x} only", highest.0));
             }
             Ok(Host { device })
         }
@@ -236,8 +353,15 @@ impl Host {
         unsafe {
             let mut blob = None;
             let mut error = None;
-            D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error))
-                .map_err(err)?;
+            // Prefer the device's own configuration interface so devices
+            // created via Agility SDK `CreateDeviceFactory` serialize with
+            // the Agility runtime rather than Windows 10's inbox D3D12Core.
+            let serialized = if let Ok(cfg) = self.device.cast::<ID3D12DeviceConfiguration>() {
+                cfg.SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error))
+            } else {
+                D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error))
+            };
+            serialized.map_err(err)?;
             let blob: ID3DBlob = blob.ok_or("no root signature blob")?;
             let bytes = std::slice::from_raw_parts(
                 blob.GetBufferPointer().cast::<u8>(),

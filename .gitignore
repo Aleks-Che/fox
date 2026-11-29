@@ -10,6 +10,7 @@
 # Build output
 /target/
 /tests/fixtures/*/target/
+D3D12/
 
 # Local configuration (contains paths to YOUR files)
 /victory.toml

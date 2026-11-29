@@ -454,10 +454,19 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         Set::Estimate(level) => (level, 0.0f32),
         Set::Constant(level) => (0.0, level),
     };
-    if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
+    // When `VICTORY_AMBIENT_AIR` is set, still measure the scene's real
+    // luminance (`Radiance` + `place`/`gather`) even in `constant` mode so
+    // `clear_air` bounds indoor fog by actual room brightness rather than a
+    // fixed constant.
+    let need_scene = constant == 0.0 || air() > 0.0;
+    let kept = KEPT.load(Ordering::Relaxed);
+    if role == Role::Radiance && !need_scene {
         return false;
     }
-    if role == Role::Air && (constant > 0.0 || air() == 0.0) {
+    if role == Role::Air && (air() == 0.0 || !kept) {
+        return false;
+    }
+    if role == Role::Resolve && constant == 0.0 && !kept {
         return false;
     }
     static SAID: Mutex<u32> = Mutex::new(0);
@@ -506,7 +515,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
-                if constant == 0.0 {
+                if need_scene && kept {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
                 }

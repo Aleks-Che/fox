@@ -32,9 +32,10 @@ Experimental compatibility layer and shader translation runtime for running Xbox
 ## How to Run
 
 ### Requirements
-- Windows 10/11 x64
+- Windows 10 (1909 build `18363.1350+` / 2004–22H2 build `19041.789+`) or Windows 11 x64
 - CPU with AVX2 support
 - Direct3D 12 GPU with Shader Model 6.6 and Mesh Shaders
+- DirectX 12 Agility SDK (`D3D12\D3D12Core.dll` next to `victory.exe`, installed via `cargo xtask agility`; required on Windows 10 and older Windows 11 builds)
 - Rust toolchain (see `rust-toolchain.toml`) and MSVC C++ Build Tools (with Windows SDK)
 
 ### Build from Source
@@ -43,7 +44,10 @@ Experimental compatibility layer and shader translation runtime for running Xbox
 git clone https://github.com/DoubleGhosty/cool_fox.git
 cd cool_fox
 cargo build --release --locked -p victory
+cargo xtask agility
 ```
+
+`cargo xtask agility` downloads the pinned official `Microsoft.Direct3D.D3D12` (`1.620.2`, `D3D12SDKVersion=620`) NuGet package, verifies its SHA-256 checksum, and places `D3D12Core.dll` and `d3d12SDKLayers.dll` in `target\{release,diag,debug}\D3D12\` without committing any DLLs to the repository. Pass `--dir <path>` to stage `D3D12\` next to a standalone executable (for example `cargo xtask agility --dir .`), or `--nupkg <file>` for offline setup.
 
 ### Launch
 

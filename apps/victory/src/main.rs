@@ -3,6 +3,31 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(windows)]
+mod agility {
+    //! DirectX 12 Agility SDK opt-in exports (`build.rs` exports both as DATA).
+    //!
+    //! Must match the SDK version staged by `cargo xtask agility`
+    //! (`Microsoft.Direct3D.D3D12` 1.620.2).
+
+    #[used]
+    #[allow(non_upper_case_globals)]
+    #[unsafe(no_mangle)]
+    pub static D3D12SDKVersion: u32 = 620;
+
+    /// Exported `const char*` pointing to the Agility SDK folder relative to `victory.exe`.
+    #[repr(transparent)]
+    pub struct SdkPath(*const u8);
+
+    // SAFETY: points to a `'static` NUL-terminated ASCII string literal.
+    unsafe impl Sync for SdkPath {}
+
+    #[used]
+    #[allow(non_upper_case_globals)]
+    #[unsafe(no_mangle)]
+    pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr().cast());
+}
+
 mod census;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]

@@ -28,6 +28,10 @@ foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; return }
+$agility = Join-Path (Split-Path $victory -Parent) 'D3D12\D3D12Core.dll'
+if (-not (Test-Path $agility)) {
+    Write-Warning "DirectX 12 Agility SDK not found at $agility. Run 'cargo xtask agility' first (required on Windows 10)."
+}
 if (-not (Test-Path $Exe)) { Write-Host "No $Exe."; return }
 # (Other settings left over in this window go; where your files are stays.)
 $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR'

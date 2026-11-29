@@ -830,11 +830,124 @@ pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
 
+/// `D3D12_ERROR_INVALID_REDIST` (`0x887E0003`): the executable exported
+/// `D3D12SDKVersion` for the DirectX 12 Agility SDK, but `D3D12\D3D12Core.dll`
+/// next to it is missing or does not match the requested SDK version.
+pub(crate) const D3D12_ERROR_INVALID_REDIST: windows::core::HRESULT =
+    windows::core::HRESULT(0x887E_0003_u32 as i32);
+
+pub(crate) fn invalid_redist_message() -> String {
+    let expected = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")))
+        .map_or_else(
+            || ".\\D3D12\\D3D12Core.dll".to_owned(),
+            |p| p.display().to_string(),
+        );
+    format!(
+        "D3D12_ERROR_INVALID_REDIST (0x887E0003): DirectX 12 Agility SDK runtime \
+         not found or version mismatch (expected `{expected}`). \
+         Run `cargo xtask agility` (or copy `D3D12Core.dll` from \
+         `Microsoft.Direct3D.D3D12` 1.620.2 into the `D3D12\\` folder next to \
+         the executable)."
+    )
+}
+
+#[cfg(test)]
+fn has_shader_model_6_6(device: &ID3D12Device) -> bool {
+    let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_6,
+    };
+    // SAFETY: writes `sm` of the given size.
+    let ok = unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut sm).cast(),
+                size_of_val(&sm) as u32,
+            )
+            .is_ok()
+    };
+    ok && sm.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0
+}
+
+#[cfg(test)]
+fn test_agility_device() -> Option<ID3D12Device> {
+    use std::ffi::CString;
+    use windows::core::PCSTR;
+
+    const AGILITY_SDK_VERSION: u32 = 620;
+    struct Factory(ID3D12DeviceFactory);
+    // SAFETY: `ID3D12DeviceFactory` is free-threaded per the D3D12 Agility SDK spec.
+    unsafe impl Send for Factory {}
+    // SAFETY: as above.
+    unsafe impl Sync for Factory {}
+
+    static FACTORY: OnceLock<Option<Factory>> = OnceLock::new();
+    let factory = FACTORY
+        .get_or_init(|| {
+            let exe = std::env::current_exe().ok()?;
+            let exe_dir = exe.parent()?;
+            let mut candidates: Vec<CString> = Vec::new();
+            for (rel, dir) in [
+                (".\\D3D12\\", Some(exe_dir.join("D3D12"))),
+                ("..\\D3D12\\", exe_dir.parent().map(|p| p.join("D3D12"))),
+            ] {
+                if let Some(dir) = dir
+                    && dir.join("D3D12Core.dll").is_file()
+                {
+                    if let Some(abs) = dir.to_str()
+                        && let Ok(c) = CString::new(format!("{abs}\\"))
+                    {
+                        candidates.push(c);
+                    }
+                    if let Ok(c) = CString::new(rel) {
+                        candidates.push(c);
+                    }
+                }
+            }
+            if candidates.is_empty() {
+                return None;
+            }
+            // SAFETY: plain D3D12 Agility SDK factory creation with NUL-terminated ASCII paths.
+            unsafe {
+                let mut config: Option<ID3D12SDKConfiguration1> = None;
+                D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut config).ok()?;
+                let config = config?;
+                for path in candidates {
+                    if let Ok(factory) = config.CreateDeviceFactory::<_, ID3D12DeviceFactory>(
+                        AGILITY_SDK_VERSION,
+                        PCSTR(path.as_ptr().cast()),
+                    ) {
+                        return Some(Factory(factory));
+                    }
+                }
+            }
+            None
+        })
+        .as_ref()?
+        .0
+        .clone();
+
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: creates a default hardware device from the Agility SDK factory.
+    unsafe {
+        factory
+            .CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)
+            .ok()?;
+    }
+    device.filter(has_shader_model_6_6)
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
+        Err(e) if e.code() == D3D12_ERROR_INVALID_REDIST => {
+            tracing::error!(error = %e, "{}", invalid_redist_message());
+            None
+        }
         Err(e) => {
             tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
             None
@@ -906,6 +1019,15 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        #[cfg(test)]
+        let device = if !has_shader_model_6_6(&device)
+            && !(cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP"))
+            && let Some(agility) = test_agility_device()
+        {
+            agility
+        } else {
+            device
+        };
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -4548,6 +4670,12 @@ fn hand_back(back: &[Declared]) {
 }
 
 impl Host {
+    /// Whether the host GPU supports Shader Model 6.6 (directly-indexed heaps).
+    #[cfg(test)]
+    pub(crate) fn shader_model_6_6(&self) -> bool {
+        has_shader_model_6_6(&self.device)
+    }
+
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
     pub(crate) fn mesh_shaders(&self) -> bool {

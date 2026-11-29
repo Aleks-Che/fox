@@ -193,7 +193,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
+                    let worker = || {
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             let Some(bytes) = job.bytes() else {
                                 continue;
@@ -210,14 +210,24 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                             if n.is_multiple_of(1000) {
                                 println!("warm-up      {n} shaders so far, {:.0} s", began.elapsed().as_secs_f64());
                             }
-                            let which = match victory_hle::modules::d3d12x::warm_shader(&bytes) {
-                                Ok(true) => 0,
-                                Ok(false) => 1,
-                                Err(_) => 2,
+                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                victory_hle::modules::d3d12x::warm_shader(&bytes)
+                            }));
+                            let which = match res {
+                                Ok(Ok(true)) => 0,
+                                Ok(Ok(false)) => 1,
+                                Ok(Err(_)) | Err(_) => 2,
                             };
                             counts[which].fetch_add(1, Ordering::Relaxed);
                         }
-                    });
+                    };
+                    if std::thread::Builder::new()
+                        .stack_size(emit::PIPELINE_STACK)
+                        .spawn_scoped(s, worker)
+                        .is_err()
+                    {
+                        s.spawn(worker);
+                    }
                 }
             });
         }
@@ -416,14 +426,23 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
+                    let worker = || {
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             let Some(bytes) = job.bytes() else { continue };
                             let hash = blake3::hash(&bytes);
                             if !lock(&seen).insert(hash) {
                                 continue;
                             }
-                            match victory_hle::modules::d3d12x::precompile(&bytes) {
+                            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || victory_hle::modules::d3d12x::precompile(&bytes),
+                            )) {
+                                Ok(r) => r,
+                                Err(payload) => Err(format!(
+                                    "translator panicked: {}",
+                                    panic_text(&payload)
+                                )),
+                            };
+                            match result {
                                 Ok(_) => {
                                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                                     if n.is_multiple_of(1000) {
@@ -436,7 +455,14 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                                 }
                             }
                         }
-                    });
+                    };
+                    if std::thread::Builder::new()
+                        .stack_size(emit::PIPELINE_STACK)
+                        .spawn_scoped(s, worker)
+                        .is_err()
+                    {
+                        s.spawn(worker);
+                    }
                 }
             });
         }
@@ -943,6 +969,16 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
                 t.lane_branches += 1;
             }
         }
+    }
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "unknown panic"
     }
 }
 

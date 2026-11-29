@@ -61,10 +61,13 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
-    /// It is left out: it animates or draws hair strands ([`hair_strands`]),
-    /// or serves rays that do not run ([`idle_without_rays`]).
+    /// It is left out: it animates or draws hair strands ([`hair_strands`]).
     #[cfg(windows)]
     hair: bool,
+    /// Tells the screen probes which rays to trace ([`is_activate_rays`]);
+    /// skipped unless `VICTORY_RAYS=1` or the BVH builder is running.
+    #[cfg(windows)]
+    activate_rays: bool,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -104,16 +107,17 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
-/// Whether a container's program only makes sense with the title's rays,
-/// which do not run (`VICTORY_RAYS` has them run, and it with them): the
-/// program that tells the screen probes which rays to trace.
-/// shortcut: left out. The AMD driver never ended its pipeline until the
-/// clean-up passes shortened it; once it ran, with no rays behind it, the
-/// whole picture lost light, shadows and reflections.
+/// Whether a container's program is `CS_ScreenProbes_ActivateRays`, which
+/// tells the screen probes which rays to trace. It only makes sense when rays
+/// actually run (`VICTORY_RAYS=1` or `VICTORY_BVH_BUILDER=1` once all builder
+/// pipelines are ready).
+/// shortcut: left out without rays. The AMD driver never ended its pipeline
+/// until the clean-up passes shortened it; once it ran, with no rays behind it,
+/// the whole picture lost light, shadows and reflections.
 #[cfg(windows)]
-fn idle_without_rays(container: &[u8]) -> bool {
+fn is_activate_rays(container: &[u8]) -> bool {
     const NAME: &[u8] = b"CS_ScreenProbes_ActivateRays";
-    !victory_shader::emit::rays() && container.windows(NAME.len()).any(|w| w == NAME)
+    container.windows(NAME.len()).any(|w| w == NAME)
 }
 
 /// Whether a container's program is one of those that animate and draw hair
@@ -176,7 +180,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
                 #[cfg(windows)]
-                hair: hair_strands(bytes) || idle_without_rays(bytes),
+                hair: hair_strands(bytes),
+                #[cfg(windows)]
+                activate_rays: is_activate_rays(bytes),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
@@ -330,6 +336,8 @@ struct Builder {
     off: usize,
     /// No stage runs before this frame.
     rests: u64,
+    /// Logged once while pipelines are compiling in the background.
+    waiting_logged: bool,
 }
 
 #[cfg(windows)]
@@ -338,7 +346,14 @@ static BUILDER: Mutex<Builder> = Mutex::new(Builder {
     whole: false,
     off: 0,
     rests: 0,
+    waiting_logged: false,
 });
+
+#[cfg(windows)]
+fn builder_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
 
 /// Whether `shaders` are a pipeline of the structure builder.
 #[cfg(windows)]
@@ -389,38 +404,68 @@ pub(crate) fn builder_rests(why: &'static str) {
 }
 
 /// At a dispatch of a builder pipeline: whether the builder runs (see
-/// [`Builder`]).
+/// [`Builder`]). Compiles builder pipelines on the background worker pool
+/// instead of blocking the title thread (preventing the title's 30 s hang
+/// watchdog on a cold cache); all-or-none still holds until every builder
+/// pipeline is ready.
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !builder_allowed() {
         return false;
     }
-    let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
-    if b.off == b.pipelines.len() || crate::frame::current() < b.rests {
-        return false;
+    let to_queue: Vec<Arc<make::Pending>> = {
+        let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+        if b.pipelines.is_empty() || b.off == b.pipelines.len() || crate::frame::current() < b.rests {
+            return false;
+        }
+        if b.whole {
+            return true;
+        }
+        let mut pending = Vec::new();
+        let mut failed = Vec::new();
+        for p in &b.pipelines {
+            match make::probe(p) {
+                make::State::Ready => {}
+                make::State::Pending => pending.push(p.clone()),
+                make::State::Failed => failed.push(make::hashes(p)),
+            }
+        }
+        if !failed.is_empty() {
+            b.off = b.pipelines.len();
+            b.waiting_logged = false;
+            tracing::warn!(
+                missing = failed.len(),
+                of = b.pipelines.len(),
+                which = ?failed,
+                "the ray-tracing structure builder stays off: not all of its programs have a host pipeline, and its stages run all or none"
+            );
+            return false;
+        }
+        if !pending.is_empty() {
+            if !b.waiting_logged {
+                b.waiting_logged = true;
+                tracing::info!(
+                    pending = pending.len(),
+                    of = b.pipelines.len(),
+                    "the ray-tracing structure builder is compiling its pipelines in the background"
+                );
+            }
+            pending
+        } else {
+            b.off = 0;
+            b.waiting_logged = false;
+            tracing::info!(
+                pipelines = b.pipelines.len(),
+                "the ray-tracing structure builder runs: all of its programs have host pipelines"
+            );
+            b.whole = true;
+            return true;
+        }
+    };
+    for p in &to_queue {
+        make::request(p);
     }
-    if b.whole {
-        return true;
-    }
-    let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
-    if !missing.is_empty() {
-        b.off = b.pipelines.len();
-        tracing::warn!(
-            missing = missing.len(),
-            of = b.pipelines.len(),
-            which = ?missing,
-            "the ray-tracing structure builder stays off: not all of its programs have a host pipeline, and its stages run all or none"
-        );
-        return false;
-    }
-    b.off = 0;
-    tracing::info!(
-        pipelines = b.pipelines.len(),
-        "the ray-tracing structure builder runs: all of its programs have host pipelines"
-    );
-    b.whole = true;
-    true
+    false
 }
 
 /// Whether a console program can store to buffer memory: it has a buffer,
@@ -563,7 +608,11 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     });
     p.shaders
         .iter()
-        .find(|shader| shader.hair || !hashes.is_empty() && hashes.contains(&shader.hash))
+        .find(|shader| {
+            shader.hair
+                || (shader.activate_rays && !victory_shader::emit::rays() && !builder_runs())
+                || (!hashes.is_empty() && hashes.contains(&shader.hash))
+        })
         .map(|shader| shader.hash.as_str())
 }
 
@@ -636,10 +685,15 @@ fn hand_out(
     let builder = of_builder(&shaders);
     #[cfg(windows)]
     if builder {
-        // Another stage: the group is looked at again at its next dispatch.
+        // Another stage: queue immediately on background workers when RT is
+        // enabled, and re-check the group on its next dispatch.
+        if builder_allowed() {
+            make::request(&host);
+        }
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
         b.pipelines.push(host.clone());
         b.whole = false;
+        b.waiting_logged = false;
     }
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
@@ -994,5 +1048,13 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn activate_rays_detected_by_container_name() {
+        assert!(is_activate_rays(b"..CS_ScreenProbes_ActivateRays_d60186e6_Wrapped.."));
+        assert!(!is_activate_rays(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."));
+        assert!(!builder_runs());
     }
 }

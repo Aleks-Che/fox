@@ -3455,9 +3455,15 @@ fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12D
             );
         }
         let mut device: Option<ID3D12Device> = None;
-        match &adapter {
-            Some(a) => D3D12CreateDevice(a, D3D_FEATURE_LEVEL_12_0, &mut device)?,
-            None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+        let created = match &adapter {
+            Some(a) => D3D12CreateDevice(a, D3D_FEATURE_LEVEL_12_0, &mut device),
+            None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device),
+        };
+        if let Err(e) = created {
+            if e.code() == crate::host::D3D12_ERROR_INVALID_REDIST {
+                anyhow::bail!("{}", crate::host::invalid_redist_message());
+            }
+            return Err(e.into());
         }
         let device = device.context("no device")?;
         let info = device.cast::<ID3D12InfoQueue>().ok();
