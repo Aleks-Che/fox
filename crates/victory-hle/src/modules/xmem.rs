@@ -1249,7 +1249,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
-    if side_by_side() > 1 && n > 1 {
+    if n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
             // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
@@ -1442,11 +1442,12 @@ static BUSY: (Mutex<Option<std::time::Instant>>, AtomicU64, std::sync::atomic::A
 /// More than a quarter of a window, and the calls are what loading waits for
 /// (one thread of the title's makes them); less than a twentieth, they are
 /// not any more.
-struct Busy(std::time::Instant);
+struct Busy(Option<std::time::Instant>);
 
 impl Busy {
     fn begin() -> Busy {
-        Busy(std::time::Instant::now())
+        // Only needed when `VICTORY_MAP_THREADS=auto` dynamically switches width.
+        Busy(asked_threads().is_none().then(std::time::Instant::now))
     }
 }
 
@@ -1457,11 +1458,14 @@ fn busy_after(was: bool, spent: std::time::Duration, window: std::time::Duration
 
 impl Drop for Busy {
     fn drop(&mut self) {
+        let Some(started) = self.0 else {
+            return;
+        };
         const WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
         let now = std::time::Instant::now();
-        let all = BUSY.1.fetch_add((now - self.0).as_nanos() as u64, Ordering::Relaxed) + (now - self.0).as_nanos() as u64;
+        let all = BUSY.1.fetch_add((now - started).as_nanos() as u64, Ordering::Relaxed) + (now - started).as_nanos() as u64;
         let mut began = BUSY.0.lock().unwrap_or_else(|e| e.into_inner());
-        let window = now - *began.get_or_insert(self.0);
+        let window = now - *began.get_or_insert(started);
         if window < WINDOW {
             return;
         }
@@ -1658,8 +1662,9 @@ mod pool {
 
     /// Runs `ops`; each with whether the host did it.
     pub(super) fn all(ops: Vec<Op>) -> Vec<(Op, bool)> {
-        // Waking the others takes longer than a few quick calls.
-        if ops.len() < 3 {
+        // Waking the others takes longer than a few quick calls, and single-threaded
+        // mode (`VICTORY_MAP_THREADS=1`) runs the batched ops directly on the caller.
+        if side_by_side() <= 1 || ops.len() < 3 {
             return ops
                 .into_iter()
                 .map(|op| {

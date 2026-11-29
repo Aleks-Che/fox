@@ -44,7 +44,22 @@ rem The write guard misses some titles' writes: skin on a guard's arms and the
 rem phone's frame read garbage (colour noise) until every check hashed the
 rem texture again. Costs some CPU; the frame rate held at 5-7 fps here.
 if not defined VICTORY_TEXTURE_GUARD set "VICTORY_TEXTURE_GUARD=0"
-rem The asynchronous submission paths stay off on NVIDIA: with THIN the head
+rem Unlock the title's 30 FPS console cap (16.667 = 60 FPS, 8.333 = 120 FPS,
+rem 0 = uncapped, 33.333 = 30 FPS). Simulation timing stays at 1.00x.
+if not defined VICTORY_FRAME_INTERVAL_MS set "VICTORY_FRAME_INTERVAL_MS=16.667"
+rem Prepare submissions on the dedicated victory-submit thread even while
+rem THIN=0 and JOIN_PARTS=0 stay off on NVIDIA.
+if not defined VICTORY_ASYNC_SUBMIT set "VICTORY_ASYNC_SUBMIT=1"
+rem Low-contention write-guard/journal ports and parallel write-watch/landing.
+if not defined VICTORY_PORT_GUARD set "VICTORY_PORT_GUARD=1"
+if not defined VICTORY_PORT_JOURNAL set "VICTORY_PORT_JOURNAL=1"
+if not defined VICTORY_PORT_RT set "VICTORY_PORT_RT=1"
+if not defined VICTORY_ASK_SPREAD set "VICTORY_ASK_SPREAD=1"
+if not defined VICTORY_WIDE_SPIN set "VICTORY_WIDE_SPIN=150"
+if not defined VICTORY_LAND_SKIP set "VICTORY_LAND_SKIP=1"
+rem Disable driver background shader recompilation threads (~20% frame drag).
+if not defined VICTORY_D3D12_BACKGROUND set "VICTORY_D3D12_BACKGROUND=0"
+rem The asynchronous list/join paths stay off on NVIDIA: with THIN the head
 rem skin of people in play is not drawn (eyes and teeth are), and JOIN_PARTS
 rem repeats frames of the opening video. Set them to 1 to try instead.
 if not defined VICTORY_THIN set "VICTORY_THIN=0"

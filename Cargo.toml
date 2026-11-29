@@ -43,6 +43,8 @@ walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
 opus-pure = "0.2.4"
+# Low-contention multi-threaded global allocator (MIT).
+mimalloc = "0.1.52"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -86,9 +88,10 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# One codegen unit and thin LTO: the port spends its time hashing, copying and
-# translating, so cross-crate inlining pays for the slower build.
-lto = "thin"
+# One codegen unit and fat LTO: the port spends its time hashing, copying and
+# translating, so full whole-program inlining pays for the slower build.
+# Keep default `panic = "unwind"` — worker recovery relies on `catch_unwind`.
+lto = "fat"
 codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`

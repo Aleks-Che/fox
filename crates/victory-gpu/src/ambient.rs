@@ -34,7 +34,7 @@
 //! sky's light indoors too, a brown veil at sunset. `VICTORY_AMBIENT_AIR`
 //! bounds what the air scatters by a multiple of the light around.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
@@ -457,7 +457,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // When `VICTORY_AMBIENT_AIR` is set, still measure the scene's real
     // luminance (`Radiance` + `place`/`gather`) even in `constant` mode so
     // `clear_air` bounds indoor fog by actual room brightness rather than a
-    // fixed constant.
+    // fixed constant. When `constant > 0` and `air() == 0`, skip `Radiance`
+    // (`keep`, `mean`, and their UAV barriers).
     let need_scene = constant == 0.0 || air() > 0.0;
     let kept = KEPT.load(Ordering::Relaxed);
     if role == Role::Radiance && !need_scene {
@@ -469,13 +470,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Resolve && constant == 0.0 && !kept {
         return false;
     }
-    static SAID: Mutex<u32> = Mutex::new(0);
-    {
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 4 {
-            *said += 1;
-            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
-        }
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.load(Ordering::Relaxed) < 4 && SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+        tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);

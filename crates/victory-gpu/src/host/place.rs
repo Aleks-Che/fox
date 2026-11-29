@@ -311,7 +311,7 @@ mod tests {
             return;
         };
         const N: usize = 1000;
-        let used = || host.video_memory().map_or(0, |m| m[1] >> 20);
+        let used = || host.video_memory_fresh().map_or(0, |m| m[1] >> 20);
         let before = used();
         let t = std::time::Instant::now();
         let card: Vec<_> = (0..N).map(|_| host.uav_buffer(1 << 16)).collect();

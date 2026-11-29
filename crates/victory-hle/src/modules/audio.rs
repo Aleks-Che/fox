@@ -415,6 +415,7 @@ impl Xma {
         };
         let mut slot = lock(&self.voices[index as usize]);
         context.set_field(2, 26, 6, 0);
+        #[cfg(feature = "diagnostics")]
         tracing::debug!(
             index,
             words = ?(0..10).map(|w| format!("{:08x}", context.get(w))).collect::<Vec<_>>(),
@@ -450,22 +451,27 @@ impl Xma {
         let Some(voice) = lock(&self.voices[index as usize]).take() else {
             return;
         };
-        let t = &voice.trace;
-        tracing::debug!(
-            index,
-            ms = t.since.elapsed().as_millis(),
-            produced = t.produced,
-            taken = t.taken * SAMPLES_PER_BLOCK / context.channels(),
-            takes = t.takes,
-            partial_takes = t.partial_takes,
-            frames = t.frames,
-            bad_frames = t.bad_frames,
-            peak = t.peak,
-            input_ended_ms = ?t.ended_ms,
-            read_bit = context.field(2, 0, 26),
-            input_bits = context.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
-            "XMA voice disabled"
-        );
+        #[cfg(feature = "diagnostics")]
+        {
+            let t = &voice.trace;
+            tracing::debug!(
+                index,
+                ms = t.since.elapsed().as_millis(),
+                produced = t.produced,
+                taken = t.taken * SAMPLES_PER_BLOCK / context.channels(),
+                takes = t.takes,
+                partial_takes = t.partial_takes,
+                frames = t.frames,
+                bad_frames = t.bad_frames,
+                peak = t.peak,
+                input_ended_ms = ?t.ended_ms,
+                read_bit = context.field(2, 0, 26),
+                input_bits = context.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
+                "XMA voice disabled"
+            );
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (context, voice);
     }
 
     /// Moves the title's read block on, which frees output space.
@@ -494,19 +500,27 @@ impl Xma {
 
     /// Fills every enabled context's output as far as it has room.
     fn pump(&self) {
+        #[cfg(feature = "diagnostics")]
         let start = Instant::now();
+        #[cfg(feature = "diagnostics")]
         let mut active = 0;
         for index in 0..self.voices.len() as u32 {
             if let (Some(context), Some(voice)) =
                 (self.context(index), &mut *lock(&self.voices[index as usize]))
             {
                 pump(context, voice);
-                active += 1;
+                #[cfg(feature = "diagnostics")]
+                {
+                    active += 1;
+                }
             }
         }
-        let took = start.elapsed();
-        if took.as_millis() >= 4 {
-            tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+        #[cfg(feature = "diagnostics")]
+        {
+            let took = start.elapsed();
+            if took.as_millis() >= 4 {
+                tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+            }
         }
     }
 }

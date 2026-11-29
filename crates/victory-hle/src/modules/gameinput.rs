@@ -648,6 +648,7 @@ extern "system" fn current_reading(
             Some(i) => newest(i),
         }
     };
+    #[cfg(feature = "diagnostics")]
     tracing::trace!(
         kind = format_args!("{kind:#x}"),
         device = ?hub.index(device),

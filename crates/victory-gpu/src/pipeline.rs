@@ -529,6 +529,14 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// Immutable skip flag (`shader.hair` or `VICTORY_SKIP_PIPELINES`),
+    /// computed once at pipeline creation to avoid scanning `shaders` per draw.
+    #[cfg(windows)]
+    skipped: bool,
+    /// Whether any stage is `CS_ScreenProbes_ActivateRays` (skipped dynamically
+    /// until `VICTORY_RAYS=1` or [`builder_runs`] becomes true).
+    #[cfg(windows)]
+    activate_rays: bool,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -547,7 +555,9 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed)
+        || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
         return;
     }
     let frame = crate::frame::current();
@@ -600,12 +610,25 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
 }
 
 #[cfg(windows)]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
+fn static_skip_hashes() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
+    HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
-    });
+    })
+}
+
+#[cfg(windows)]
+fn is_statically_skipped(shaders: &[Arc<Shader>]) -> bool {
+    let hashes = static_skip_hashes();
+    shaders
+        .iter()
+        .any(|shader| shader.hair || (!hashes.is_empty() && hashes.contains(&shader.hash)))
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+fn skipped_shader(p: &Pipeline) -> Option<&str> {
+    let hashes = static_skip_hashes();
     p.shaders
         .iter()
         .find(|shader| {
@@ -618,7 +641,11 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
 
 #[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(pipeline(this)).is_some()
+    if this.is_null() {
+        return false;
+    }
+    let p = pipeline(this);
+    p.skipped || (p.activate_rays && !victory_shader::emit::rays() && !builder_runs())
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -674,7 +701,12 @@ fn hand_out(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    #[cfg(feature = "diagnostics")]
     tracing::trace!(?shaders, "pipeline state");
+    #[cfg(windows)]
+    let skipped = is_statically_skipped(&shaders);
+    #[cfg(windows)]
+    let activate_rays = shaders.iter().any(|s| s.activate_rays);
     #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
@@ -702,6 +734,10 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        skipped,
+        #[cfg(windows)]
+        activate_rays,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
