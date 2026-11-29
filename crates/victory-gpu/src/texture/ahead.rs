@@ -38,7 +38,7 @@ const BATCH: (u64, usize) = (16 << 20, 64);
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
     if let Some(on) = crate::ab::pick("VICTORY_UPLOAD_AHEAD") {
         return on;
     }
@@ -114,7 +114,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || !crate::pool::fresh(&copy.texture)
         || super::host_wrote(resource as usize)
-        || crate::resource::alias_of(resource).is_some()
+        || crate::resource::is_aliased(resource)
     {
         return turned_down();
     }
@@ -125,7 +125,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     let staging = super::staging(resource, &copy, first);
     super::PICKING.set(None);
     let Some(staging) = staging.filter(|s| {
-        !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
+        !s.on_demand && !s.is_gpu() && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
     }) else {
         copy.ahead.store(LISTED, Relaxed);
         return turned_down();
@@ -205,7 +205,13 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
             };
             for n in 0..2 {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
-                std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
+                std::thread::Builder::new()
+                    .name(format!("uploads ahead {n}"))
+                    .spawn(move || {
+                        crate::cores::keep_off_the_frames_cores("uploads ahead");
+                        worker.work()
+                    })
+                    .ok()?;
             }
             Some(Queue(queue))
         })
@@ -273,6 +279,7 @@ impl Worker {
                 job.record(&self.list);
             }
             self.list.Close()?;
+            crate::host::before_send(&self.queue);
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
             self.queue.Signal(&self.fence, value)?;
             // (Without an event: this waits.)

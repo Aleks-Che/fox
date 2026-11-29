@@ -11,14 +11,19 @@
 #[cfg(windows)]
 pub mod apu;
 pub mod audio;
+pub mod bink;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
 #[cfg(windows)]
 pub mod dstorage;
 #[cfg(windows)]
+pub mod fidelityfx;
+#[cfg(windows)]
 pub mod files;
 pub mod gameinput;
+#[cfg(windows)]
+pub mod icon;
 pub mod kernel;
 #[cfg(windows)]
 pub mod lifecycle;
@@ -28,9 +33,14 @@ pub mod media;
 pub mod net;
 pub mod rpcrt4;
 pub mod speech;
+#[cfg(windows)]
+pub mod theme;
 pub mod storage;
 pub mod xasync;
 pub mod xg;
+#[cfg(windows)]
+pub mod xaudio2;
+pub mod xcurl;
 pub mod xgame;
 pub mod xgameruntime;
 pub mod xgamesave;
@@ -59,6 +69,11 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(apu::module());
     #[cfg(windows)]
     all.push(media::module());
+    #[cfg(windows)]
+    all.push(media::readers());
+    #[cfg(windows)]
+    all.push(xaudio2::module());
+    all.push(xcurl::module());
     #[cfg(windows)]
     all.push(dstorage::module());
     #[cfg(windows)]
