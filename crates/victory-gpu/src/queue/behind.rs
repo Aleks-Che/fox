@@ -382,11 +382,17 @@ impl<W: Work> Lane<W> {
             return true;
         }
         // What follows it in its queue, if that can go with it. (Nobody else
-        // takes anything out, and what comes in goes to the end.)
+        // takes anything out, and what comes in goes to the end. Never jump
+        // across a `Present` on any queue so work from the next frame cannot
+        // be joined into the current frame's submission.)
         while runs > 0 && !forced {
             let next = {
                 let mut state = self.lock();
-                let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
+                let at = state
+                    .items
+                    .iter()
+                    .take_while(|e| e.number < limit && !e.what.shows())
+                    .position(|e| e.queue == entry.queue);
                 at.and_then(|at| Some((at, state.items.remove(at)?)))
             };
             let Some((at, next)) = next else {
@@ -1158,6 +1164,22 @@ mod tests {
         );
         look(&lane);
         assert_eq!(log.lock().unwrap().last().unwrap(), "later");
+        let state = lane.lock();
+        assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
+    }
+
+    /// A submission on another queue never joins work from behind a present
+    /// on the graphics queue (cross-frame joining).
+    #[test]
+    fn submissions_do_not_join_across_a_present_on_another_queue() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        lane.push(2, [part("frame1")]);
+        lane.push(1, [T::Present("present", log.clone())]);
+        lane.push(2, [part("frame2")]);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(), ["frame1", "present", "frame2"]);
         let state = lane.lock();
         assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
     }

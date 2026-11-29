@@ -1837,7 +1837,7 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
 /// Whether mapped-page queries (`committed`, `mapped_bytes`) consult the
 /// runtime's physical-page view table before issuing kernel queries
 /// (`VICTORY_MAPPED_BY_VIEWS=0`: always ask the host).
-fn mapped_by_views() -> bool {
+pub(crate) fn mapped_by_views() -> bool {
     static BY_VIEWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *BY_VIEWS.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_VIEWS").is_none_or(|v| v != "0"))
 }

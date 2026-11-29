@@ -260,20 +260,34 @@ fn touched(ranges: &[(usize, usize)], r: (usize, usize)) -> bool {
 /// Steps of a level are done together, every read before every write; a
 /// step that writes what an earlier one reads or writes, or reads what it
 /// writes, is of a higher level. Our list does them level by level.
-fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, usize)>) -> Result<Vec<(usize, u32)>, &'static str> {
+fn plan(
+    does: &[Does],
+    stage: u32,
+    by_order: bool,
+    behind: &mut Option<(usize, usize)>,
+    mut by_order_helped: Option<&mut bool>,
+) -> Result<Vec<(usize, u32)>, &'static str> {
     let takes = |d: &Does| match *d {
         Does::Copy { .. } if stage < 2 => Err("a buffer copy (VICTORY_CARD_STEPS=2 does it on the card)"),
         Does::Fill { to: false, .. } => Err("a fill of memory the card cannot be given the bytes of"),
         _ => Ok(()),
     };
     let mut taken = vec![false; does.len()];
+    let mut taken_count = 0usize;
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
+    let mut has_any_copy = false;
     for (i, d) in does.iter().enumerate() {
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
-            Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
+            Does::Copy { asked, .. } => {
+                has_any_copy = true;
+                if asked {
+                    more.push(i);
+                }
+            }
+            Does::Fill { asked: true, .. } => more.push(i),
             _ => {}
         }
     }
@@ -283,28 +297,44 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let (mut reads, mut writes) = (Vec::new(), Vec::new());
         for i in std::mem::take(&mut more) {
             takes(&does[i])?;
-            taken[i] = true;
+            if !taken[i] {
+                taken[i] = true;
+                taken_count += 1;
+            }
             if let Some((r, w)) = reads_writes(&does[i]) {
                 if w.0 < w.1 && meet(r, w) {
                     return Err("a copy onto itself");
                 }
                 reads.push(r);
-                writes.push(w);
+                if w.0 < w.1 {
+                    writes.push(w);
+                }
             }
         }
         join_ranges(&mut read, reads);
-        if writes.iter().any(|w| w.0 < w.1) {
+        if !writes.is_empty() {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if taken_count > MOST {
             return Err("too many steps depend on it");
+        }
+        // Only `Does::Copy` writes memory, so with no writes taken yet and no
+        // copies anywhere in `does`, no untaken step can conflict.
+        if written.is_empty() && !has_any_copy {
+            break;
         }
         for (i, d) in does.iter().enumerate() {
             // A fill that cannot be taken is looked at below.
             if taken[i] || matches!(d, Does::Fill { to: false, .. }) {
                 continue;
             }
-            if let Some((r, w)) = reads_writes(d)
+            if written.is_empty() {
+                if let Does::Copy { dst, len, .. } = *d
+                    && touched(&read, (dst, dst + len))
+                {
+                    more.push(i);
+                }
+            } else if let Some((r, w)) = reads_writes(d)
                 && (touched(&written, r) || touched(&written, w) || touched(&read, w))
             {
                 more.push(i);
@@ -327,7 +357,22 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             if !by_order || found.is_some() {
                 return Err(BEHIND_PLACED);
             }
+            if let Some(helped) = by_order_helped.as_deref_mut() {
+                *helped = true;
+            }
         }
+    }
+    // Fast path: no taken step writes title memory (the common open-world case
+    // of pure CBV fills): nothing behind can read what we write, and every
+    // taken step runs together at level 0.
+    if written.is_empty() {
+        let mut out = Vec::with_capacity(taken_count);
+        for (i, &is_taken) in taken.iter().enumerate() {
+            if is_taken && reads_writes(&does[i]).is_some() {
+                out.push((i, 0));
+            }
+        }
+        return Ok(out);
     }
     let order: Vec<usize> = (0..does.len()).filter(|&i| taken[i]).collect();
     // What stays on the CPU and reads what an earlier taken copy writes
@@ -364,19 +409,26 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
-            let (j, at): (usize, u32) = out[k];
-            let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
-            };
-            if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
-                level = at + 1;
-            }
-        }
         if writes {
+            for &(j, at) in &out {
+                let Some((jr, jw)) = reads_writes(&does[j]) else {
+                    continue;
+                };
+                if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+                    level = at + 1;
+                }
+            }
             copies.push(out.len());
+        } else {
+            for &k in &copies {
+                let (j, at) = out[k];
+                let Some((jr, jw)) = reads_writes(&does[j]) else {
+                    continue;
+                };
+                if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+                    level = at + 1;
+                }
+            }
         }
         out.push((i, level));
     }
@@ -483,7 +535,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     blocked_by(&written, runs, false)?;
     let (does, steps) = does_of(&written, runs);
     let mut behind = None;
-    if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
+    if plan(&does, stage(), true, &mut behind, None) != Err(BEHIND_PLACED) {
         return None;
     }
     let (placed, reader) = behind?;
@@ -510,6 +562,14 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
 /// lie eight to a page, and each was read whole to find out.
 fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
     const PAGE: usize = 4096;
+    if from >= to {
+        return true;
+    }
+    if crate::texture::mapped_by_views()
+        && crate::inplace::shown_bytes(from, to - from) == Some((to - from) as u64)
+    {
+        return true;
+    }
     (from / PAGE..to.div_ceil(PAGE)).all(|page| {
         known.contains_key(&page) || {
             let there = read_into((page * PAGE).max(from) as *const u8, &mut [0]);
@@ -706,15 +766,12 @@ impl Host {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
         let by_order = placed_order();
-        let chosen = plan(&does, stage(), by_order, &mut None);
-        if does.iter().any(|d| matches!(d, Does::Placed { .. })) {
-            match (&chosen, by_order) {
-                (Err(BEHIND_PLACED), false) => crate::port_rt::count(crate::port_rt::REFUSED_OFF),
-                (Ok(_), true) if plan(&does, stage(), false, &mut None) == Err(BEHIND_PLACED) => {
-                    crate::port_rt::count(crate::port_rt::BY_ORDER)
-                }
-                _ => {}
-            }
+        let mut by_order_helped = false;
+        let chosen = plan(&does, stage(), by_order, &mut None, Some(&mut by_order_helped));
+        match (&chosen, by_order) {
+            (Err(BEHIND_PLACED), false) => crate::port_rt::count(crate::port_rt::REFUSED_OFF),
+            (Ok(_), true) if by_order_helped => crate::port_rt::count(crate::port_rt::BY_ORDER),
+            _ => {}
         }
         let chosen = chosen?;
         if chosen.is_empty() {
@@ -863,18 +920,29 @@ impl Host {
         spent.next("steps on the card: the slots");
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
-        // order.)
-        let parts = if ops.len() < 256 { 1 } else { 8 };
-        crate::land::each_under(parts, &|part| {
+        // order; each worker locks `SHADER_HEAPS` once for its batch.)
+        if ops.len() < 256 {
+            crate::descriptor::constant_slots(
+                &own.between,
+                ops.iter().filter_map(|op| match op.to {
+                    To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
+                    _ => None,
+                }),
+            );
+        } else {
+            let mut buckets: [Vec<(usize, u32, u64, u32)>; 8] = Default::default();
             for op in &ops {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
-                {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                if let To::Slot(heap, index) = op.to {
+                    buckets[(index as usize / 4) & 7].push((heap, index, gpu + op.at, op.len as u32));
                 }
             }
-        });
+            crate::land::each_under(8, &|part| {
+                if !buckets[part].is_empty() {
+                    // (A heap that is gone: nothing can read the slot.)
+                    crate::descriptor::constant_slots(&own.between, buckets[part].iter().copied());
+                }
+            });
+        }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
@@ -981,7 +1049,7 @@ mod tests {
 
     /// What is done on the card, as (place, level), in stage 2.
     fn planned(does: &[Does]) -> Vec<(usize, u32)> {
-        plan(does, 2, true, &mut None).unwrap()
+        plan(does, 2, true, &mut None, None).unwrap()
     }
 
     /// Only what is asked for is taken, all of it, and a step that stands
@@ -999,8 +1067,8 @@ mod tests {
         ];
         assert_eq!(planned(&does), [(1, 0), (3, 0)]);
         // Two fills of the same bytes.
-        assert_eq!(plan(&[fill(0, 64, true), fill(32, 64, true)], 1, true, &mut None), Ok(vec![(0, 0), (1, 0)]));
-        assert_eq!(plan(&[fill(0, 64, false)], 1, true, &mut None), Ok(vec![]));
+        assert_eq!(plan(&[fill(0, 64, true), fill(32, 64, true)], 1, true, &mut None, None), Ok(vec![(0, 0), (1, 0)]));
+        assert_eq!(plan(&[fill(0, 64, false)], 1, true, &mut None, None), Ok(vec![]));
         // Ends that touch are apart.
         let does = [
             copy(1000, 5000, 100, true),
@@ -1052,9 +1120,12 @@ mod tests {
         let placed = Does::Placed { dst: 2000, src: 3000, len: 64 };
         let behind = |does: &[Does]| {
             let mut found = None;
-            let refused = plan(does, 2, true, &mut found);
+            let mut helped = false;
+            let refused = plan(does, 2, true, &mut found, Some(&mut helped));
             assert!(refused.is_ok() || found.is_some() && refused == Err(BEHIND_PLACED));
-            assert_eq!(plan(does, 2, false, &mut None).is_err(), does.len() > 1 && !matches!(does, [_, Does::Fill { src: 5000, .. }]));
+            let without = plan(does, 2, false, &mut None, None);
+            assert_eq!(without.is_err(), does.len() > 1 && !matches!(does, [_, Does::Fill { src: 5000, .. }]));
+            assert_eq!(refused.is_ok() && helped, refused.is_ok() && without == Err(BEHIND_PLACED));
             found
         };
         assert_eq!(behind(&[fill(2032, 64, true), placed]), None);
@@ -1092,7 +1163,7 @@ mod tests {
                     }
                 })
                 .collect();
-            let Ok(chosen) = plan(&does, 2, true, &mut None) else {
+            let Ok(chosen) = plan(&does, 2, true, &mut None, None) else {
                 refused += 1;
                 continue;
             };
@@ -1146,22 +1217,22 @@ mod tests {
     #[test]
     fn steps_in_the_way_are_refused() {
         let taken = copy(1000, 5000, 100, true);
-        assert!(plan(&[taken, Does::Run], 2, true, &mut None).is_err());
+        assert!(plan(&[taken, Does::Run], 2, true, &mut None, None).is_err());
         // A texture that itself waits for flights; a fill that cannot be
         // taken but waits.
-        assert!(plan(&[taken, Does::Read { from: 1, to: 2, asked: true }], 2, true, &mut None).is_err());
-        assert!(plan(&[Does::Fill { src: 1, len: 1, asked: true, to: false }], 2, true, &mut None).is_err());
+        assert!(plan(&[taken, Does::Read { from: 1, to: 2, asked: true }], 2, true, &mut None, None).is_err());
+        assert!(plan(&[Does::Fill { src: 1, len: 1, asked: true, to: false }], 2, true, &mut None, None).is_err());
         // Reads on the CPU of what it writes: behind it, not ahead of it.
         for read in [Does::Read { from: 900, to: 1001, asked: false }, stuck(1050, 3)] {
-            assert!(plan(&[taken, read], 2, true, &mut None).is_err(), "{read:?} behind");
+            assert!(plan(&[taken, read], 2, true, &mut None, None).is_err(), "{read:?} behind");
             assert_eq!(planned(&[read, taken]), [(1, 0)], "{read:?} ahead");
         }
         // Also of what is taken along.
-        assert!(plan(&[taken, copy(3000, 1000, 10, false), stuck(3005, 1)], 2, true, &mut None).is_err());
+        assert!(plan(&[taken, copy(3000, 1000, 10, false), stuck(3005, 1)], 2, true, &mut None, None).is_err());
         // Into itself, and copies without stage 2.
-        assert!(plan(&[copy(1000, 1050, 100, true)], 2, true, &mut None).is_err());
-        assert!(plan(&[taken], 1, true, &mut None).is_err());
-        assert!(plan(&[fill(1000, 4, true), copy(1000, 5000, 100, false)], 1, true, &mut None).is_err());
+        assert!(plan(&[copy(1000, 1050, 100, true)], 2, true, &mut None, None).is_err());
+        assert!(plan(&[taken], 1, true, &mut None, None).is_err());
+        assert!(plan(&[fill(1000, 4, true), copy(1000, 5000, 100, false)], 1, true, &mut None, None).is_err());
     }
 
     #[test]

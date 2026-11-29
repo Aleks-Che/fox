@@ -59,11 +59,11 @@ if not defined VICTORY_WIDE_SPIN set "VICTORY_WIDE_SPIN=150"
 if not defined VICTORY_LAND_SKIP set "VICTORY_LAND_SKIP=1"
 rem Disable driver background shader recompilation threads (~20% frame drag).
 if not defined VICTORY_D3D12_BACKGROUND set "VICTORY_D3D12_BACKGROUND=0"
-rem The asynchronous list/join paths stay off on NVIDIA: with THIN the head
-rem skin of people in play is not drawn (eyes and teeth are), and JOIN_PARTS
-rem repeats frames of the opening video. Set them to 1 to try instead.
+rem Asynchronous list translation (THIN) stays off on NVIDIA while face/skin
+rem baking races remain under investigation; JOIN_PARTS joins up to 8 parts
+rem per submission within a frame (never across Present or video planes).
 if not defined VICTORY_THIN set "VICTORY_THIN=0"
-if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=0"
+if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=8"
 rem Renderer ports 1 & 5 stay opt-in: on 8 GB NVIDIA cards PORT_CBV=1 can drop
 rem road surfaces and PORT_CONSTANTS+PORT_CBV can raise a C++ exception (#15).
 if not defined VICTORY_PORT_CONSTANTS set "VICTORY_PORT_CONSTANTS=0"

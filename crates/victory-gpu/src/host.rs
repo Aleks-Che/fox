@@ -5,7 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -1332,6 +1332,9 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    /// Fast-path flag: true only when at least one `TwinUse` has `writing == true`,
+    /// avoiding a `twins` mutex lock on every draw/dispatch.
+    twins_writing: AtomicBool,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
@@ -3849,18 +3852,28 @@ fn joins_asked() -> (usize, usize) {
 
 /// Whether the part `next` can be prepared together with `ahead`, which goes
 /// before it and has not been sent: nothing done on the CPU for it reads what
-/// those give their shaders, write back or write when they are done, and it
-/// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
+/// those give their shaders, write back or write when they are done, it
+/// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]), and
+/// neither side carries a video-plane upload ([`Step::Plane`]) or a sparse
+/// mip-mask-sensitive upload ([`Step::TextureReady`]).
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
-    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
+    if next.iter().any(|l| {
+        l.deferred().copies.iter().any(|s| {
+            matches!(s, Step::Copy(..) | Step::Run(_) | Step::Plane(..) | Step::TextureReady(..))
+        })
+    }) {
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
     let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
     for list in &ahead {
         let deferred = list.deferred();
+        if deferred.copies.iter().any(|s| matches!(s, Step::Plane(..) | Step::TextureReady(..))) {
+            return false;
+        }
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
         written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)));
+        written.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -3990,6 +4003,11 @@ pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
 }
 
+/// Wakes the background command-list recycler (`victory-recycle`) when landed
+/// flights are ready to be reset off the `victory-submit` thread.
+static RECYCLE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+static RECYCLE_ON: AtomicBool = AtomicBool::new(false);
+
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
@@ -4000,6 +4018,36 @@ fn land() {
     };
     for (lists, order) in landed {
         crate::list::recycle(lists, &order);
+    }
+}
+
+/// Hands landed lists to `victory-recycle` without stalling `victory-submit`;
+/// falls back to synchronous [`land`] if the recycler thread is not running.
+fn land_async() {
+    if RECYCLE_ON.load(Ordering::Acquire) {
+        RECYCLE_MOVED.notify_one();
+    } else {
+        land();
+    }
+}
+
+fn recycle_worker() {
+    crate::cores::keep_on_fast_cores("victory-recycle");
+    loop {
+        let landed: Vec<_> = {
+            let mut line = line();
+            loop {
+                let lag = bury_lag() as usize;
+                if line.landed.len() > lag {
+                    let n = line.landed.len() - lag;
+                    break line.landed.drain(..n).collect();
+                }
+                line = RECYCLE_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        for (lists, order) in landed {
+            crate::list::recycle(lists, &order);
+        }
     }
 }
 
@@ -4099,6 +4147,10 @@ fn late_threads() {
     HELPER.call_once(|| {
         if let Err(e) = std::thread::Builder::new().name("victory-late-wait".into()).spawn(late_helper) {
             tracing::warn!(error = %e, "no thread to settle submissions sent ahead: they are settled by the calls that follow");
+        }
+        match std::thread::Builder::new().name("victory-recycle".into()).spawn(recycle_worker) {
+            Ok(_) => RECYCLE_ON.store(true, Ordering::Release),
+            Err(e) => tracing::warn!(error = %e, "no thread to recycle landed command lists: resetting on the submit thread"),
         }
         tracing::info!(
             most = late_most(),
@@ -4901,6 +4953,7 @@ impl Host {
                 card_scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                twins_writing: AtomicBool::new(false),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -5772,6 +5825,9 @@ impl Host {
                 ..
             } = &mut *line;
             kept.extend(landed);
+            if RECYCLE_ON.load(Ordering::Relaxed) && kept.len() > bury_lag() as usize {
+                RECYCLE_MOVED.notify_one();
+            }
             in_hand.clear();
             landing.clear();
             // What is still in the air, from the flights that are.
@@ -6036,7 +6092,7 @@ impl Host {
         }
         drop(submitted);
         let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        land_async();
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -6270,6 +6326,9 @@ impl Host {
                 bury(last);
             }
             line().landed.extend(landed);
+            if RECYCLE_ON.load(Ordering::Relaxed) {
+                RECYCLE_MOVED.notify_one();
+            }
         }
         if counted {
             self.log_messages();
@@ -7247,6 +7306,7 @@ impl HostList {
         };
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.twins_writing.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -7417,7 +7477,10 @@ impl HostList {
             // Shaders write the twin when the draw or dispatch runs: what
             // the same one reads of the depth texture is prepared before
             // (`twins_written`).
-            (true, true) => u.writing = true,
+            (true, true) => {
+                u.writing = true;
+                self.twins_writing.store(true, Ordering::Release);
+            }
             (true, false) => u.behind[1] = Some(true),
             (false, _) => {}
         }
@@ -7564,6 +7627,9 @@ impl HostList {
     /// The draw or dispatch just prepared is recorded: the twins it writes
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
+        if !self.twins_writing.swap(false, Ordering::AcqRel) {
+            return;
+        }
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         for u in twins.values_mut().filter(|u| u.writing) {
             u.writing = false;
@@ -12471,6 +12537,27 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn joinable_refuses_plane_uploads_and_allows_independent_parts() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let a = host.new_list().unwrap();
+        let b = host.new_list().unwrap();
+        assert!(super::joinable(std::iter::once(&a), &[&b]));
+        // A video-plane upload on either side prevents joining.
+        let _ = b.plane_upload(64, (0x1000, 64), |_| {});
+        assert!(!super::joinable(std::iter::once(&a), &[&b]));
+        assert!(!super::joinable(std::iter::once(&b), &[&a]));
+        // After close+reset, both lists can be joined again.
+        b.close();
+        b.reset();
+        assert!(super::joinable(std::iter::once(&a), &[&b]));
+        // `Step::Copy` in `next` prevents joining.
+        b.defer_copy(0x2000 as *mut u8, 0x3000 as *const u8, 16);
+        assert!(!super::joinable(std::iter::once(&a), &[&b]));
     }
 }
 
