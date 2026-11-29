@@ -1732,11 +1732,23 @@ pub fn host_settings() -> [u32; 4] {
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_HARDWARE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator that the host's shaders run on AMD RDNA hardware
 /// ([`super::rdna_float`]).
 pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tells the translator that the host's shaders run on a real hardware GPU
+/// rather than Microsoft WARP (disables WARP-only workarounds like the
+/// 6-instruction split `v_cvt_f32_u32`).
+pub fn set_host_hardware(on: bool) {
+    HOST_HARDWARE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn host_hardware() -> bool {
+    HOST_HARDWARE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -1751,7 +1763,14 @@ pub(super) fn host_rdna() -> u32 {
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float()
+    } else {
+        // `MED3` (clamp between ordered non-NaN constants -> FMin(FMax)) and
+        // `LEGACY` (algebraic finite/non-zero proof) are IEEE-exact on all
+        // GPUs, not AMD-specific.
+        super::rdna_float() & (super::rdna::MED3 | super::rdna::LEGACY)
+    }
 }
 
 /// The refusal of a first half of an interpolation whose result is read
@@ -3818,6 +3837,7 @@ impl<'a> Lower<'a> {
             139,
             &[h, byte, iu, mask, align],
         );
+        self.s.m.tag(r, Tag::Pure);
         let f0 = self.s.m.extract(c, r, 0);
         let f1 = self.s.m.extract(c, r, 1);
         let lo = self.as_int(f0);
@@ -3854,7 +3874,10 @@ impl<'a> Lower<'a> {
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        use super::shader::{
+            MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MEMORY_REFUSED, SLOT_FAULTS,
+            SLOT_MEMORY, USER_MEMORY_BASE,
+        };
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -3882,15 +3905,18 @@ impl<'a> Lower<'a> {
             139,
             &[directory, at, iu, both, align],
         );
+        self.s.m.tag(entry, Tag::Pure);
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
-        let mask = k(self, !MEMORY_READ_ONLY);
+        let mask = k(self, !(MEMORY_READ_ONLY | MEMORY_REFUSED));
         let copy = self.s.m.bin(c, Bin::And, number, mask);
-        // A page without a copy: its number, at a place by the number. In a
-        // branch: the notes lie in the PC's memory, and a store there with
-        // every node of every ray would be most of what a trace does.
+        // A page without a copy that has not been marked refused: note its
+        // number once so the host can map it on the next frame. Entries marked
+        // MEMORY_REFUSED still have copy == 0 (null view, unmapped) but skip
+        // the fault branch completely, preventing persistent fault storms on
+        // invalid or uncommitted pointers.
         let zero = k(self, 0);
-        let mut missing = self.s.m.cmp(c, pred::EQ, copy, zero);
+        let mut missing = self.s.m.cmp(c, pred::EQ, number, zero);
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
@@ -6347,7 +6373,7 @@ impl<'a> Lower<'a> {
             // A write still meets: the original wave finished the previous access on every
             // lane before the next one, and two writes may name the same dword.
             let write = !name.starts_with("ds_read");
-            let owed = !self.half_meet || write || self.lds_run != Some(false);
+            let owed = write || self.lds_run != Some(false);
             if owed {
                 if self.half_meet && !self.reached_by_group() && self.both_halves(self.cur_ir) {
                     if write {
@@ -6358,9 +6384,7 @@ impl<'a> Lower<'a> {
                 }
                 self.cur = self.order_waves(self.cur, self.reached_by_group());
             }
-            if self.half_meet {
-                self.lds_run = Some(write);
-            }
+            self.lds_run = Some(write);
         }
         // The structure builder's threads take turns through atomics (a tree
         // built from its leaves up): what one wrote before its atomic is
@@ -6377,6 +6401,7 @@ impl<'a> Lower<'a> {
             Fields::Sop { .. } => self.sop(inst),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
+                self.lds_run = None;
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
                 // s_barrier make those writes visible on the console).
@@ -8687,6 +8712,7 @@ impl<'a> Lower<'a> {
             139,
             &[h, byte, iu, mask, align],
         );
+        self.s.m.tag(r, Tag::Pure);
         let f = self.s.m.extract(c, r, 0);
         let v = self.as_int(f);
         self.strides.insert(key, v);
@@ -9561,17 +9587,21 @@ impl<'a> Lower<'a> {
                 float(self, r)
             }
             "v_cvt_f32_u32" => {
-                // WARP can misround a full-width uitofp. Each 16-bit
-                // half and the scaled high half are exact in f32, so the
-                // sum rounds just once, whether the host fuses FMad or not.
                 let a = s(self, 0)?;
-                let (shift, mask) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
-                let hi = self.s.m.bin(c, Bin::LShr, a, shift);
-                let lo = self.s.m.bin(c, Bin::And, a, mask);
-                let hi = self.s.m.cast(c, Cast::SiToFp, hi, self.s.t.f32);
-                let lo = self.s.m.cast(c, Cast::SiToFp, lo, self.s.t.f32);
-                let scale = self.s.m.f32(65_536.0f32.to_bits());
-                let r = self.fmad(hi, scale, lo);
+                let r = if host_hardware() {
+                    self.s.m.cast(c, Cast::UiToFp, a, self.s.t.f32)
+                } else {
+                    // WARP can misround a full-width uitofp. Each 16-bit
+                    // half and the scaled high half are exact in f32, so the
+                    // sum rounds just once, whether the host fuses FMad or not.
+                    let (shift, mask) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+                    let hi = self.s.m.bin(c, Bin::LShr, a, shift);
+                    let lo = self.s.m.bin(c, Bin::And, a, mask);
+                    let hi = self.s.m.cast(c, Cast::SiToFp, hi, self.s.t.f32);
+                    let lo = self.s.m.cast(c, Cast::SiToFp, lo, self.s.t.f32);
+                    let scale = self.s.m.f32(65_536.0f32.to_bits());
+                    self.fmad(hi, scale, lo)
+                };
                 float(self, r)
             }
             "v_cvt_f32_i32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1" | "v_cvt_f32_ubyte2"

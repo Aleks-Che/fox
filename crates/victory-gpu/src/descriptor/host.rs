@@ -116,6 +116,7 @@ pub(crate) struct HostHeap {
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
+    gpu: u64,
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
     count: u32,
@@ -157,9 +158,9 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
-    /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    /// Where the search for free dynamic slots starts, and a 1-bit-per-slot
+    /// bitmap of taken slots (by lists not yet reset).
+    next: Mutex<(u32, Vec<u64>)>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -177,11 +178,15 @@ pub(crate) struct HostHeap {
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
-    /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
-    /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
-    strides: Option<(ID3D12Resource, u64, usize)>,
-    /// The title address of each view heap slot, in two dwords.
-    addresses: Option<(ID3D12Resource, u64, usize)>,
+    /// (`victory_shader::emit::SLOT_STRIDES`): mirrored in `DEFAULT` VRAM
+    /// from an upload staging buffer via dirty 4 KiB pages before submit.
+    strides: Option<std::sync::Arc<CardTable>>,
+    /// The title address of each view heap slot, in two dwords (mirrored in
+    /// `DEFAULT` VRAM like `strides`).
+    addresses: Option<std::sync::Arc<CardTable>>,
+    /// Per title slot, 2-bit tracking flags (`KIND_TEX`, `KIND_PLACED`) so
+    /// buffer-only writes skip `self.textures` and `self.placed` locks.
+    slot_kinds: Box<[std::sync::atomic::AtomicU8]>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -220,6 +225,220 @@ pub(crate) struct HostHeap {
 /// texture code, which has no heap at hand ([`next_start`],
 /// [`first_viewed`]).
 static PLACED_SPANS: Mutex<Vec<std::sync::Weak<Mutex<Spans>>>> = Mutex::new(Vec::new());
+
+const KIND_TEX: u8 = 1;
+const KIND_PLACED: u8 = 2;
+
+const CARD_TABLE_PAGE: usize = 4096;
+
+fn card_tables_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_TABLES").is_none_or(|v| v != "0"))
+}
+
+/// Host-managed shader metadata buffer (`SLOT_STRIDES`, `SLOT_VIEW_ADDRESSES`):
+/// CPU writes into the persistently mapped `UPLOAD` staging buffer and marks
+/// dirty 4 KiB pages; before submission, dirty page runs are copied into a
+/// `DEFAULT` VRAM copy so shaders read from GDDR/L2 instead of PCIe RAM.
+pub(crate) struct CardTable {
+    staging: ID3D12Resource,
+    data: usize,
+    card: ID3D12Resource,
+    gpu: u64,
+    on_card: bool,
+    bytes: u64,
+    dirty: Box<[std::sync::atomic::AtomicU64]>,
+}
+
+// SAFETY: D3D12 resources are free-threaded; `data` is the persistent mapping
+// of `staging` written via aligned atomic/volatile word stores.
+unsafe impl Send for CardTable {}
+// SAFETY: as above.
+unsafe impl Sync for CardTable {}
+
+static CARD_TABLES: Mutex<Vec<std::sync::Weak<CardTable>>> = Mutex::new(Vec::new());
+static CARD_TABLES_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl CardTable {
+    fn new(host: &crate::host::Host, bytes: u64, label: &'static str) -> Option<std::sync::Arc<Self>> {
+        let (staging, data) = host.upload_buffer(bytes)?;
+        // SAFETY: the buffer's whole mapping.
+        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+        crate::host::name(&staging, || format!("{label} (staging)"));
+        let (card, on_card) = if card_tables_on()
+            && let Some(card) = host.default_srv_buffer(bytes)
+        {
+            crate::host::name(&card, || label.to_owned());
+            (card, true)
+        } else {
+            (staging.clone(), false)
+        };
+        // SAFETY: a live buffer.
+        let gpu = unsafe { card.GetGPUVirtualAddress() };
+        let pages = (bytes as usize).div_ceil(CARD_TABLE_PAGE);
+        let words = pages.div_ceil(64);
+        let dirty = (0..words)
+            .map(|_| std::sync::atomic::AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let table = std::sync::Arc::new(Self {
+            staging,
+            data: data as usize,
+            card,
+            gpu,
+            on_card,
+            bytes,
+            dirty,
+        });
+        if on_card {
+            let mut tables = CARD_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+            tables.retain(|w| w.strong_count() != 0);
+            tables.push(std::sync::Arc::downgrade(&table));
+        }
+        Some(table)
+    }
+
+    #[inline]
+    fn mark_dirty(&self, byte_offset: usize) {
+        if !self.on_card {
+            return;
+        }
+        let page = byte_offset / CARD_TABLE_PAGE;
+        let word = page >> 6;
+        if let Some(slot) = self.dirty.get(word) {
+            let bit = 1u64 << (page & 63);
+            slot.fetch_or(bit, std::sync::atomic::Ordering::Release);
+            CARD_TABLES_DIRTY.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&self, index: u32, word: u32) {
+        // SAFETY: caller bounds-checks `index` within `bytes / 4`.
+        unsafe { (self.data as *mut u32).add(index as usize).write_volatile(word) };
+        self.mark_dirty(index as usize * 4);
+    }
+
+    #[inline]
+    fn write_u64(&self, index: u32, value: u64) {
+        let words = self.data as *mut u32;
+        // SAFETY: caller bounds-checks `index` within `bytes / 8`.
+        unsafe {
+            words.add(index as usize * 2).write_volatile(value as u32);
+            words.add(index as usize * 2 + 1).write_volatile((value >> 32) as u32);
+        }
+        self.mark_dirty(index as usize * 8);
+    }
+
+    fn drain_dirty_spans(&self) -> Vec<(u64, u64)> {
+        let mut spans = Vec::new();
+        let mut run_start: Option<usize> = None;
+        let mut run_end: usize = 0;
+        for (w, slot) in self.dirty.iter().enumerate() {
+            let mut bits = slot.swap(0, std::sync::atomic::Ordering::AcqRel);
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let page = (w << 6) + tz;
+                match run_start {
+                    Some(_) if page == run_end => run_end = page + 1,
+                    Some(start) => {
+                        let off = (start * CARD_TABLE_PAGE) as u64;
+                        let len = ((run_end - start) * CARD_TABLE_PAGE) as u64;
+                        spans.push((off, len.min(self.bytes.saturating_sub(off))));
+                        run_start = Some(page);
+                        run_end = page + 1;
+                    }
+                    None => {
+                        run_start = Some(page);
+                        run_end = page + 1;
+                    }
+                }
+            }
+        }
+        if let Some(start) = run_start {
+            let off = (start * CARD_TABLE_PAGE) as u64;
+            let len = ((run_end - start) * CARD_TABLE_PAGE) as u64;
+            spans.push((off, len.min(self.bytes.saturating_sub(off))));
+        }
+        spans
+    }
+}
+
+/// Fast lock-free check for whether any `DEFAULT` VRAM metadata table has
+/// pending dirty 4 KiB pages to copy before submission.
+pub(crate) fn card_tables_dirty() -> bool {
+    CARD_TABLES_DIRTY.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Records `CopyBufferRegion` + batched `SRV <-> COPY_DEST` transitions on
+/// `list` for every `CardTable` with dirty pages. Returns the live tables
+/// touched so the caller keeps both `card` and `staging` alive through the
+/// prelude's GPU fence.
+pub(crate) fn sync_card_tables(list: &ID3D12GraphicsCommandList) -> Vec<std::sync::Arc<CardTable>> {
+    if !CARD_TABLES_DIRTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return Vec::new();
+    }
+    let live: Vec<std::sync::Arc<CardTable>> = {
+        let mut tables = CARD_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(tables.len());
+        tables.retain(|w| match w.upgrade() {
+            Some(t) => {
+                out.push(t);
+                true
+            }
+            None => false,
+        });
+        out
+    };
+    let mut work: Vec<(std::sync::Arc<CardTable>, Vec<(u64, u64)>)> = Vec::new();
+    for table in live {
+        let spans = table.drain_dirty_spans();
+        if !spans.is_empty() {
+            work.push((table, spans));
+        }
+    }
+    if work.is_empty() {
+        return Vec::new();
+    }
+    let srv_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    let make_barrier = |res: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: borrowed pointer kept alive by `work` / caller.
+                pResource: unsafe { std::mem::transmute_copy(res) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    };
+    let to_copy: Vec<D3D12_RESOURCE_BARRIER> = work
+        .iter()
+        .map(|(t, _)| make_barrier(&t.card, srv_state, D3D12_RESOURCE_STATE_COPY_DEST))
+        .collect();
+    let to_srv: Vec<D3D12_RESOURCE_BARRIER> = work
+        .iter()
+        .map(|(t, _)| make_barrier(&t.card, D3D12_RESOURCE_STATE_COPY_DEST, srv_state))
+        .collect();
+    // SAFETY: `list` is open; every `card` buffer starts in `srv_state` and
+    // returns to `srv_state`; all spans lie within `bytes`.
+    unsafe {
+        list.ResourceBarrier(&to_copy);
+        for (table, spans) in &work {
+            for &(offset, len) in spans {
+                if len > 0 {
+                    list.CopyBufferRegion(&table.card, offset, &table.staging, offset, len);
+                }
+            }
+        }
+        list.ResourceBarrier(&to_srv);
+    }
+    work.into_iter().map(|(t, _)| t).collect()
+}
 
 /// Where the next texture placed inside `[start, end)` starts, past the
 /// first bytes of the one at `start` ([`HEAD`]): what is there of the
@@ -1599,29 +1818,13 @@ impl HostHeap {
         let strides = (!sampler)
             .then(|| {
                 let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
-                let (buffer, data) = host.upload_buffer(bytes)?;
-                // SAFETY: the buffer's whole mapping; a live buffer.
-                let gpu = unsafe {
-                    std::ptr::write_bytes(data, 0, bytes as usize);
-                    buffer.GetGPUVirtualAddress()
-                };
-                crate::host::name(&buffer, || "element strides by view heap slot".to_owned());
-                Some((buffer, gpu, data as usize))
+                CardTable::new(host, bytes, "element strides by view heap slot")
             })
             .flatten();
         let addresses = (!sampler)
             .then(|| {
                 let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 8;
-                let (buffer, data) = host.upload_buffer(bytes)?;
-                // SAFETY: the buffer's whole mapping; a live buffer.
-                let gpu = unsafe {
-                    std::ptr::write_bytes(data, 0, bytes as usize);
-                    buffer.GetGPUVirtualAddress()
-                };
-                crate::host::name(&buffer, || {
-                    "title view addresses by view heap slot".to_owned()
-                });
-                Some((buffer, gpu, data as usize))
+                CardTable::new(host, bytes, "title view addresses by view heap slot")
             })
             .flatten();
         let h = HostHeap {
@@ -1629,6 +1832,7 @@ impl HostHeap {
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
             cpu,
+            gpu,
             step,
             count,
             dynamic: extra,
@@ -1645,11 +1849,15 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
-            next: Mutex::new((0, vec![false; extra as usize])),
+            next: Mutex::new((0, vec![0u64; (extra as usize).div_ceil(64)])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             addresses,
+            slot_kinds: (0..if sampler { 0 } else { count as usize })
+                .map(|_| std::sync::atomic::AtomicU8::new(0))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: Mutex::default(),
@@ -1750,6 +1958,137 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     unsafe { host.device.CreateSampler(&desc, at) };
 }
 
+fn bitmap_set(bits: &mut [u64], first: usize, n: usize) {
+    let mut at = first;
+    let mut left = n;
+    while left > 0 {
+        let w = at >> 6;
+        let off = at & 63;
+        let take = left.min(64 - off);
+        let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << off };
+        bits[w] |= mask;
+        at += take;
+        left -= take;
+    }
+}
+
+fn bitmap_clear(bits: &mut [u64], first: usize, n: usize) -> u32 {
+    let mut at = first;
+    let mut left = n;
+    let mut cleared = 0u32;
+    while left > 0 {
+        let w = at >> 6;
+        let off = at & 63;
+        let take = left.min(64 - off);
+        let mask = if take == 64 { u64::MAX } else { ((1u64 << take) - 1) << off };
+        let prev = bits[w];
+        cleared += (prev & mask).count_ones();
+        bits[w] = prev & !mask;
+        at += take;
+        left -= take;
+    }
+    cleared
+}
+
+fn bitmap_find_run(bits: &[u64], from: usize, to: usize, n: usize) -> Option<usize> {
+    if n == 0 || to.saturating_sub(from) < n {
+        return None;
+    }
+    if n == 1 {
+        let mut at = from;
+        while at < to {
+            let w = at >> 6;
+            let off = at & 63;
+            let avail = (to - at).min(64 - off);
+            let mask = if avail == 64 { u64::MAX } else { ((1u64 << avail) - 1) << off };
+            let free = (!bits[w]) & mask;
+            if free != 0 {
+                return Some((w << 6) + free.trailing_zeros() as usize);
+            }
+            at += avail;
+        }
+        return None;
+    }
+    let mut run = 0usize;
+    let mut at = from;
+    while at < to {
+        let w = at >> 6;
+        let off = at & 63;
+        let avail = (to - at).min(64 - off);
+        let word = bits[w];
+        if off == 0 && avail == 64 {
+            if word == u64::MAX {
+                run = 0;
+                at += 64;
+                continue;
+            }
+            if word == 0 {
+                if run + 64 >= n {
+                    return Some(at - run);
+                }
+                run += 64;
+                at += 64;
+                continue;
+            }
+        }
+        let mut pos = off;
+        let end_bit = off + avail;
+        while pos < end_bit {
+            let shifted = word >> pos;
+            if shifted & 1 == 0 {
+                let zeros = if shifted == 0 {
+                    end_bit - pos
+                } else {
+                    (shifted.trailing_zeros() as usize).min(end_bit - pos)
+                };
+                if run + zeros >= n {
+                    return Some((w << 6) + pos - run);
+                }
+                run += zeros;
+                pos += zeros;
+            } else {
+                run = 0;
+                let ones = (shifted.trailing_ones() as usize).min(end_bit - pos);
+                pos += ones;
+            }
+        }
+        at += avail;
+    }
+    None
+}
+
+fn bitmap_largest_free(bits: &[u64], end: usize) -> usize {
+    let mut run = 0usize;
+    let mut best = 0usize;
+    let mut at = 0usize;
+    while at < end {
+        let w = at >> 6;
+        let avail = (end - at).min(64);
+        let word = bits[w];
+        if avail == 64 && word == 0 {
+            run += 64;
+            best = best.max(run);
+            at += 64;
+            continue;
+        }
+        if avail == 64 && word == u64::MAX {
+            run = 0;
+            at += 64;
+            continue;
+        }
+        for bit in 0..avail {
+            if (word >> bit) & 1 == 0 {
+                run += 1;
+                best = best.max(run);
+            } else {
+                run = 0;
+            }
+        }
+        at += avail;
+    }
+    best
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -1765,40 +2104,23 @@ impl HostHeap {
         let (next, taken) = &mut *guard;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let n = n as usize;
-        // Search from `next` on, then from the start (extending past cursor by
-        // n - 1 so contiguous runs crossing the cursor are not missed).
+        let n_usize = n as usize;
         let cursor = *next as usize;
         let end = self.dynamic as usize;
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        let starts = (cursor..end).chain(0..second_end);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { usize::MAX } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let second_end = cursor.saturating_add(n_usize.saturating_sub(1)).min(end);
+        let found = if enough {
+            bitmap_find_run(taken, cursor, end, n_usize)
+                .or_else(|| bitmap_find_run(taken, 0, second_end, n_usize))
+        } else {
+            None
+        };
         let Some(first) = found else {
             if enough {
-                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
             }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
-                let mut run = 0;
-                let mut largest_free = 0;
-                for &occupied in taken.iter() {
-                    run = if occupied { 0 } else { run + 1 };
-                    largest_free = largest_free.max(run);
-                }
+                let largest_free = bitmap_largest_free(taken, end);
                 tracing::warn!(n, largest_free,
                     free = self.free.load(std::sync::atomic::Ordering::Relaxed),
                     capacity = self.dynamic,
@@ -1814,9 +2136,9 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % end) as u32;
+        bitmap_set(taken, first, n_usize);
+        self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
+        *next = ((first + n_usize) % end) as u32;
         Some(self.count + first as u32)
     }
 
@@ -1834,22 +2156,22 @@ impl HostHeap {
     /// The GPU address of the table of element strides by title slot (view
     /// heaps).
     pub(crate) fn strides_gpu(&self) -> Option<u64> {
-        self.strides.as_ref().map(|s| s.1)
+        self.strides.as_ref().map(|s| s.gpu)
     }
 
     /// The table's buffer, for a list to hold.
     pub(crate) fn strides_buffer(&self) -> Option<&ID3D12Resource> {
-        self.strides.as_ref().map(|s| &s.0)
+        self.strides.as_ref().map(|s| &s.card)
     }
 
     /// The GPU address of the table of title-view addresses by slot.
     pub(crate) fn addresses_gpu(&self) -> Option<u64> {
-        self.addresses.as_ref().map(|a| a.1)
+        self.addresses.as_ref().map(|a| a.gpu)
     }
 
     /// The address table's buffer, for a list to hold.
     pub(crate) fn addresses_buffer(&self) -> Option<&ID3D12Resource> {
-        self.addresses.as_ref().map(|a| &a.0)
+        self.addresses.as_ref().map(|a| &a.card)
     }
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
@@ -2734,22 +3056,35 @@ impl HostHeap {
         if self.sampler {
             return Vec::new();
         }
+        use std::sync::atomic::Ordering::Relaxed;
         // Measured for the texture side of the same gap (textures a shader
         // picks by a computed index are neither made, if placed, nor
         // uploaded): slots written with a placed texture view, and with a
         // view of a texture object.
         let texture = match view {
             Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
-                PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                PLACED_TEXTURE_SLOTS.fetch_add(1, Relaxed);
                 true
             }
             Some(View::Shader(r, _)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
-                OBJECT_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                OBJECT_TEXTURE_SLOTS.fetch_add(1, Relaxed);
                 true
             }
             _ => false,
         };
-        self.queue_texture(index, texture, seen, crate::frame::current());
+        let kind_slot = self.slot_kinds.get(index as usize);
+        let prev_kind = kind_slot.map_or(KIND_TEX | KIND_PLACED, |k| k.load(Relaxed));
+        if texture {
+            if let Some(k) = kind_slot {
+                k.fetch_or(KIND_TEX, Relaxed);
+            }
+            self.queue_texture(index, true, seen, crate::frame::current());
+        } else if prev_kind & KIND_TEX != 0 {
+            if let Some(k) = kind_slot {
+                k.fetch_and(!KIND_TEX, Relaxed);
+            }
+            self.queue_texture(index, false, seen, crate::frame::current());
+        }
         // The memory a placed texture view describes. Not for a slot
         // tables read (thousands of writes a frame, each read by its
         // draw): no pass looks at it, and the same texture's view in a
@@ -2767,14 +3102,16 @@ impl HostHeap {
             }
             _ => None,
         };
-        let stale = {
-            use std::sync::atomic::Ordering::Relaxed;
+        let stale = if placed_view.is_some() || prev_kind & KIND_PLACED != 0 {
             let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             let span = placed_view.and_then(|(resource, start, first, held)| {
                 Some((start, start.saturating_add(placed.bytes(resource)?), first, held))
             });
             match span {
                 Some((start, end, first, held)) => {
+                    if let Some(k) = kind_slot {
+                        k.fetch_or(KIND_PLACED, Relaxed);
+                    }
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     placed.rule = stale_rule();
@@ -2785,13 +3122,18 @@ impl HostHeap {
                     stale.into_iter().map(|slot| (slot, self.made.get(slot).unwrap_or(0))).collect()
                 }
                 None => {
+                    if let Some(k) = kind_slot {
+                        k.fetch_and(!KIND_PLACED, Relaxed);
+                    }
                     placed.forget(index);
                     Vec::new()
                 }
             }
+        } else {
+            Vec::new()
         };
         if !stale.is_empty() {
-            STALE[0].fetch_add(stale.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            STALE[0].fetch_add(stale.len() as u64, Relaxed);
             let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             for &(slot, _) in &stale {
                 textures.remove(slot);
@@ -2816,31 +3158,20 @@ impl HostHeap {
     /// the host's [`victory_shader::emit::SLOT_STRIDES`] table.
     #[inline]
     fn write_stride(&self, index: u32, word: u32) {
-        if let Some((_, _, data)) = &self.strides
+        if let Some(table) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            // SAFETY: inside the mapping; shaders read it while we write (a
-            // single aligned dword: either value is one the slot had, and
-            // dynamic slots are exclusively owned until submission finishes).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+            table.write_u32(index, word);
         }
     }
 
     /// Writes a title view address as two dwords at view heap slot `index`.
     #[inline]
     fn write_address(&self, index: u32, addr: u64) {
-        if let Some((_, _, data)) = &self.addresses
+        if let Some(table) = &self.addresses
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            let words = *data as *mut u32;
-            // SAFETY: inside the mapping; both aligned dwords are within the
-            // slot's eight bytes.
-            unsafe {
-                words.add(index as usize * 2).write_volatile(addr as u32);
-                words
-                    .add(index as usize * 2 + 1)
-                    .write_volatile((addr >> 32) as u32);
-            }
+            table.write_u64(index, addr);
         }
     }
 
@@ -2852,13 +3183,35 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.count) else {
             return;
         };
+        let end = at.saturating_add(n).min(self.dynamic) as usize;
+        if (at as usize) >= end {
+            return;
+        }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let end = (at + n).min(self.dynamic) as usize;
-        if let Some(slots) = guard.1.get_mut(at as usize..end) {
-            let given = slots.iter().filter(|taken| **taken).count() as u32;
+        let given = bitmap_clear(&mut guard.1, at as usize, end - at as usize);
+        self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+        self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Gives back many dynamic slot ranges of this heap under a single lock.
+    pub(crate) fn release_many(&self, ranges: &[(usize, u32, u32)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut given = 0u32;
+        for &(_, first, n) in ranges {
+            let Some(at) = first.checked_sub(self.count) else {
+                continue;
+            };
+            let end = at.saturating_add(n).min(self.dynamic) as usize;
+            if (at as usize) < end {
+                given += bitmap_clear(&mut guard.1, at as usize, end - at as usize);
+            }
+        }
+        if given > 0 {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-            slots.fill(false);
         }
     }
 
@@ -3146,11 +3499,10 @@ impl HostHeap {
     }
 
     /// The shader-visible handle of slot `index`.
+    #[inline]
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
-        // SAFETY: a live shader-visible heap.
-        let start = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart().ptr };
         D3D12_GPU_DESCRIPTOR_HANDLE {
-            ptr: start + u64::from(index) * u64::from(self.step),
+            ptr: self.gpu + u64::from(index) * u64::from(self.step),
         }
     }
 
@@ -6024,25 +6376,46 @@ mod tests {
     }
 
     #[test]
+    fn bitmap_allocator_handles_word_boundaries_and_batch_release() {
+        let mut bits = vec![0u64; 3]; // 192 slots
+        assert_eq!(bitmap_find_run(&bits, 0, 192, 1), Some(0));
+        bitmap_set(&mut bits, 0, 64);
+        assert_eq!(bitmap_find_run(&bits, 0, 192, 1), Some(64));
+        // Occupy bit 130 so a run of 70 across word boundary 64..134 does not fit,
+        // while 66 (64..130) does fit.
+        bitmap_set(&mut bits, 130, 1);
+        assert_eq!(bitmap_find_run(&bits, 0, 192, 70), None);
+        assert_eq!(bitmap_find_run(&bits, 0, 192, 66), Some(64));
+        bitmap_set(&mut bits, 60, 10); // straddles word 0 and word 1
+        assert_eq!(bitmap_find_run(&bits, 60, 130, 60), Some(70));
+        assert_eq!(bitmap_clear(&mut bits, 60, 10), 10);
+        assert_eq!(bitmap_clear(&mut bits, 60, 10), 0); // already cleared
+        assert_eq!(bitmap_find_run(&bits, 60, 192, 70), Some(60));
+        assert_eq!(bitmap_largest_free(&bits, 192), 70);
+    }
+
+    #[test]
     fn dynamic_slots_populate_and_clear_stride_table() {
         use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
         let Some(heap) = HostHeap::new(false, 4) else {
             return; // no host GPU
         };
-        let Some((_, _, data)) = heap.strides else {
+        let Some(strides) = &heap.strides else {
             panic!("view heap should allocate strides table");
         };
+        let data = strides.data;
         let read_stride = |slot: u32| -> u32 {
             // SAFETY: inside `SLOT_STRIDES_COUNT` mapping of `heap.strides`.
             unsafe { *(data as *const u32).add(slot as usize) }
         };
-        let Some((_, _, addresses)) = &heap.addresses else {
+        let Some(addresses) = &heap.addresses else {
             panic!("view heap should allocate addresses table");
         };
+        let addr_data = addresses.data;
         let read_address = |slot: u32| -> u64 {
             // SAFETY: inside `SLOT_STRIDES_COUNT` mapping of `heap.addresses`.
             unsafe {
-                let words = *addresses as *const u32;
+                let words = addr_data as *const u32;
                 u64::from(*words.add(slot as usize * 2))
                     | u64::from(*words.add(slot as usize * 2 + 1)) << 32
             }

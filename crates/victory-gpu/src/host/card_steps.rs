@@ -491,6 +491,16 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     let cut = place(placed)? + 1;
     let apart = place(reader)? >= cut;
     crate::port_rt::count(if apart { crate::port_rt::CUT } else { crate::port_rt::SAME_LIST });
+    if !apart {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                placed = ?does[placed],
+                reader = ?does[reader],
+                "renderer port RT: first same-list step behind a copy at its place"
+            );
+        });
+    }
     apart.then_some(cut)
 }
 

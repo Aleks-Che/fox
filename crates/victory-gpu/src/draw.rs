@@ -623,8 +623,9 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, first, n);
+        if !self.dynamic.is_empty() {
+            crate::descriptor::release_dynamic_many(&self.dynamic);
+            self.dynamic.clear();
         }
         self.fresh_tables.clear();
         self.recording = 0;
@@ -4121,6 +4122,10 @@ impl State {
                                 }
                                 None => crate::port_cbv::copied(true),
                             }
+                        }
+                        if let Some((buffer, gpu)) = list.placed_card_cbv(address as usize, size as usize) {
+                            host.constant_at(index, &buffer, gpu, size);
+                            continue;
                         }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);

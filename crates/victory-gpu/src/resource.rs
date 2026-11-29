@@ -1270,9 +1270,11 @@ struct Hosted {
 #[cfg(windows)]
 pub(crate) fn held_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0") && !crate::tiles::wanted()
-    })
+    // Stay active alongside `VICTORY_LEVELS_ON_DEMAND=1`: sparse tiles cover
+    // large textures (>= `tiles::floor()`), while `held_only` trims unmapped
+    // upper mips on all smaller non-tiled textures (< 1 MiB) so they neither
+    // waste gigabytes of VRAM nor hash overlapping neighbor textures.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0"))
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
@@ -1384,7 +1386,7 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    if host.tiled.is_some() || host.base == 0 || host.base <= base_level(&r.desc, first) {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -1654,9 +1656,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             }
         }
         // The levels views show ([`held_only`]), those of the slots shaders
-        // pick by index among them.
+        // pick by index among them. Tiled textures (`tiles`) keep `base = 0`
+        // and map their levels on demand; all non-tiled textures trim unmapped
+        // upper mips here.
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+        if tiled.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -1776,8 +1780,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < budget / 100 * room_percent()
+            let limit = budget / 100 * room_percent();
+            // Do not let fragmented slack in `pool::texture_room()` mask raw
+            // DXGI usage that is already spilling into shared system RAM.
+            used < limit
+                && used.saturating_sub(crate::pool::texture_room())
+                    + crate::shadow::card_room_kept()
+                    + targets_room_kept()
+                    < limit
         }
         None => filled < WITHOUT_BUDGET,
     }
@@ -2125,11 +2135,11 @@ pub(crate) fn let_go_idle() {
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
+        Some([budget, raw_used, ..]) if keep => {
+            let adjusted = raw_used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            crate::host::vram_keep(budget, used)
+            crate::host::vram_keep(budget, raw_used.max(adjusted))
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
@@ -2154,6 +2164,7 @@ pub(crate) fn let_go_idle() {
     // each look, the next one at the next: a play has over 100,000
     // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
     const PART: usize = 8192;
+    const UNMAPPED_IDLE_MS: u64 = 5_000;
     static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
@@ -2166,6 +2177,7 @@ pub(crate) fn let_go_idle() {
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
+    let mut unmapped_checked = 0usize;
     let began = std::time::Instant::now();
     for at in sweep_batch(&all, from, part).chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
@@ -2180,13 +2192,28 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
             continue;
         }
+        let mut stale = crate::host::long_ago(used, idle_ms, IDLE_FRAMES);
+        // Proactively reclaim placed textures whose title memory was already
+        // unmapped (streamed out) so dead copies do not accumulate for minutes.
+        if !stale
+            && unmapped_checked < 1024
+            && r.host.placed.load(Relaxed)
+            && crate::host::long_ago(used, UNMAPPED_IDLE_MS, IDLE_FRAMES)
+        {
+            unmapped_checked += 1;
+            stale = !crate::texture::committed(r.data().cast_const(), 1);
+        }
+        if !stale {
+            continue;
+        }
+        let min_idle = if crate::host::long_ago(used, idle_ms, IDLE_FRAMES) { idle_ms } else { UNMAPPED_IDLE_MS };
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                crate::host::long_ago(r.host.used.load(Relaxed), min_idle, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
             });

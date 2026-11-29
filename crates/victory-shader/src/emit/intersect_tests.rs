@@ -624,6 +624,17 @@ fn the_64_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
 }
 
 #[test]
+fn a_128_byte_box_node_crossing_a_64k_page_boundary_matches_on_the_card() {
+    // Place the scene so nodes straddle a 64 KiB page boundary (`0x...FFC0` -> `0x...0000`)
+    // at both 64-byte alignments, exercising both the same-page fast path and the
+    // cross-page lookup in `bvh_second_half_words`.
+    for base in [0x12_3456_F600u64, 0x12_3456_F640u64] {
+        let _memory = Memory::at(base);
+        run(true, WHOLE, base + u64::from(NODES), true);
+    }
+}
+
+#[test]
 fn the_32_bit_node_test_over_title_memory_matches_the_reference_on_the_card() {
     // The title's other way: the structure's address in the descriptor
     // (in 256-byte units, 40 bits), a 32-bit pointer from there. Here with

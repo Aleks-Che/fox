@@ -62,7 +62,7 @@ thread_local! {
 /// card's way only by the old rule (the order lets them through); cut behind
 /// such a copy; left to wait, as the step in its way is in the copy's own list;
 /// submissions refused for it with the switch off.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 pub(crate) const BY_ORDER: usize = 0;
 pub(crate) const CUT: usize = 1;
 pub(crate) const SAME_LIST: usize = 2;
@@ -70,9 +70,63 @@ pub(crate) const REFUSED_OFF: usize = 3;
 /// Fills that take their bytes out of the source of a copy at its place ahead
 /// of them in their list (`HostList::forward_fill`).
 pub(crate) const FORWARDED: usize = 4;
+/// Constant buffers behind a copy at its place in the same list that snapshot
+/// the destination host copy on the card instead of deferring a CPU fill.
+pub(crate) const CARD_CBV: usize = 5;
 
 pub(crate) fn count(what: usize) {
     COUNTS[what].fetch_add(1, Relaxed);
+}
+
+/// What a step of a list does, as [`placed_source`] sees it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PlacedSeen {
+    /// A copy at its place: destination `[dst, dst + len)` in host copy `shadow`.
+    Placed { dst: usize, len: usize, shadow: usize },
+    /// A shader write to `[from, to)` through host copy `shadow`.
+    GpuWrite { shadow: usize, from: usize, to: usize },
+    /// A CPU copy writing `[from, to)`.
+    CpuWrite(usize, usize),
+    /// It may write anywhere.
+    Anything,
+    /// It writes no title memory.
+    Nothing,
+}
+
+/// Whether `[src, src + len)` was written earlier in this list by a copy at its
+/// place (`PlacedSeen::Placed`) and its destination host copy still holds the
+/// authoritative bytes at this point in the list (allowing any subsequent shader
+/// writes through the same host copy, and rejecting CPU copies, `Anything`, or
+/// shader writes through a different host copy). Returns that host copy's id.
+pub(crate) fn placed_source(steps: impl Iterator<Item = PlacedSeen>, src: usize, len: usize) -> Option<usize> {
+    let to = src.checked_add(len)?;
+    if len == 0 {
+        return None;
+    }
+    let meet = |a: usize, b: usize, c: usize, d: usize| a < d && c < b;
+    let mut gpu_writers: Vec<usize> = Vec::new();
+    for step in steps {
+        match step {
+            PlacedSeen::Placed { dst, len: n, shadow } => {
+                if meet(dst, dst + n, src, to) {
+                    return gpu_writers.iter().all(|&s| s == shadow).then_some(shadow);
+                }
+            }
+            PlacedSeen::GpuWrite { shadow, from, to: wto } => {
+                if meet(from, wto, src, to) && !gpu_writers.contains(&shadow) {
+                    gpu_writers.push(shadow);
+                }
+            }
+            PlacedSeen::CpuWrite(a, b) => {
+                if meet(a, b, src, to) {
+                    return None;
+                }
+            }
+            PlacedSeen::Anything => return None,
+            PlacedSeen::Nothing => {}
+        }
+    }
+    None
 }
 
 /// What a step of a list does, as [`forwarded`] sees it.
@@ -133,13 +187,14 @@ pub(crate) fn line(frames: f64) {
         tracing::info!(
             "renderer port RT (VICTORY_PORT_RT={}) per frame: submissions with a copy at its place over what the card brings: \
              {:.2} let through by the order, {:.2} cut behind the copy, {:.2} left to wait (the step in the copy's own list); \
-             {:.2} refused with the switch off; {:.1} fills that take a copy's bytes out of its source",
+             {:.2} refused with the switch off; {:.1} fills that take a copy's bytes out of its source, {:.1} constant buffers snapshotted on the card",
             u8::from(on()),
             n[BY_ORDER],
             n[CUT],
             n[SAME_LIST],
             n[REFUSED_OFF],
             n[FORWARDED],
+            n[CARD_CBV],
         );
     }
     #[cfg(feature = "diagnostics")]
@@ -201,5 +256,32 @@ mod tests {
         super::PORT_RT_IN_TEST.set(true);
         assert!(super::on());
         super::PORT_RT_IN_TEST.set(false);
+    }
+
+    #[test]
+    fn placed_source_finds_authoritative_host_copy_behind_placed_copy() {
+        use super::{PlacedSeen, placed_source};
+        let walk = |steps: &[PlacedSeen], src: usize, len: usize| {
+            placed_source(steps.iter().rev().copied(), src, len)
+        };
+        let p = PlacedSeen::Placed { dst: 0x1000, len: 0xb0, shadow: 42 };
+        assert_eq!(walk(&[p], 0x1000, 0xb0), Some(42));
+        // Partial overlap still resolves to the destination shadow.
+        assert_eq!(walk(&[p], 0x1080, 0x80), Some(42));
+        // A later shader write through the SAME shadow keeps that shadow authoritative.
+        assert_eq!(
+            walk(&[p, PlacedSeen::GpuWrite { shadow: 42, from: 0x0, to: 0x10_0000 }], 0x1000, 0xb0),
+            Some(42)
+        );
+        // A later shader write through a DIFFERENT shadow refuses.
+        assert_eq!(
+            walk(&[p, PlacedSeen::GpuWrite { shadow: 99, from: 0x1000, to: 0x1020 }], 0x1000, 0xb0),
+            None
+        );
+        // A later CPU copy or Anything refuses.
+        assert_eq!(walk(&[p, PlacedSeen::CpuWrite(0x1000, 0x1010)], 0x1000, 0xb0), None);
+        assert_eq!(walk(&[p, PlacedSeen::Anything], 0x1000, 0xb0), None);
+        // Unrelated range returns None.
+        assert_eq!(walk(&[p], 0x2000, 0xb0), None);
     }
 }

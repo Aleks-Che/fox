@@ -66,15 +66,266 @@
 //! shortcut: pages a list does not name are looked at again in turn, over
 //! [`SWEEP`] frames.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
+use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MEMORY_REFUSED};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::host::HostHeap;
 use crate::host::{HostList, host};
 use crate::shadow::Shadow;
+
+/// Flag bits stored in the top bits of a directory entry's first dword.
+const ENTRY_FLAGS: u32 = MEMORY_READ_ONLY | MEMORY_REFUSED;
+
+/// Sentinel written to dword 0 and the trailing dword of the device-local fault
+/// buffer so CPU readback knows a `CopyBufferRegion` completed without stalling
+/// on a fence. Shaders only write dwords `1..MEMORY_FAULTS`.
+const FAULT_SENTINEL: u32 = 0x5A5A_A5A5;
+const FAULT_DWORDS: usize = MEMORY_FAULTS as usize + 1;
+const FAULT_BYTES: u64 = (FAULT_DWORDS as u64 * 4).next_multiple_of(256);
+const FAULT_RING: usize = 4;
+
+fn card_faults() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_FAULTS").is_none_or(|v| v != "0"))
+}
+
+fn buffer_barrier(buffer: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                // SAFETY: the same pointer, not counted; the barrier is used
+                // while the buffer lives.
+                pResource: unsafe { std::mem::transmute_copy(buffer) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+/// Backing storage for `SLOT_FAULTS`.
+enum Faults {
+    /// Legacy PCIe-mapped shared buffer (`VICTORY_CARD_FAULTS=0` or fallback).
+    Shared {
+        buffer: ID3D12Resource,
+        data: *mut u32,
+        gpu: u64,
+    },
+    /// Device-local (`DEFAULT` VRAM) UAV buffer copied into a ring of readback
+    /// buffers once per frame and cleared on the GPU (zero PCIe shader stores).
+    Card {
+        gpu_buffer: ID3D12Resource,
+        gpu: u64,
+        zero: ID3D12Resource,
+        ring: [(ID3D12Resource, *mut u32, Option<u64>); FAULT_RING],
+        next: usize,
+        primed: bool,
+        copied_frame: u64,
+    },
+}
+
+impl Faults {
+    fn new(host: &crate::host::Host) -> Option<Faults> {
+        if card_faults()
+            && let Some(card) = Self::new_card(host)
+        {
+            return Some(card);
+        }
+        let (buffer, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
+        crate::host::name(&buffer, || "title memory by address: faults".into());
+        // SAFETY: a fresh mapping of at least that many bytes.
+        unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Some(Faults::Shared {
+            buffer,
+            data: data.cast::<u32>(),
+            gpu,
+        })
+    }
+
+    fn new_card(host: &crate::host::Host) -> Option<Faults> {
+        let gpu_buffer = host.uav_buffer(FAULT_BYTES)?;
+        crate::host::name(&gpu_buffer, || "title memory by address: faults (card)".into());
+        // SAFETY: a live buffer.
+        let gpu = unsafe { gpu_buffer.GetGPUVirtualAddress() };
+        let (zero, zero_ptr) = host.upload_buffer(FAULT_BYTES)?;
+        crate::host::name(&zero, || "title memory by address: faults clear".into());
+        // SAFETY: a fresh mapping of `FAULT_BYTES`.
+        unsafe {
+            std::ptr::write_bytes(zero_ptr, 0, FAULT_BYTES as usize);
+            zero_ptr.cast::<u32>().write(FAULT_SENTINEL);
+            zero_ptr.cast::<u32>().add(MEMORY_FAULTS as usize).write(FAULT_SENTINEL);
+        }
+        let mut slots: Vec<(ID3D12Resource, *mut u32, Option<u64>)> = Vec::with_capacity(FAULT_RING);
+        for i in 0..FAULT_RING {
+            let rb = host.read_back_buffer(FAULT_BYTES)?;
+            crate::host::name(&rb, || format!("title memory by address: faults readback {i}"));
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: a freshly created readback buffer of `FAULT_BYTES`.
+            unsafe { rb.Map(0, None, Some(&mut ptr)) }.ok()?;
+            // SAFETY: a fresh mapping of `FAULT_BYTES`.
+            unsafe { std::ptr::write_bytes(ptr.cast::<u8>(), 0, FAULT_BYTES as usize) };
+            slots.push((rb, ptr.cast::<u32>(), None));
+        }
+        let ring: [(ID3D12Resource, *mut u32, Option<u64>); FAULT_RING] = slots.try_into().ok()?;
+        Some(Faults::Card {
+            gpu_buffer,
+            gpu,
+            zero,
+            ring,
+            next: 0,
+            primed: false,
+            copied_frame: u64::MAX,
+        })
+    }
+
+    fn gpu(&self) -> u64 {
+        match self {
+            Faults::Shared { gpu, .. } | Faults::Card { gpu, .. } => *gpu,
+        }
+    }
+
+    fn buffer(&self) -> &ID3D12Resource {
+        match self {
+            Faults::Shared { buffer, .. } => buffer,
+            Faults::Card { gpu_buffer, .. } => gpu_buffer,
+        }
+    }
+
+    /// Reads any completed fault page numbers into `pages`.
+    fn drain(&mut self, pages: &mut Vec<u64>) {
+        match self {
+            Faults::Shared { data, .. } => {
+                for i in 1..MEMORY_FAULTS as usize {
+                    // SAFETY: inside the faults' mapping; the GPU may be writing,
+                    // a number missed now is written again next frame.
+                    let at = unsafe { data.add(i) };
+                    // SAFETY: as above.
+                    let page = unsafe { at.read_volatile() };
+                    if page != 0 {
+                        pages.push(u64::from(page));
+                        // SAFETY: as above.
+                        unsafe { at.write_volatile(0) };
+                    }
+                }
+            }
+            Faults::Card { ring, .. } => {
+                for (_, ptr, in_flight) in ring.iter_mut() {
+                    if in_flight.is_none() {
+                        continue;
+                    }
+                    // SAFETY: inside the mapped readback buffer of `FAULT_BYTES`.
+                    let head = unsafe { ptr.read_volatile() };
+                    // SAFETY: as above.
+                    let tail = unsafe { ptr.add(MEMORY_FAULTS as usize).read_volatile() };
+                    if head != FAULT_SENTINEL || tail != FAULT_SENTINEL {
+                        continue;
+                    }
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                    for i in 1..MEMORY_FAULTS as usize {
+                        // SAFETY: copy completed (both sentinels observed).
+                        let page = unsafe { ptr.add(i).read() };
+                        if page != 0 {
+                            pages.push(u64::from(page));
+                        }
+                    }
+                    // SAFETY: slot is now owned by CPU until re-scheduled.
+                    unsafe {
+                        std::ptr::write_bytes(ptr.cast::<u8>(), 0, FAULT_DWORDS * 4);
+                    }
+                    *in_flight = None;
+                }
+            }
+        }
+    }
+
+    /// On the first by-address use of a list each frame, copies `gpu_buffer`
+    /// to a free readback ring slot and clears it in VRAM.
+    fn schedule_copy(&mut self, list: &HostList, frame: u64) {
+        let Faults::Card {
+            gpu_buffer,
+            zero,
+            ring,
+            next,
+            primed,
+            copied_frame,
+            ..
+        } = self
+        else {
+            return;
+        };
+        if !*primed {
+            // SAFETY: open list; `gpu_buffer` starts in COMMON and has not been
+            // used by `list` yet (`first_read`).
+            unsafe {
+                list.list.ResourceBarrier(&[buffer_barrier(
+                    gpu_buffer,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                list.list.CopyBufferRegion(&*gpu_buffer, 0, &*zero, 0, FAULT_BYTES);
+                list.list.ResourceBarrier(&[buffer_barrier(
+                    gpu_buffer,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            list.keep(zero);
+            *primed = true;
+            *copied_frame = frame;
+            return;
+        }
+        if *copied_frame == frame {
+            return;
+        }
+        let Some(offset) = (0..FAULT_RING).find(|&o| {
+            let slot = &ring[(*next + o) % FAULT_RING];
+            slot.2.is_none_or(|f| frame >= f.saturating_add(16))
+        }) else {
+            return;
+        };
+        let idx = (*next + offset) % FAULT_RING;
+        let (ref rb, ptr, ref mut in_flight) = ring[idx];
+        if in_flight.is_some() {
+            // Stale slot (e.g. from a list that was dropped without running): clear before reuse.
+            // SAFETY: inside mapped readback buffer.
+            unsafe { std::ptr::write_bytes(ptr.cast::<u8>(), 0, FAULT_DWORDS * 4) };
+        }
+        // SAFETY: open list; `gpu_buffer` is in COMMON (decayed after prior submit,
+        // unused so far on `list`), `rb` is COPY_DEST, `zero` is GENERIC_READ.
+        unsafe {
+            list.list.ResourceBarrier(&[buffer_barrier(
+                gpu_buffer,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            list.list.CopyBufferRegion(rb, 0, &*gpu_buffer, 0, FAULT_BYTES);
+            list.list.ResourceBarrier(&[buffer_barrier(
+                gpu_buffer,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            list.list.CopyBufferRegion(&*gpu_buffer, 0, &*zero, 0, FAULT_BYTES);
+            list.list.ResourceBarrier(&[buffer_barrier(
+                gpu_buffer,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+        list.keep(rb);
+        list.keep(zero);
+        *in_flight = Some(frame);
+        *next = (idx + 1) % FAULT_RING;
+        *copied_frame = frame;
+    }
+}
 
 /// Copies that can be numbered (the run of heap slots is one longer).
 const COPIES: u32 = (1 << 12) - 1;
@@ -176,7 +427,7 @@ struct Packed {
 struct Memory {
     /// The CPU's entries (number, offset), and the copy shaders read.
     directory: (*mut u32, Arc<Shadow>),
-    faults: (ID3D12Resource, *mut u32, u64),
+    faults: Faults,
     /// Copy `n` is `copies[n - 1]`.
     copies: Vec<Arc<Shadow>>,
     /// Places of title buffers' copies among `copies`.
@@ -198,7 +449,7 @@ struct Memory {
     /// Places of pages that are free: the copy, the address in the arena.
     free: Vec<(usize, usize)>,
     /// Copies of title buffers the builder may store in.
-    open: std::collections::HashSet<usize>,
+    open: HashSet<usize>,
     /// Pages taken from faults.
     faulted: usize,
     /// Per host view heap (by address): the first slot of its run, and how
@@ -207,7 +458,13 @@ struct Memory {
     /// The frame the faults were last read in.
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
-    refused: std::collections::HashSet<u64>,
+    refused: HashSet<u64>,
+    /// Pages in `0x1_0000..MEMORY_PAGES - 1` currently marked `MEMORY_REFUSED`
+    /// in `directory`, swept periodically so pages mapped later by streaming
+    /// can be cleared back to 0 without persistent GPU fault storms.
+    refused_marked: HashSet<u64>,
+    refused_order: Vec<u64>,
+    refused_sweep: usize,
     stats: Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
@@ -255,18 +512,25 @@ impl Memory {
         let bytes = u64::from(MEMORY_PAGES) * 8;
         // Zeroed, and watched for writes as the title's memory is.
         let entries = crate::upload::reserve(bytes as usize)?;
+        let entries_ptr = entries as *mut u32;
+        // Pre-mark addresses below 4 GiB and the clamped overflow sentinel as
+        // `MEMORY_REFUSED` so wild/null pointers never trigger GPU fault stores.
+        for page in 0..0x1_0000usize {
+            // SAFETY: inside the freshly reserved directory before any shader reads it.
+            unsafe { entries_ptr.add(page * 2).write_volatile(MEMORY_REFUSED) };
+        }
+        // SAFETY: last entry of the directory.
+        unsafe { entries_ptr.add((MEMORY_PAGES as usize - 1) * 2).write_volatile(MEMORY_REFUSED) };
         let directory = crate::shadow::by_address(entries as u64, bytes)?;
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
-        let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
-        crate::host::name(&faults, || "title memory by address: faults".into());
-        // SAFETY: a fresh mapping of at least that many bytes.
-        unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
-        // SAFETY: a live buffer.
-        let gpu = unsafe { faults.GetGPUVirtualAddress() };
-        tracing::info!("title memory by address: a shader reads or writes through raw addresses");
+        let faults = Faults::new(host)?;
+        tracing::info!(
+            card_faults = matches!(faults, Faults::Card { .. }),
+            "title memory by address: a shader reads or writes through raw addresses"
+        );
         Some(Memory {
-            directory: (entries as *mut u32, directory),
-            faults: (faults, data.cast::<u32>(), gpu),
+            directory: (entries_ptr, directory),
+            faults,
             copies: Vec::new(),
             numbers: HashMap::new(),
             arenas: Vec::new(),
@@ -283,6 +547,9 @@ impl Memory {
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
+            refused_marked: Default::default(),
+            refused_order: Vec::new(),
+            refused_sweep: 0,
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
@@ -304,7 +571,25 @@ impl Memory {
             return None;
         }
         // SAFETY: an entry of the directory.
-        ((unsafe { self.entry(page).read() } & !MEMORY_READ_ONLY) as usize).checked_sub(1)
+        ((unsafe { self.entry(page).read() } & !ENTRY_FLAGS) as usize).checked_sub(1)
+    }
+
+    /// Marks an empty directory entry as `MEMORY_REFUSED` so shaders stop
+    /// writing fault records for it until streaming maps title memory there.
+    fn mark_refused(&mut self, page: u64) {
+        if page < 0x1_0000 || page >= u64::from(MEMORY_PAGES) - 1 {
+            return;
+        }
+        let entry = self.entry(page);
+        // SAFETY: an entry of the directory, under the mutex.
+        if unsafe { entry.read() } == 0 {
+            // SAFETY: as above.
+            unsafe { entry.write_volatile(MEMORY_REFUSED) };
+            crate::watch::wrote(entry as usize, 8);
+            if self.refused_marked.insert(page) {
+                self.refused_order.push(page);
+            }
+        }
     }
 
     /// Whether `page` can be given a place: in the directory, not turned down
@@ -321,6 +606,7 @@ impl Memory {
             && crate::watch::writes(at, at + PAGE as usize, true).is_some();
         if !ours {
             self.refused.insert(page);
+            self.mark_refused(page);
             self.stats.unknown += 1;
         }
         ours
@@ -375,14 +661,14 @@ impl Memory {
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
                     let entry = self.entry(at / PAGE);
                     // SAFETY: an entry of the directory.
-                    if unsafe { entry.read() } == 0 {
+                    if unsafe { entry.read() } & !ENTRY_FLAGS == 0 {
                         close(entry, n, at - first);
                     }
                     at += PAGE;
                 }
             }
             // SAFETY: as above.
-            if unsafe { self.entry(page).read() } == 0 {
+            if unsafe { self.entry(page).read() } & !ENTRY_FLAGS == 0 {
                 close(self.entry(page), n, start - shadow.span().0);
             }
             return true;
@@ -489,6 +775,38 @@ impl Memory {
                 }
             } else if !self.there(address) {
                 self.gone(address);
+            }
+        }
+        for _ in 0..self.refused_order.len().div_ceil(SWEEP) {
+            if self.refused_order.is_empty() {
+                break;
+            }
+            self.refused_sweep %= self.refused_order.len();
+            let page = self.refused_order[self.refused_sweep];
+            let remove = if self.copy_of(page).is_some() {
+                true
+            } else {
+                let at = (page * PAGE) as usize;
+                let ours = crate::texture::committed(at as *const u8, PAGE as usize)
+                    && crate::watch::writes(at, at + PAGE as usize, true).is_some();
+                if ours {
+                    let entry = self.entry(page);
+                    // SAFETY: an entry of the directory, under the mutex.
+                    if unsafe { entry.read() } == MEMORY_REFUSED {
+                        // SAFETY: as above.
+                        unsafe { entry.write_volatile(0) };
+                        crate::watch::wrote(entry as usize, 8);
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if remove {
+                self.refused_marked.remove(&page);
+                self.refused_order.swap_remove(self.refused_sweep);
+            } else {
+                self.refused_sweep += 1;
             }
         }
     }
@@ -688,22 +1006,12 @@ impl Memory {
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
         let mut pages = Vec::new();
-        for i in 1..MEMORY_FAULTS as usize {
-            // SAFETY: inside the faults' mapping; the GPU may be writing,
-            // a number missed now is written again next frame.
-            let at = unsafe { self.faults.1.add(i) };
-            // SAFETY: as above.
-            let page = unsafe { at.read_volatile() };
-            if page != 0 {
-                pages.push(u64::from(page));
-                // SAFETY: as above.
-                unsafe { at.write_volatile(0) };
-            }
-        }
+        self.faults.drain(&mut pages);
         if pages.is_empty() {
             return;
         }
         pages.sort_unstable();
+        pages.dedup();
         let mut made = 0;
         let per_frame = faults_per_frame();
         let total = faults_total();
@@ -1086,7 +1394,8 @@ pub(crate) fn ready(
         m.bring_up(list);
     }
     if first_read {
-        list.keep(&m.faults.0);
+        m.faults.schedule_copy(list, frame);
+        list.keep(m.faults.buffer());
         #[cfg(feature = "diagnostics")]
         m.dump(list, addresses);
     }
@@ -1097,7 +1406,7 @@ pub(crate) fn ready(
     let directory = &m.directory.1;
     Some(Ready {
         directory: directory.gpu(directory.span().0),
-        faults: m.faults.2,
+        faults: m.faults.gpu(),
         base,
     })
 }

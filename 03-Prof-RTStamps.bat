@@ -1,0 +1,119 @@
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+chcp 65001 >nul
+cd /d "%~dp0"
+
+echo [Профиль 3: RT GPU Timestamps (VICTORY_RT_STAMPS=1, diag)]
+echo Запусти игру, дойди до открытого мира, подержи ~30-45 сек и закрывай (Alt+F4).
+echo Лог с точными GPU-миллисекундами RT-шейдеров сохранится в last-run-rt-stamps.log.
+echo.
+
+set "runner=%~dp0target\diag\victory.exe"
+if not exist "%runner%" (
+    echo ОШИБКА: "%runner%" не найден!
+    echo Соберите: cargo build --profile diag --features diagnostics --locked -p victory
+    pause
+    exit /b 1
+)
+
+if not defined VICTORY_GAME_DIR (
+    if exist "I:\GTA.6.Recomp-InsaneRamZes\Game\game_scarlett_master.exe" (
+        set "VICTORY_GAME_DIR=I:\GTA.6.Recomp-InsaneRamZes\Game"
+    )
+)
+if not defined VICTORY_GAME_DIR (
+    for /f "delims=" %%i in ('powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Выберите папку с игрой'; if ($f.ShowDialog() -eq 'OK') { $f.SelectedPath }"') do set "VICTORY_GAME_DIR=%%i"
+)
+if "%VICTORY_GAME_DIR%"=="" (
+    echo Папка не выбрана. Выход.
+    pause
+    exit /b 0
+)
+
+set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-diag"
+for %%I in ("%runner%") do set "runner_sig=%%~tzI"
+
+set "stamp_file=%VICTORY_CACHE_DIR%\.shaders-warmed-diag.txt"
+set "want_stamp=%runner_sig% :: %VICTORY_GAME_DIR%"
+set "have_stamp="
+if exist "%stamp_file%" (
+    for /f "usebackq delims=" %%A in ("%stamp_file%") do set "have_stamp=%%~A"
+)
+if /i "%have_stamp%"=="%want_stamp%" goto :shaders_ok
+
+echo Прогрев кеша шейдеров (diag)...
+"%runner%" shaders "%VICTORY_GAME_DIR%"
+set "rc=%errorlevel%"
+if not "%rc%"=="0" (
+    echo ОШИБКА при прогреве шейдеров ^(код %rc%^).
+    pause
+    exit /b %rc%
+)
+if not exist "%VICTORY_CACHE_DIR%" mkdir "%VICTORY_CACHE_DIR%" >nul 2>&1
+>"%stamp_file%" echo %want_stamp%
+
+:shaders_ok
+set "warm_pipelines="
+for %%P in ("%VICTORY_CACHE_DIR%\pipelines\host-pipelines.bin" "%VICTORY_CACHE_DIR%\pipelines\host-pipelines.next") do (
+    if exist "%%~P" if not "%%~zP"=="" call :check_size %%~zP
+)
+if not defined warm_pipelines (
+    if not defined VICTORY_PIPELINE_COMPUTE_WAIT set "VICTORY_PIPELINE_COMPUTE_WAIT=0"
+    if not defined VICTORY_SCREEN_WAIT_MS set "VICTORY_SCREEN_WAIT_MS=2000"
+)
+
+set "VICTORY_BVH_BUILDER=1"
+set "VICTORY_AMBIENT=constant:0.55"
+set "VICTORY_AMBIENT_AIR=0.4"
+set "VICTORY_HAIR=1"
+set "VICTORY_TEXTURE_GUARD=0"
+set "VICTORY_CARD_ACCOUNTING=1"
+set "VICTORY_RT_STAMPS=1"
+set "VICTORY_LOG=info"
+set "VICTORY_LOG_FILE=last-run-rt-stamps.log"
+
+set "VICTORY_TEXTURE_NO_WAIT=1"
+set "VICTORY_RELAY=2"
+set "VICTORY_WIDE_BACK=1"
+set "VICTORY_CARD_REHASH_RUNS=1"
+set "VICTORY_JOIN_COPIES=1"
+set "VICTORY_INDIRECT_WINDOW=1"
+set "VICTORY_RELAY_COPY=1"
+set "VICTORY_CARD_STEPS=2"
+set "VICTORY_INDIRECT_BATCH=2"
+set "VICTORY_MAP_THREADS=1"
+set "VICTORY_CARD_AWAKE=1"
+set "VICTORY_SHOW_AFTER=1"
+set "VICTORY_FRAME_INTERVAL_MS=16.667"
+set "VICTORY_ASYNC_SUBMIT=1"
+set "VICTORY_PORT_GUARD=1"
+set "VICTORY_PORT_JOURNAL=1"
+set "VICTORY_PORT_RT=1"
+set "VICTORY_ASK_SPREAD=1"
+set "VICTORY_WIDE_SPIN=150"
+set "VICTORY_LAND_SKIP=1"
+set "VICTORY_D3D12_BACKGROUND=0"
+set "VICTORY_THIN=0"
+set "VICTORY_JOIN_PARTS=0"
+set "VICTORY_PORT_CONSTANTS=0"
+set "VICTORY_PORT_CBV=0"
+set "VICTORY_LIBRARY_STORE_LATER=1"
+set "VICTORY_PIPELINE_WAIT_MS=0"
+set "VICTORY_UPLOAD_AHEAD=1"
+set "VICTORY_LEVELS_ON_DEMAND=1"
+set "VICTORY_CARD_BUFFERS_MIN_KB=64"
+
+echo Запуск %runner% ^(VICTORY_RT_STAMPS=1, лог: %VICTORY_LOG_FILE%^)...
+echo.
+powershell -NoProfile -Command "$ErrorActionPreference='Continue'; $OutputEncoding=[Text.UTF8Encoding]::new($false); [Console]::OutputEncoding=$OutputEncoding; $log=$env:VICTORY_LOG_FILE; & { Write-Output ('launcher       ' + $env:runner + ' (' + $env:runner_sig + ')'); & $env:runner run (Join-Path $env:VICTORY_GAME_DIR 'game_scarlett_master.exe') --console series-x --execute 2>&1 } | ForEach-Object { $_.ToString() } | Tee-Object -FilePath $log; exit $LASTEXITCODE"
+set "rc=%errorlevel%"
+echo.
+echo Игра завершилась с кодом %rc%. Лог сохранён в "%~dp0%VICTORY_LOG_FILE%".
+pause
+exit /b %rc%
+
+:check_size
+set "sz=%~1"
+if not "%sz:~9,1%"=="" set "warm_pipelines=1" & exit /b 0
+if %sz% geq 70000000 set "warm_pipelines=1"
+exit /b 0

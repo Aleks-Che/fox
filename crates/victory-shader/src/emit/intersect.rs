@@ -251,26 +251,70 @@ impl<'a> Lower<'a> {
         (handle, byte, mapped)
     }
 
-    /// The second 64 bytes of a 128-byte node: in a page, and in a copy, of
-    /// their own maybe. Goes on in another block.
-    fn bvh_second_half(&mut self, at: NodeAt) -> NodeAt {
+    /// Reads the second 48 bytes (12 dwords) of a 128-byte box node (`kind == 5`)
+    /// and returns `(words, second_mapped)`.
+    ///
+    /// A 128-byte node is 64-byte aligned, so its second 64 bytes stay inside
+    /// the same 64 KiB page unless `(low & 0xFFFF) > 0xFFBF` (1 in 1024).
+    /// Taking the same-page fast path avoids a second `SLOT_MEMORY` lookup,
+    /// fault check, and heap handle on 99.9% of box nodes, and lets all six
+    /// vector loads share the first half's handle and base offset.
+    fn bvh_second_half_words(&mut self, at: NodeAt) -> (Vec<V>, Option<V>) {
         match at {
-            NodeAt::Buffer { handle, byte } => {
-                let size = self.s.m.i32(64);
-                let byte = self.s.m.bin(self.cur, Bin::Add, byte, size);
-                NodeAt::Buffer { handle, byte }
-            }
-            NodeAt::Memory { low, high, .. } => {
-                let (low, high) = self.address_plus(low, high, 64);
+            NodeAt::Buffer { .. } => (self.bvh_node_words(at, None, 64, 12), None),
+            NodeAt::Memory {
+                low, high, mapped, ..
+            } => {
+                let c = self.cur;
+                let k64k = self.s.m.i32(0xFFFF);
+                let limit = self.s.m.i32(0xFFBF);
+                let within = self.s.m.bin(c, Bin::And, low, k64k);
+                let crossed = self.s.m.cmp(c, pred::IUGT, within, limit);
+                let same_block = self.s.m.new_block();
+                let cross_block = self.s.m.new_block();
+                let merge_block = self.s.m.new_block();
+                self.s
+                    .m
+                    .terminate(c, Term::CondBr(crossed, cross_block, same_block));
+
+                self.cur = same_block;
+                let same_words = self.bvh_node_words(at, None, 64, 12);
+                let same_end = self.cur;
+                self.s.m.terminate(same_end, Term::Br(merge_block));
+
+                self.cur = cross_block;
+                let (low2, high2) = self.address_plus(low, high, 64);
                 // Every lane in this block runs the instruction.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, None);
-                NodeAt::Memory {
-                    handle,
-                    byte,
-                    low,
-                    high,
-                    mapped,
+                let (handle2, byte2, mapped2) = self.bvh_memory(low2, high2, None);
+                let second = NodeAt::Memory {
+                    handle: handle2,
+                    byte: byte2,
+                    low: low2,
+                    high: high2,
+                    mapped: mapped2,
+                };
+                let cross_words = self.bvh_node_words(second, None, 0, 12);
+                let cross_end = self.cur;
+                self.s.m.terminate(cross_end, Term::Br(merge_block));
+
+                self.cur = merge_block;
+                let i32t = self.s.t.i32;
+                let mut words = Vec::with_capacity(12);
+                for k in 0..12 {
+                    let phi = self.s.m.phi(merge_block, i32t);
+                    self.s.m.set_phi(
+                        phi,
+                        vec![(same_words[k], same_end), (cross_words[k], cross_end)],
+                    );
+                    words.push(phi);
                 }
+                let i1t = self.s.m.type_of(mapped);
+                let second_mapped = self.s.m.phi(merge_block, i1t);
+                self.s.m.set_phi(
+                    second_mapped,
+                    vec![(mapped, same_end), (mapped2, cross_end)],
+                );
+                (words, Some(second_mapped))
             }
         }
     }
@@ -346,8 +390,8 @@ impl<'a> Lower<'a> {
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
         let mut words = self.bvh_node_words(at, None, 16, 12);
-        let second = self.bvh_second_half(at);
-        words.extend(self.bvh_node_words(second, None, 0, 12));
+        let (second_words, second_mapped) = self.bvh_second_half_words(at);
+        words.extend(second_words);
         let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
         // (The look for the second half goes on in another block.)
         let wide_block = self.cur;
@@ -378,8 +422,8 @@ impl<'a> Lower<'a> {
         // A page that is not there reads zeros, which are a child and a box:
         // no child of it is hit. (The last two boxes of a 128-byte node are in
         // its second half.)
-        let there = match (at, second) {
-            (NodeAt::Memory { mapped: first, .. }, NodeAt::Memory { mapped: last, .. }) => {
+        let there = match (at, second_mapped) {
+            (NodeAt::Memory { mapped: first, .. }, Some(last)) => {
                 let i1t = self.s.m.type_of(first);
                 let mapped = self.s.m.phi(join, i1t);
                 self.s

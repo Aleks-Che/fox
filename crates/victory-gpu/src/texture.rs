@@ -724,11 +724,122 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
-/// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
-/// lanes of folded multiplications over 64 bytes at a time. (Not a
-/// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
-/// it was to spare; nobody makes up textures to collide.)
+/// A 128-bit digest of `bytes`, to tell a texture's memory changed.
+/// Uses a 4×256-bit AVX2 SIMD kernel (128 bytes/iteration) on x86-64 for
+/// buffers ≥ 128 bytes, falling back to four scalar 128-bit folded lanes.
+/// (Not cryptographic — blake3 took 0.27 ms/MB, four times the detiling it
+/// was meant to spare; nobody crafts colliding textures.)
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= 128 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified above.
+        return unsafe { digest_avx2(bytes) };
+    }
+    digest_scalar(bytes)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn digest_avx2(bytes: &[u8]) -> Digest {
+    use std::arch::x86_64::*;
+    const K: [u64; 8] = [
+        0xa076_1d64_78bd_642f,
+        0xe703_7ed1_a0b4_28db,
+        0x8ebc_6af0_9c88_c6e3,
+        0x5899_65cc_7537_4cc3,
+        0x1d8e_4e27_c47d_124f,
+        0xeb44_acca_b455_d165,
+        0x9e37_79b9_7f4a_7c15,
+        0xc2b2_ae3d_27d4_eb4f,
+    ];
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn mix(acc: __m256i, x: __m256i, p_lo: __m256i, p_hi: __m256i) -> __m256i {
+        let d = _mm256_xor_si256(acc, x);
+        let lo = _mm256_mul_epu32(d, p_lo);
+        let hi = _mm256_mul_epu32(_mm256_srli_epi64::<32>(d), p_hi);
+        let rot = _mm256_or_si256(_mm256_slli_epi64::<13>(acc), _mm256_srli_epi64::<51>(acc));
+        let sum = _mm256_add_epi64(lo, _mm256_slli_epi64::<7>(hi));
+        _mm256_xor_si256(_mm256_add_epi64(sum, x), rot)
+    }
+
+    let p_lo = _mm256_setr_epi64x(
+        0x9e37_79b1_u64 as i64,
+        0x85eb_ca77_u64 as i64,
+        0xc2b2_ae3d_u64 as i64,
+        0x27d4_eb2f_u64 as i64,
+    );
+    let p_hi = _mm256_setr_epi64x(
+        0x1656_67b1_u64 as i64,
+        0x94d0_49bb_u64 as i64,
+        0xbf58_476d_u64 as i64,
+        0xd1b5_4a35_u64 as i64,
+    );
+    let mut v0 = _mm256_setr_epi64x(K[0] as i64, K[1] as i64, K[2] as i64, K[3] as i64);
+    let mut v1 = _mm256_setr_epi64x(K[4] as i64, K[5] as i64, K[6] as i64, K[7] as i64);
+    let mut v2 = _mm256_setr_epi64x(K[1] as i64, K[3] as i64, K[5] as i64, K[7] as i64);
+    let mut v3 = _mm256_setr_epi64x(K[0] as i64, K[2] as i64, K[4] as i64, K[6] as i64);
+
+    let mut ptr = bytes.as_ptr();
+    let mut left = bytes.len();
+    while left >= 128 {
+        // SAFETY: `left >= 128`, so all four unaligned 32-byte loads are in bounds.
+        let (x0, x1, x2, x3) = unsafe {
+            (
+                _mm256_loadu_si256(ptr.cast()),
+                _mm256_loadu_si256(ptr.add(32).cast()),
+                _mm256_loadu_si256(ptr.add(64).cast()),
+                _mm256_loadu_si256(ptr.add(96).cast()),
+            )
+        };
+        // SAFETY: AVX2 enabled on caller.
+        unsafe {
+            v0 = mix(v0, x0, p_lo, p_hi);
+            v1 = mix(v1, x1, p_lo, p_hi);
+            v2 = mix(v2, x2, p_lo, p_hi);
+            v3 = mix(v3, x3, p_lo, p_hi);
+            ptr = ptr.add(128);
+        }
+        left -= 128;
+    }
+    if left > 0 {
+        let mut tail = [0u8; 128];
+        // SAFETY: `left < 128`, non-overlapping stack buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr, tail.as_mut_ptr(), left);
+            let x0 = _mm256_loadu_si256(tail.as_ptr().cast());
+            let x1 = _mm256_loadu_si256(tail.as_ptr().add(32).cast());
+            let x2 = _mm256_loadu_si256(tail.as_ptr().add(64).cast());
+            let x3 = _mm256_loadu_si256(tail.as_ptr().add(96).cast());
+            v0 = mix(v0, x0, p_lo, p_hi);
+            v1 = mix(v1, x1, p_lo, p_hi);
+            v2 = mix(v2, x2, p_lo, p_hi);
+            v3 = mix(v3, x3, p_lo, p_hi);
+        }
+    }
+    let mut s = [0u64; 16];
+    // SAFETY: `s` holds 16 u64s (128 bytes).
+    unsafe {
+        _mm256_storeu_si256(s.as_mut_ptr().cast(), v0);
+        _mm256_storeu_si256(s.as_mut_ptr().add(4).cast(), v1);
+        _mm256_storeu_si256(s.as_mut_ptr().add(8).cast(), v2);
+        _mm256_storeu_si256(s.as_mut_ptr().add(12).cast(), v3);
+    }
+    let fold = |a: u64, b: u64| {
+        let p = u128::from(a) * u128::from(b);
+        p as u64 ^ (p >> 64) as u64
+    };
+    let len = bytes.len() as u64;
+    let mut low = len ^ K[0];
+    let mut high = len.rotate_left(31) ^ K[7];
+    for (i, &w) in s.iter().enumerate() {
+        low = fold(low ^ w, K[i & 7]).wrapping_add(w.rotate_left(((i * 7 + 11) & 63) as u32));
+        high = fold(high ^ w.rotate_left(19), K[(i + 3) & 7]).wrapping_add(low.rotate_left(29));
+    }
+    Digest(u128::from(low) << 64 | u128::from(high))
+}
+
+fn digest_scalar(bytes: &[u8]) -> Digest {
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
@@ -780,7 +891,6 @@ pub(crate) struct Digest(u128);
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
-    let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -791,6 +901,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     if host_written {
         return;
     }
+    let Some(copy) = crate::resource::host_copy(resource) else {
+        return;
+    };
+    // Tiled (`on_demand`) textures stage all levels (`first = 0`) and map
+    // tiles dynamically; non-tiled textures trim unmapped upper mips via
+    // `held_only()`.
+    let first = if crate::resource::held_only() && copy.tiled.is_none() { first } else { 0 };
     // Once a list for each first level; not again for one that the list's
     // upload of larger ones held too.
     if !list.first_use(1 << 63 | (resource as usize) << 4 | first as usize & 15) {
@@ -799,9 +916,6 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     if !list.first_use(resource as usize) && staged_from(resource) <= first {
         return;
     }
-    let Some(copy) = crate::resource::host_copy(resource) else {
-        return;
-    };
     let texture = &copy.texture;
     ahead::listed(&copy);
     let Some(staging) = staging(resource, &copy, first) else {
@@ -1720,6 +1834,14 @@ pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
     Some((s.read as u64, !ask || committed(s.memory, s.read)))
 }
 
+/// Whether mapped-page queries (`committed`, `mapped_bytes`) consult the
+/// runtime's physical-page view table before issuing kernel queries
+/// (`VICTORY_MAPPED_BY_VIEWS=0`: always ask the host).
+fn mapped_by_views() -> bool {
+    static BY_VIEWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BY_VIEWS.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_VIEWS").is_none_or(|v| v != "0"))
+}
+
 /// Whether `[at, at + len)` is committed memory (streamed textures may be
 /// unmapped until their pages arrive).
 pub(crate) fn committed(at: *const u8, len: usize) -> bool {
@@ -1727,6 +1849,12 @@ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
         return committed_by_query(at, len);
     }
     if len == 0 {
+        return true;
+    }
+    // Physical-page views registered by the runtime stay mapped while callers
+    // hold `title_memory_reading()` (and are removed on `title_memory_remapped`);
+    // checking them avoids `K32QueryWorkingSetEx` syscalls on every view texture.
+    if mapped_by_views() && crate::inplace::shown_bytes(at as usize, len) == Some(len as u64) {
         return true;
     }
     let (there, of) = readable(at as usize, len, true);
@@ -1828,8 +1956,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     // knows which are there: one look, where the host was asked for every
     // 64 KiB of the texture (and once more for each that is not there).
     // `VICTORY_MAPPED_BY_VIEWS=0`: the host is asked, as before.
-    static BY_VIEWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *BY_VIEWS.get_or_init(|| std::env::var_os("VICTORY_MAPPED_BY_VIEWS").is_none_or(|v| v != "0"))
+    if mapped_by_views()
         && let Some(there) = crate::inplace::shown_bytes(start, len)
     {
         return there;
@@ -1888,6 +2015,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
+    let first = if on_demand { 0 } else { first };
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     if let Some(s) = map.get(&(resource as usize))

@@ -553,13 +553,22 @@ impl HostPipeline {
                         continue;
                     }
                     out.push((slot, params.len() as u32));
+                    let flags = if !uav && ours {
+                        // Host-managed metadata SRVs (`SLOT_STRIDES`,
+                        // `SLOT_TABLE_STRIDES`, `SLOT_VIEW_ADDRESSES`,
+                        // `SLOT_MEMORY`) are updated only before submission,
+                        // never written during draw/dispatch execution.
+                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                    } else {
+                        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                    };
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
                         Anonymous: D3D12_ROOT_PARAMETER1_0 {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                Flags: flags,
                             },
                         },
                         ShaderVisibility: visibility,

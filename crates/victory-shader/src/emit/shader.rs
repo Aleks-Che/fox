@@ -72,6 +72,11 @@ pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
 /// (a title buffer the structure builder has not been given to write).
 pub const MEMORY_READ_ONLY: u32 = 1 << 31;
+/// In a directory entry's first dword: the page has no copy and was already
+/// refused (out of range or not title GPU memory). Shaders treat its copy
+/// number as 0 (null view, unmapped) without writing a fault into
+/// [`SLOT_FAULTS`].
+pub const MEMORY_REFUSED: u32 = 1 << 30;
 /// Dwords of the [`SLOT_FAULTS`] buffer.
 pub const MEMORY_FAULTS: u32 = 4096;
 /// `RootType::Other` code of a user-data dword the host computes: the view

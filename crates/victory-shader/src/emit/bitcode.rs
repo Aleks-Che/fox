@@ -23,6 +23,11 @@ pub(crate) enum Tag {
     Clamp,
     /// The iteration counter and limit test the translation adds to a loop.
     Counter,
+    /// A read from an immutable host-managed metadata buffer (`SLOT_STRIDES`,
+    /// `SLOT_TABLE_STRIDES`, `SLOT_VIEW_ADDRESSES`, `SLOT_MEMORY`) whose
+    /// contents never change during a draw/dispatch and may be CSE'd across
+    /// blocks, stores, and barriers.
+    Pure,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
