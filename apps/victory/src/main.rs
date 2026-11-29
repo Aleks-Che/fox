@@ -153,6 +153,24 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
+    /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
+    /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
+    /// --device, the host device handed over and DLSS run three times on
+    /// stand-in textures; with --present too, three seconds of presents with
+    /// frame generation in a window of ours.
+    #[cfg(windows)]
+    UpscalerCheck {
+        /// The output size, `<width>x<height>`.
+        #[arg(long, default_value = "2560x1440")]
+        output: String,
+        /// Make the host device and run DLSS on it.
+        #[arg(long)]
+        device: bool,
+        /// Present for three seconds with frame generation (with --device).
+        #[arg(long)]
+        present: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -225,11 +243,23 @@ fn main() -> Result<()> {
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
+            load_mods();
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::UpscalerCheck { output, device, present } => {
+            let size = output
+                .split_once(['x', 'X'])
+                .and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]))
+                .ok_or_else(|| anyhow::anyhow!("--output {output}: not <width>x<height>"))?;
+            for line in victory_hle::streamline::check(size, device || present, present) {
+                println!("{line}");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -278,3 +308,43 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     );
     Ok(all)
 }
+
+/// Loads every DLL of `%LOCALAPPDATA%\victory\mods`, by name, before the title runs: a mod's own
+/// way in, with no system DLL impersonated and nothing injected from outside. Each is named
+/// whether it loaded or not, and one that does not load costs the run nothing.
+#[cfg(windows)]
+fn load_mods() {
+    use std::os::windows::ffi::OsStrExt;
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
+    }
+    let Some(dir) = std::env::var_os("LOCALAPPDATA")
+        .map(|d| std::path::PathBuf::from(d).join("victory").join("mods"))
+    else {
+        return;
+    };
+    let Ok(listed) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut dlls: Vec<std::path::PathBuf> = listed
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+        })
+        .collect();
+    dlls.sort();
+    for dll in dlls {
+        let wide: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` is a NUL-terminated path that outlives the call.
+        if unsafe { LoadLibraryW(wide.as_ptr()) }.is_null() {
+            println!("Mod {} did not load: running without it.", dll.display());
+        } else {
+            println!("Mod {} loaded.", dll.display());
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn load_mods() {}

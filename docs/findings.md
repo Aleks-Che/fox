@@ -109,3 +109,54 @@ each commit naming its source. In short:
 - Belobug: pipeline workers for screen passes, the ambient stand-in's idea, pipeline and
   constant buffer bookkeeping (romainhedouin).
 - ZJOU: render targets not set again; some shader corrections are being looked at.
+
+# What was learned on the RTX 4070 SUPER (2026-11-28)
+
+One PC: Ryzen 7 7800X3D, 32 GB, RTX 4070 SUPER 12 GB, Series X profile, 1440p, DLSS Quality. Short launches
+from one save (80 s, measured in the opening's cutscenes), timelines of 60 frames 55 s and 70 s after the start,
+a stack profile of 12 s in a heavy cutscene, and one played session of 20 minutes.
+
+## Where a frame goes now
+
+Gameplay standing still holds the title's 33.3 ms. What is over it:
+
+- **A scene's first seconds**: frames of 40 to 100 ms. In their chains: the title's own threads, streaming
+  requests (16 workers unpack what the console's hardware unpacks; below normal priority already), the title's
+  page mapping calls, threads woken with no processor free, texture refreshes.
+- **Heavy scenes** (6,000 to 10,000 draws): the submitting thread needs 32 to 37 ms a frame, 18 to 25 fps. Its
+  profile has no single place left: the refreshes spread over helpers and the wait for them about 30 %, the
+  guards' lock about 10 %, the write watch 8 %, the driver and the runtime about 25 %.
+- **Long play**: the card stands at its budget (11.3 GB in use of 11.0), 1.1 to 1.9 GB of that free inside
+  texture blocks, and textures go to the PC's memory (24,000 of them, 2.4 GB, in 20 minutes).
+
+## Found and fixed
+
+| What | Before | After |
+|---|---|---|
+| Retired objects released by the thread that tells the title the card is done | that stage 533 ms in 60 frames, 12 stalls of 10-27 ms | about 100 ms, none or one |
+| Single-channel one-level textures uploaded by every list every frame | 21 % of the submitting thread, frames 48-69 ms | 2 %, 33-43 ms |
+| Stores into guarded memory (`VICTORY_STORE_BESIDE`, `VICTORY_GUARD_HOT`) | guards waited for 8.7 ms a frame, protections 14.3 ms | 2.5 ms, 8.7 ms |
+
+What the thread that releases retired objects does, counted: 1.0 to 1.5 million slot references a second at about
+40 ns each, and at a scene's start some 4,700 objects whose last reference it is, 0.1 to several ms each (2.2 s
+of 5 s). The count is cheap; the end of host objects is what costs.
+
+## Measured and not worth it
+
+- `VICTORY_PORT_CONSTANTS=1`: constant fills 4,693 to 68 a frame and the submitting thread 31.5 to 27.5 ms, but
+  the frame 34.3 to 37.2 ms and the card 98 % busy (it reads the title's memory over the bus).
+- `VICTORY_WC_BAR=1` (buffers in card memory the CPU maps): flicker, broken faces.
+- `VICTORY_COPY_BESIDE=1`: textures waiting 3,800 to 13,000, slower frames.
+- `VICTORY_GUARD_HOT` alone: nothing; with `VICTORY_STORE_BESIDE` a little.
+- `VICTORY_DSTORAGE_WORKERS=8` in place of 16: each request three times shorter, no fewer long frames.
+- mimalloc for the layer's own code, and the fills' destinations read in one walk: no change in frame time (the
+  allocator's share of the submitting thread's samples, about a tenth in an older profile, is gone).
+- List translation: its eight threads are about 90 % idle. It is not a limit.
+- A pass of clippy's performance lints over the workspace: nothing in the paths a frame runs.
+
+## The title's own settings
+
+Its graphics settings object (the one that holds the frame rate) differs between the console profiles in some
+38 fields: levels of 1 to 3 on Series X where Series S has 0 or 1, one scale of 1.0 against 0.8, the output size.
+`VICTORY_SETTINGS_DUMP` writes them out; `VICTORY_SETTINGS_SET` sets single ones, for finding which of them a
+lighter profile at the Series X output size could use.

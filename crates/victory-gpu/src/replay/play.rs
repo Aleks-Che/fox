@@ -637,7 +637,13 @@ impl Player {
         step("pipelines", &mut at);
         player.make_descriptors()?;
         step("descriptors", &mut at);
-        player.load_contents()?;
+        if let Err(e) = player.load_contents() {
+            // (The report that lists them is never reached.)
+            if let Some(q) = &player.info {
+                debug_messages(q).iter().for_each(|m| eprintln!("{m}"));
+            }
+            return Err(e);
+        }
         step("contents", &mut at);
         player.make_masters(options.buffers, options.restore)?;
         step("copies to restore from", &mut at);
@@ -738,6 +744,15 @@ impl Player {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 ..Default::default()
             };
+            // (Another vendor's card, `VICTORY_REPLAY_VENDOR`: a card with no memory of its
+            // own has no pool L1, so custom heaps there become plain ones.)
+            let made = gpu::to_props(p);
+            if std::env::var_os("VICTORY_REPLAY_VENDOR").is_some()
+                && made.Type == D3D12_HEAP_TYPE_CUSTOM
+                && made.MemoryPoolPreference == D3D12_MEMORY_POOL_L1
+            {
+                return card;
+            }
             match (gpu::seen(p), buffers) {
                 (Seen::ReadBack, _) => gpu::to_props(p),
                 (_, Buffers::Card) if buffer => card,
@@ -747,8 +762,11 @@ impl Player {
                 _ => gpu::to_props(p),
             }
         };
-        // Flags a replay has no use for: sharing, display, not zeroed.
-        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x1000;
+        // Flags a replay has no use for: sharing, display, not zeroed; and not resident (0x800), which
+        // the host layer makes its bigger resources with and then makes resident: here nothing would,
+        // and the first copy into one hung the card (a timeout, device removed; every capture taken
+        // since the layer made them so, found 2026-11-29).
+        const DROP: i32 = 0x1 | 0x8 | 0x20 | 0x800 | 0x1000;
         let used_by_buffers_only: HashSet<u32> = {
             let mut textures = HashSet::new();
             for r in &self.frame.resources {
@@ -765,7 +783,32 @@ impl Player {
                 .filter(|id| !textures.contains(id))
                 .collect()
         };
+        // `VICTORY_REPLAY_KEEP=<file>` with `VICTORY_REPLAY_LEAN=1`: only the resources the
+        // file lists are made at all (a few commands on another vendor's card).
+        let lean: Option<HashSet<u32>> = std::env::var("VICTORY_REPLAY_LEAN")
+            .is_ok_and(|v| v.trim() == "1")
+            .then(|| std::env::var_os("VICTORY_REPLAY_KEEP"))
+            .flatten()
+            .and_then(|f| {
+                let text = std::fs::read_to_string(f).ok()?;
+                Some(text.split(|c: char| !c.is_ascii_digit()).filter_map(|w| w.parse().ok()).collect())
+            });
+        // (and only the heaps they lie in)
+        let lean_heaps: Option<HashSet<u32>> = lean.as_ref().map(|k| {
+            self.frame
+                .resources
+                .iter()
+                .filter(|r| k.contains(&r.id))
+                .filter_map(|r| match r.place {
+                    Place::Placed { heap, .. } => Some(heap),
+                    _ => None,
+                })
+                .collect()
+        });
         for h in &self.frame.heaps {
+            if lean_heaps.as_ref().is_some_and(|k| !k.contains(&h.id)) {
+                continue;
+            }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: h.size,
                 Properties: props(&h.props, only.is_empty() && used_by_buffers_only.contains(&h.id)),
@@ -781,6 +824,9 @@ impl Player {
         let mut failed = 0;
         let mut moves: BTreeMap<String, (u32, u64)> = BTreeMap::new();
         for (index, r) in self.frame.resources.iter().enumerate() {
+            if lean.as_ref().is_some_and(|k| !k.contains(&r.id)) {
+                continue;
+            }
             let is_buffer = r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0;
             let moved = is_buffer && chosen(r, only);
             if moved && let Place::Committed { props, .. } = &r.place {
@@ -888,9 +934,15 @@ impl Player {
                 continue;
             }
             // SAFETY: a blob the host took.
-            let root = unsafe { self.device.CreateRootSignature(0, &blob.0) }
-                .with_context(|| format!("root signature {id}"))?;
-            self.roots.insert(*id, root);
+            let made: windows::core::Result<ID3D12RootSignature> = unsafe { self.device.CreateRootSignature(0, &blob.0) };
+            match made {
+                Ok(root) => {
+                    self.roots.insert(*id, root);
+                }
+                // (Another vendor's card than the one recorded on may refuse one: what
+                // uses it is then not made.)
+                Err(e) => tracing::warn!("root signature {id} not made ({} bytes): {e}", blob.0.len()),
+            }
         }
         for s in &self.frame.signatures {
             if self.signatures.contains_key(&s.id) {
@@ -1358,6 +1410,9 @@ impl Player {
 
     /// Reads parts of files into upload memory and has `copy` record what
     /// is done with each.
+    /// In place of a part's place in the file ([`ZERO`] is another): bytes of 0xff.
+    const WHITE: u64 = u64::MAX - 1;
+
     fn upload<T: Sync>(
         &mut self,
         parts: &[(T, u64, u64)],
@@ -1367,9 +1422,11 @@ impl Player {
         // Batches of parts with their place in the buffer.
         let mut batches: Vec<Vec<(usize, u64)>> = vec![Vec::new()];
         let (mut at, mut most) = (0u64, 0u64);
+        // (`VICTORY_REPLAY_STEPS`: each part alone and waited for.)
+        let stepped = std::env::var_os("VICTORY_REPLAY_STEPS").is_some();
         for (i, (_, len, _)) in parts.iter().enumerate() {
             at = at.next_multiple_of(512);
-            if at + len > STAGING && at > 0 {
+            if (at + len > STAGING || stepped) && at > 0 {
                 batches.push(Vec::new());
                 at = 0;
             }
@@ -1412,6 +1469,8 @@ impl Player {
                             };
                             if *from == ZERO {
                                 to.fill(0);
+                            } else if *from == Self::WHITE {
+                                to.fill(0xff);
                             } else if let Err(e) = read_at(file, to, *from) {
                                 failed
                                     .lock()
@@ -1436,12 +1495,28 @@ impl Player {
             let sent = worker.send(|l| copy(self, l, &list, &buffer));
             self.worker = worker;
             stagings[k].2 = sent?;
+            if stepped {
+                self.worker.idle().with_context(|| format!("upload batch {n}"))?;
+            }
         }
         self.worker.idle()?;
         Ok(())
     }
 
     fn load_contents(&mut self) -> Result<()> {
+        // `VICTORY_REPLAY_WHERE=<res>,...`: where in `contents.bin` and `deltas.bin` the bytes of
+        // these resources lie (to change a value of the captured frame in a copy of its files).
+        if let Ok(v) = std::env::var("VICTORY_REPLAY_WHERE") {
+            let wanted: HashSet<u32> = v.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+            for c in self.frame.contents.iter().filter(|c| wanted.contains(&c.res)) {
+                println!("where {} contents first {} count {} len {} file {}", c.res, c.first, c.count, c.len, c.file);
+            }
+            for (i, s) in self.frame.submits.iter().enumerate() {
+                for d in s.deltas.iter().filter(|d| wanted.contains(&d.res)) {
+                    println!("where {} delta submission {i} at {} len {} file {}", d.res, d.at, d.len, d.file);
+                }
+            }
+        }
         // Idle aliases first: a change of their state may write memory the
         // one in use holds.
         let known: HashSet<u32> = self.frame.contents.iter().map(|c| c.res).collect();
@@ -1459,26 +1534,56 @@ impl Player {
                 if loaded { &mut into } else { &mut early },
             );
         }
+        // `VICTORY_REPLAY_KEEP=<file>`: contents only of the resources whose numbers the
+        // file lists (what a few commands read, from `--flow`): the others stay as made.
+        let keep: Option<HashSet<u32>> = std::env::var_os("VICTORY_REPLAY_KEEP").and_then(|f| {
+            let text = std::fs::read_to_string(f).ok()?;
+            Some(text.split(|c: char| !c.is_ascii_digit()).filter_map(|w| w.parse().ok()).collect())
+        });
+        // `VICTORY_REPLAY_WHITE=<file>`: the resources whose numbers the file lists hold bytes of
+        // 0xff in place of their contents (which texture does a draw that comes out black read?
+        // The one that lights it up when white).
+        let white: Option<HashSet<u32>> = std::env::var_os("VICTORY_REPLAY_WHITE").and_then(|f| {
+            let text = std::fs::read_to_string(f).ok()?;
+            Some(text.split(|c: char| !c.is_ascii_digit()).filter_map(|w| w.parse().ok()).collect())
+        });
         let textures: Vec<(Content, u64, u64)> = self
             .frame
             .contents
             .iter()
             .filter(|c| self.objects.contains_key(&c.res))
-            .map(|c| (c.clone(), c.len, c.file))
+            .filter(|c| keep.as_ref().is_none_or(|k| k.contains(&c.res)))
+            .map(|c| (c.clone(), c.len, if white.as_ref().is_some_and(|w| w.contains(&c.res)) { Self::WHITE } else { c.file }))
             .collect();
         let missing = self.frame.contents.len() - textures.len();
-        self.worker.run(|list| {
-            // SAFETY: an open list; live resources.
-            unsafe {
-                for all in early.chunks(1000) {
-                    list.ResourceBarrier(all);
-                }
-                list.ResourceBarrier(&[alias()]);
-                for all in into.chunks(1000) {
-                    list.ResourceBarrier(all);
-                }
+        // `VICTORY_REPLAY_STEPS=<n>`: the state changes in lists of n, each waited for and
+        // counted in the log (to find the one another vendor's card stops at).
+        if let Some(n) = std::env::var("VICTORY_REPLAY_STEPS").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&n| n > 0) {
+            for (k, all) in early.chunks(n).enumerate() {
+                // SAFETY: an open list; live resources.
+                self.worker.run(|list| unsafe { list.ResourceBarrier(all) }).with_context(|| format!("state changes of idle resources, step {k} of {n}"))?;
             }
-        })?;
+            // SAFETY: as above.
+            self.worker.run(|list| unsafe { list.ResourceBarrier(&[alias()]) }).context("the alias barrier")?;
+            for (k, all) in into.chunks(n).enumerate() {
+                // SAFETY: as above.
+                self.worker.run(|list| unsafe { list.ResourceBarrier(all) }).with_context(|| format!("state changes of loaded resources, step {k} of {n}"))?;
+            }
+            tracing::info!("state changes done: {} idle, {} loaded", early.len(), into.len());
+        } else {
+            self.worker.run(|list| {
+                // SAFETY: an open list; live resources.
+                unsafe {
+                    for all in early.chunks(1000) {
+                        list.ResourceBarrier(all);
+                    }
+                    list.ResourceBarrier(&[alias()]);
+                    for all in into.chunks(1000) {
+                        list.ResourceBarrier(all);
+                    }
+                }
+            })?;
+        }
         let file = File::open(self.folder.join("contents.bin"))?;
         self.upload(&textures, &file, |player, list, parts, staging| {
             for (c, len, at) in parts {
@@ -1486,6 +1591,9 @@ impl Player {
                     continue;
                 };
                 let r = &player.frame.resources[o.index];
+                if std::env::var_os("VICTORY_REPLAY_STEPS").is_some() {
+                    tracing::info!("contents of {} ({}): first {} count {} bytes {}", r.id, r.name, c.first, c.count, len);
+                }
                 // SAFETY: an open list; live resources.
                 unsafe {
                     if r.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER.0 {
@@ -2033,13 +2141,16 @@ impl Player {
         let (mut skipped, mut hashed, mut uavs, mut merged) = (0, 0, 0, 0);
         let mut place = 0;
         let mut out = Vec::new();
+        // `VICTORY_REPLAY_SKIP=<list>,<list>`: these lists run their barriers alone, so what
+        // they draw keeps the contents it had at the frame's start (or `VICTORY_REPLAY_WHITE`).
+        let skip: HashSet<u32> = std::env::var("VICTORY_REPLAY_SKIP").map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect()).unwrap_or_default();
         for s in &self.frame.submits {
             let mut lists = Vec::new();
             for &l in s.lists.iter().filter(|&&l| l != MISSING) {
                 let mut cmds = self.commands[l as usize].clone();
                 let here = place;
                 place += 1;
-                if o.only.is_some_and(|(from, to)| here < from || here > to) {
+                if skip.contains(&here) || o.only.is_some_and(|(from, to)| here < from || here > to) {
                     lists.push(edit::barriers_only(cmds));
                     continue;
                 }
@@ -3443,7 +3554,13 @@ fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12D
                 break;
             };
             let d = a.GetDesc1()?;
-            if (d.VendorId, d.DeviceId) == (frame.vendor, frame.device) {
+            // `VICTORY_REPLAY_VENDOR=<hex>`: the first adapter of that vendor instead of
+            // the one recorded on (1002: AMD, whose waves can be the console's 64 lanes).
+            let wanted = match std::env::var("VICTORY_REPLAY_VENDOR").ok().and_then(|v| u32::from_str_radix(v.trim(), 16).ok()) {
+                Some(vendor) => d.VendorId == vendor,
+                None => (d.VendorId, d.DeviceId) == (frame.vendor, frame.device),
+            };
+            if wanted {
                 adapter = Some(a);
                 break;
             }

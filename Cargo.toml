@@ -39,6 +39,8 @@ blake3 = "1.8.7"
 memchr = "2.8.3"
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# The allocator of our own Rust code (MIT; libmimalloc-sys builds mimalloc v3; malloc of other code is not overridden).
+mimalloc = { version = "=0.1.48", default-features = false }
 walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
@@ -47,7 +49,6 @@ opus-pure = "0.2.4"
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unused_must_use = "deny"
-dead_code = "allow"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
@@ -64,20 +65,6 @@ min_max = "allow"
 # Upstream warns on unsafe blocks without a SAFETY comment; eleven blocks in
 # this fork's newer GPU code still lack one.
 undocumented_unsafe_blocks = "allow"
-missing_transmute_annotations = "allow"
-unusual_byte_groupings = "allow"
-precedence = "allow"
-manual_is_multiple_of = "allow"
-unnecessary_mut_passed = "allow"
-needless_borrow = "allow"
-unnecessary_sort_by = "allow"
-large_enum_variant = "allow"
-too_many_arguments = "allow"
-wrong_self_convention = "allow"
-if_same_then_else = "allow"
-cloned_ref_to_slice_refs = "allow"
-unnecessary_cast = "allow"
-mem_replace_with_default = "allow"
 
 [profile.dev.package."*"]
 # Dependencies (hashing, parsing) are hot paths when chewing through
@@ -86,13 +73,18 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# One codegen unit and thin LTO: the port spends its time hashing, copying and
-# translating, so cross-crate inlining pays for the slower build.
-lto = "thin"
-codegen-units = 1
 
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+# The published build (`scripts\build-launcher.ps1 -Package`): the whole program optimized as one unit, and (by
+# that script's RUSTFLAGS) for the x86-64-v3 instruction set, which the title's own code needs anyway (AVX2, FMA
+# and BMI instructions are in its executable). Minutes to build, so the everyday release build stays as it is.
+# Another fork measured this pair at 22.65 -> 23.70 fps with no source change (i7-12700KF, 2026-11-28).
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

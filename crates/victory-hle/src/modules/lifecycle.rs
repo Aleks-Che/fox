@@ -240,12 +240,183 @@ fn hook(hwnd: HWND) {
     }
 }
 
+/// `VICTORY_DISPLAY` (the launcher's "Display"): `fullscreen`, a window
+/// without a frame that fills its monitor; `borderless`, without a frame at
+/// the picture's size (smaller where the monitor is), centred; anything else,
+/// the window as the title made it. Applied to the title's first top-level
+/// window it brings to the front (the first it makes is not that one: run
+/// soak1 kept its title bar), 3 s after that and again at 10 s: the title
+/// gives it its size in its first seconds. (The launcher did this from its own process before,
+/// changing another program's window: one of the things antivirus programs
+/// count against an unsigned program.)
+fn display_later(hwnd: HWND) {
+    static FIRST: AtomicBool = AtomicBool::new(true);
+    let Ok(mode) = std::env::var("VICTORY_DISPLAY") else { return };
+    if !matches!(mode.as_str(), "fullscreen" | "borderless") || !FIRST.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let at = hwnd as usize;
+    let _ = std::thread::Builder::new().name("victory-display".into()).spawn(move || {
+        for (wait, front) in [(3, true), (7, false)] {
+            std::thread::sleep(Duration::from_secs(wait));
+            // SAFETY: plain calls on the title's window; one that is gone
+            // is left alone.
+            unsafe { apply_display(at as HWND, mode == "fullscreen", front) };
+        }
+    });
+}
+
+unsafe fn apply_display(hwnd: HWND, fill: bool, front: bool) {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    // SAFETY: (the caller's) a window handle, checked first; out
+    // structures of the sizes the calls take.
+    unsafe {
+        if wm::IsWindow(hwnd) == 0 {
+            return;
+        }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
+            return;
+        }
+        let m = info.rcMonitor;
+        let (aw, ah) = (m.right - m.left, m.bottom - m.top);
+        let (w, h) = if fill {
+            (aw, ah)
+        } else {
+            let mut c: RECT = std::mem::zeroed();
+            wm::GetClientRect(hwnd, &mut c);
+            let (cw, ch) = (f64::from(c.right.max(320)), f64::from(c.bottom.max(180)));
+            let fit = (f64::from(aw) / cw).min(f64::from(ah) / ch).min(1.0);
+            ((cw * fit) as i32, (ch * fit) as i32)
+        };
+        wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, (wm::WS_POPUP | wm::WS_VISIBLE | wm::WS_CLIPSIBLINGS) as isize);
+        wm::SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            m.left + (aw - w) / 2,
+            m.top + (ah - h) / 2,
+            w,
+            h,
+            wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW,
+        );
+        if front {
+            wm::SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+/// `VICTORY_LAUNCHER_KEYS=1` (set by the launcher): F1 and F2 pressed in the
+/// title's window are told on standard output (`victory-key F1`), where the
+/// launcher reads them, and the launcher may come to the front (its menu).
+/// The launcher used to read the keyboard itself, from outside the game: a
+/// keylogger's pattern to antivirus programs.
+fn tell_launcher(wparam: WPARAM, lparam: LPARAM) -> bool {
+    use std::io::Write;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let key = match wparam {
+        0x70 => "F1",
+        0x71 => "F2",
+        _ => return false,
+    };
+    // Held keys repeat: only the first press.
+    if lparam & (1 << 30) != 0 || !*ON.get_or_init(|| std::env::var_os("VICTORY_LAUNCHER_KEYS").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    // SAFETY: plain calls: any process may take the front until the next
+    // input (the launcher's menu), the cursor is let go.
+    unsafe {
+        wm::AllowSetForegroundWindow(wm::ASFW_ANY);
+        wm::ClipCursor(std::ptr::null());
+    }
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "victory-key {key}");
+    let _ = out.flush();
+    true
+}
+
+/// The mouse's movement comes to the title's window that is in front as raw
+/// input, for the stand-in pad's right stick (`gameinput::controls`); asked
+/// again at every activation, so it follows the window that is shown.
+fn mouse_input(hwnd: HWND) {
+    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
+    let device = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: 0, hwndTarget: hwnd };
+    // SAFETY: one device description of the size given.
+    if unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
+        tracing::warn!("raw mouse input could not be registered: no mouse look");
+    }
+}
+
+/// Movement of the mouse from a `WM_INPUT` message.
+fn raw_mouse(lparam: LPARAM) {
+    use windows_sys::Win32::UI::Input::{GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE};
+    // SAFETY: room for one input of the size given; the system fills it.
+    unsafe {
+        let mut input: RAWINPUT = std::mem::zeroed();
+        let mut size = size_of::<RAWINPUT>() as u32;
+        let got = GetRawInputData(lparam as HRAWINPUT, RID_INPUT, (&raw mut input).cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32);
+        // (0x1: MOUSE_MOVE_ABSOLUTE, a tablet or a remote desktop: left alone.)
+        if got != u32::MAX && input.header.dwType == RIM_TYPEMOUSE && input.data.mouse.usFlags & 0x1 == 0 {
+            crate::modules::gameinput::mouse_moved(input.data.mouse.lLastX, input.data.mouse.lLastY);
+        }
+    }
+}
+
+/// While the title is in front and the mouse turns the camera: the cursor
+/// is kept inside the window's picture (else it leaves the window and a
+/// click lands on another program); let go when it is not.
+fn keep_cursor(hwnd: HWND, active: bool) {
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::Foundation::POINT;
+    // SAFETY: plain calls on our window; out structures of their sizes.
+    unsafe {
+        if !active || !crate::modules::gameinput::controls().mouse {
+            wm::ClipCursor(std::ptr::null());
+            return;
+        }
+        let mut c: RECT = std::mem::zeroed();
+        wm::GetClientRect(hwnd, &mut c);
+        let (mut from, mut to) = (POINT { x: c.left, y: c.top }, POINT { x: c.right, y: c.bottom });
+        ClientToScreen(hwnd, &mut from);
+        ClientToScreen(hwnd, &mut to);
+        let r = RECT { left: from.x, top: from.y, right: to.x, bottom: to.y };
+        wm::ClipCursor(&r);
+    }
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if (message == wm::WM_KEYDOWN || message == wm::WM_SYSKEYDOWN) && tell_launcher(wparam, lparam) {
+        return 0;
+    }
+    match message {
+        wm::WM_INPUT => raw_mouse(lparam),
+        // (The low word: WA_INACTIVE is 0.)
+        wm::WM_ACTIVATE => {
+            let active = wparam & 0xFFFF != 0;
+            if active {
+                mouse_input(hwnd);
+                display_later(hwnd);
+            }
+            keep_cursor(hwnd, active);
+        }
+        wm::WM_SIZE | wm::WM_MOVE => {
+            // SAFETY: a plain query.
+            let front = unsafe { wm::GetForegroundWindow() } == hwnd;
+            keep_cursor(hwnd, front);
+        }
+        // No cursor over the picture while the mouse turns the camera.
+        wm::WM_SETCURSOR if lparam & 0xFFFF == wm::HTCLIENT as isize && crate::modules::gameinput::controls().mouse => {
+            // SAFETY: a plain call.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return 1;
+        }
+        _ => {}
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -286,7 +457,6 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         routines = suspend.len(),
         "{why}: suspending the title"
     );
-    victory_gpu::log_defrag_counters();
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
@@ -313,7 +483,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
 
 /// Runs the constrained-change routines (constrained), then the suspend
 /// routines (quiesced), as the console does when it suspends a title.
-/// Grand Theft Auto VI's suspend routine waits for a state that only its
+/// The game's suspend routine waits for a state that only its
 /// constrained routine brings about; called alone it never returns.
 fn constrain_then_suspend(constrain: &[Registration], suspend: &[Registration]) {
     for &(_, routine, context) in constrain.iter().chain(suspend) {

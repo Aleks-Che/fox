@@ -61,9 +61,34 @@ type This = *const Object;
 // shortcut: HDR output is not done (see the presentation items in
 // `TODO.md`); report enabled, with the host display's luminance, once the
 // swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
-    tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
-    2
+///
+/// `info` is the title's `XDisplayHdrModeInfo`: three floats, the minimum and
+/// maximum tone-map luminance and the maximum full-frame one, in nits. It is
+/// left as the title had it unless `VICTORY_HDR_INFO` is set (`1`: the
+/// documented HDR defaults 0.01, 1000, 1000; or `<min>,<max>,<full>`).
+/// `VICTORY_HDR_ENABLED=1` answers 1 (enabled) instead (tests only: we
+/// still present SDR).
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    let floats = info.cast::<f32>();
+    let before = (!floats.is_null())
+        // SAFETY: the title passes its struct of three floats or null.
+        .then(|| unsafe { [floats.read_unaligned(), floats.add(1).read_unaligned(), floats.add(2).read_unaligned()] });
+    let wanted = std::env::var("VICTORY_HDR_INFO").ok().and_then(|v| {
+        if v.trim() == "1" {
+            return Some([0.01, 1000.0, 1000.0]);
+        }
+        let all: Vec<f32> = v.split(',').filter_map(|w| w.trim().parse().ok()).collect();
+        <[f32; 3]>::try_from(all).ok()
+    });
+    if let (Some(w), false) = (wanted, floats.is_null()) {
+        for (k, x) in w.iter().enumerate() {
+            // SAFETY: as above.
+            unsafe { floats.add(k).write_unaligned(*x) };
+        }
+    }
+    let enabled = std::env::var("VICTORY_HDR_ENABLED").is_ok_and(|v| v.trim() == "1");
+    tracing::info!(preference, ?before, written = ?wanted, enabled, "HDR mode asked for (we present SDR)");
+    if enabled { 1 } else { 2 }
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app

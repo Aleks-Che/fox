@@ -346,6 +346,35 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
+thread_local! {
+    /// This thread's last pipeline creation was one of [`unknown_pipeline`]'s, which failed.
+    static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Refused creations ([`unknown_pipeline`]) that the same thread followed with a creation by a
+/// method that is written, before any other refused one: the title making that pipeline the
+/// other way, if they are as many as the refused ones.
+static FOLLOWED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A pipeline is being created by a method that is written.
+pub(crate) fn created_the_usual_way() {
+    if REFUSED.replace(false) {
+        FOLLOWED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What is known of them since 2026-11-29 (diagnostics build, the lines below and
+/// `VICTORY_DUMP_UNKNOWN_PIPELINES`): both are called in the title's first seconds only, 0x1c8
+/// 16,384 times or more and 0x218 2,048 or more, never while a scene plays. 0x218's description
+/// is 96 bytes: the root signature, four (address, length) pairs (28 bytes, 20 bytes, the
+/// shader's machine code, its metadata), two addresses and a 64-bit hash; nearly every call is
+/// followed on the same thread by a creation through a method that is written (2,038 of 2,048),
+/// so the title makes those pipelines the other way. 0x1c8's is the root signature and six pairs:
+/// 388 bytes of the console GPU's register state, an input layout with its semantic names (188
+/// bytes for POSITION, COLOR, TEXCOORD), and machine code and metadata of two shaders; it is not
+/// followed at once (42 of the first 8,192), but the interface drawn with that vertex layout is
+/// drawn, by pipelines made the usual way: made again when first drawn with, by all that is seen.
+///
 /// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
 /// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
 /// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
@@ -365,6 +394,57 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     use std::sync::atomic::{AtomicU32, Ordering};
     static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
     let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
+    REFUSED.set(true);
+    // `VICTORY_DUMP_UNKNOWN_PIPELINES=<folder>` (outside the repository: the title's own bytes): the
+    // first 48 descriptions of each method, their sixteen words and what each (address, length)
+    // pair among them names, to find out what the methods are given.
+    #[cfg(windows)]
+    if calls <= 48 {
+        static FOLDER: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        if let Some(folder) = FOLDER.get_or_init(|| std::env::var_os("VICTORY_DUMP_UNKNOWN_PIPELINES").map(Into::into)) {
+            let _ = std::fs::create_dir_all(folder);
+            let mut words = [0u8; 128];
+            if !desc.is_null() && crate::host::read_into(desc, &mut words) {
+                let w: Vec<u64> = words.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
+                let name = |what: &str| folder.join(format!("{SLOT:x}-{calls:02}-{what}"));
+                let _ = std::fs::write(name("words.txt"), format!("{w:x?}"));
+                for pair in 0..7 {
+                    let (at, len) = (w[1 + 2 * pair] as usize, w[2 + 2 * pair] as usize);
+                    if at > 0x10000 && (1..=1 << 22).contains(&len) {
+                        let mut bytes = vec![0u8; len];
+                        if crate::host::read_into(at as *const u8, &mut bytes) {
+                            let _ = std::fs::write(name(&format!("pair{pair}.bin")), bytes);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if cfg!(feature = "diagnostics") && calls.is_power_of_two() {
+        tracing::info!(
+            slot = format_args!("{:#x}", SLOT),
+            calls,
+            followed = FOLLOWED.load(Ordering::Relaxed),
+            "calls of the pipeline creation methods that are not implemented, and how many of them (both methods) the same thread followed with a creation by a method that is"
+        );
+    }
+    // When they come: a call after a pause is said with the count so far. (Are they a burst at the
+    // title's start alone, which it may fall back from, or made as places and things appear, which
+    // would be pipelines the title then draws nothing with?)
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        static LAST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+        let now = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+        let last = LAST[usize::from(SLOT == 0x218)].swap(now, Ordering::Relaxed);
+        if cfg!(feature = "diagnostics") && calls > 1 && now.saturating_sub(last) >= 300 {
+            tracing::info!(
+                slot = format_args!("{:#x}", SLOT),
+                calls,
+                quiet_ms = now - last,
+                "the pipeline creation method that is not implemented is called again after a pause"
+            );
+        }
+    }
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };

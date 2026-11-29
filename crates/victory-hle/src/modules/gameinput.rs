@@ -113,28 +113,216 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// The mouse, as `c` says to read it; nothing while the title's window
+    /// lacks focus.
+    fn mouse(&mut self, _c: &Controls) -> Mouse {
+        Mouse::default()
+    }
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
-    let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-    PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
+/// The stand-in pad's functions as the controls file names them, in its
+/// order: what each does on the pad, and its keys by default (two per
+/// function: virtual keys, 0 for none; 0x01, 0x02, 0x04, 0x05 and 0x06 are
+/// the mouse's left, right, middle and side buttons).
+const FUNCTIONS: [(&str, Does, [u8; 2]); 24] = [
+    ("menu", Does::Button(MENU), [0x1B, 0]),
+    ("view", Does::Button(VIEW), [0x09, 0]),
+    ("a", Does::Button(A), [0x0D, 0x20]),
+    ("b", Does::Button(B), [0x08, 0]),
+    ("x", Does::Button(X), [b'X', 0]),
+    ("y", Does::Button(Y), [b'Y', 0]),
+    ("up", Does::Button(UP), [0x26, 0]),
+    ("down", Does::Button(DOWN), [0x28, 0]),
+    ("left", Does::Button(LEFT), [0x25, 0]),
+    ("right", Does::Button(RIGHT), [0x27, 0]),
+    ("lb", Does::Button(LEFT_SHOULDER), [b'Q', 0]),
+    ("rb", Does::Button(RIGHT_SHOULDER), [b'E', 0]),
+    ("ls", Does::Button(LEFT_STICK), [b'F', 0x10]),
+    ("rs", Does::Button(RIGHT_STICK), [b'H', 0x04]),
+    ("lt", Does::LeftTrigger, [b'Z', 0x02]),
+    ("rt", Does::RightTrigger, [b'C', 0x01]),
+    ("move_up", Does::Left(0, 1), [b'W', 0]),
+    ("move_down", Does::Left(0, -1), [b'S', 0]),
+    ("move_left", Does::Left(-1, 0), [b'A', 0]),
+    ("move_right", Does::Left(1, 0), [b'D', 0]),
+    ("look_up", Does::Right(0, 1), [b'I', 0]),
+    ("look_down", Does::Right(0, -1), [b'K', 0]),
+    ("look_left", Does::Right(-1, 0), [b'J', 0]),
+    ("look_right", Does::Right(1, 0), [b'L', 0]),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Does {
+    Button(u32),
+    LeftTrigger,
+    RightTrigger,
+    /// A stick direction (x, y; up positive).
+    Left(i8, i8),
+    Right(i8, i8),
+}
+
+/// The keyboard and mouse controls (`VICTORY_CONTROLS_FILE`, written by the
+/// launcher; read again when it changes): keys per pad function, and the
+/// mouse moving the right stick.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Controls {
+    keys: [[u8; 2]; 24],
+    /// The mouse turns the camera (the right stick), and the cursor is
+    /// hidden and kept in the window while the title is in front.
+    pub(crate) mouse: bool,
+    /// Mouse counts a second that push the stick all the way, at 1.0: 1200.
+    sensitivity: f32,
+    invert_y: bool,
+    /// The least deflection the stick is given when the mouse moves at all:
+    /// a title ignores small ones (its own dead zone).
+    deadzone: f32,
+}
+
+impl Default for Controls {
+    fn default() -> Self {
+        Controls { keys: FUNCTIONS.map(|(_, _, keys)| keys), mouse: true, sensitivity: 1.0, invert_y: false, deadzone: 0.2 }
     }
+}
+
+impl Controls {
+    /// Lines `<function> <key> [<key>]` (keys in hex), and `mouse 0|1`,
+    /// `sensitivity <x>`, `invert_y 0|1`, `deadzone <x>`. What is not
+    /// there keeps its default.
+    fn parse(text: &str) -> Controls {
+        let mut c = Controls::default();
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            let Some(name) = words.next() else { continue };
+            let number = |w: Option<&str>| w.and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite());
+            match name {
+                "mouse" => c.mouse = words.next() != Some("0"),
+                "invert_y" => c.invert_y = words.next() == Some("1"),
+                "sensitivity" => c.sensitivity = number(words.next()).map_or(c.sensitivity, |v| v.clamp(0.05, 20.0)),
+                "deadzone" => c.deadzone = number(words.next()).map_or(c.deadzone, |v| v.clamp(0.0, 0.9)),
+                _ => {
+                    if let Some(i) = FUNCTIONS.iter().position(|(n, ..)| *n == name) {
+                        let mut keys = [0u8; 2];
+                        for (key, word) in keys.iter_mut().zip(words) {
+                            *key = u8::from_str_radix(word, 16).unwrap_or(0);
+                        }
+                        c.keys[i] = keys;
+                    }
+                }
+            }
+        }
+        c
+    }
+}
+
+/// The controls in effect: the file's, looked at again every half second.
+pub(crate) fn controls() -> Controls {
+    struct Read {
+        looked: Option<Instant>,
+        stamp: Option<std::time::SystemTime>,
+        controls: Controls,
+    }
+    static READ: Mutex<Read> = Mutex::new(Read { looked: None, stamp: None, controls: Controls {
+        keys: [[0; 2]; 24],
+        mouse: true,
+        sensitivity: 1.0,
+        invert_y: false,
+        deadzone: 0.2,
+    } });
+    let mut read = lock(&READ);
+    if read.looked.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+        let first = read.looked.is_none();
+        read.looked = Some(Instant::now());
+        let path = std::env::var_os("VICTORY_CONTROLS_FILE");
+        let stamp = path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+        if first || stamp != read.stamp {
+            read.stamp = stamp;
+            read.controls = match path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+                Some(text) => Controls::parse(&text),
+                None => Controls::default(),
+            };
+            if !first {
+                tracing::info!("controls read again from VICTORY_CONTROLS_FILE");
+            }
+        }
+    }
+    read.controls.clone()
+}
+
+/// The mouse as the stand-in pad sees it: buttons held, and the right
+/// stick it moves.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Mouse {
+    buttons: Vec<u8>,
+    x: f32,
+    y: f32,
+}
+
+/// Mouse movement the title's window was told of since the last poll
+/// (raw input, `lifecycle`).
+static MOUSE_MOVED: [std::sync::atomic::AtomicI32; 2] = [const { std::sync::atomic::AtomicI32::new(0) }; 2];
+
+pub(crate) fn mouse_moved(dx: i32, dy: i32) {
+    MOUSE_MOVED[0].fetch_add(dx, Ordering::Relaxed);
+    MOUSE_MOVED[1].fetch_add(dy, Ordering::Relaxed);
+}
+
+/// Mouse velocity (counts a second, smoothed over about 25 ms) to a stick:
+/// at least `deadzone` when it moves at all, all the way at 1200 counts a
+/// second times `sensitivity`.
+fn mouse_stick(vx: f32, vy: f32, c: &Controls) -> (f32, f32) {
+    let speed = vx.hypot(vy);
+    let push = speed * c.sensitivity / 1200.0;
+    if push < 0.01 {
+        return (0.0, 0.0);
+    }
+    let m = c.deadzone + (1.0 - c.deadzone) * push.min(1.0);
+    let flip = if c.invert_y { 1.0 } else { -1.0 };
+    (m * vx / speed, flip * m * vy / speed)
+}
+
+#[cfg(test)]
+fn fallback(keys: &[KeyState]) -> PadState {
+    fallback_with(keys, &Mouse::default(), &Controls::default())
+}
+
+fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
+    let has = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
+    // Shift, Ctrl and Alt as either of their keys; mouse buttons from the mouse.
+    let down = |vk: u8| match vk {
+        0 => false,
+        0x01..=0x06 => mouse.buttons.contains(&vk),
+        0x10 => has(0xA0) || has(0xA1),
+        0x11 => has(0xA2) || has(0xA3),
+        0x12 => has(0xA4) || has(0xA5),
+        _ => has(vk),
+    };
+    let mut pad = PadState::default();
+    for (i, (_, does, _)) in FUNCTIONS.iter().enumerate() {
+        if !c.keys[i].iter().any(|&vk| down(vk)) {
+            continue;
+        }
+        match *does {
+            Does::Button(bit) => pad.buttons |= bit,
+            Does::LeftTrigger => pad.left_trigger = 1.0,
+            Does::RightTrigger => pad.right_trigger = 1.0,
+            Does::Left(x, y) => {
+                pad.left_x += f32::from(x);
+                pad.left_y += f32::from(y);
+            }
+            Does::Right(x, y) => {
+                pad.right_x += f32::from(x);
+                pad.right_y += f32::from(y);
+            }
+        }
+    }
+    let clamp = |v: f32| v.clamp(-1.0, 1.0);
+    (pad.left_x, pad.left_y) = (clamp(pad.left_x), clamp(pad.left_y));
+    (pad.right_x, pad.right_y) = (clamp(pad.right_x), clamp(pad.right_y));
+    // The mouse's stick where it is pushed further than the keys'.
+    if mouse.x.hypot(mouse.y) > pad.right_x.hypot(pad.right_y) {
+        (pad.right_x, pad.right_y) = (mouse.x, mouse.y);
+    }
+    pad
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -430,12 +618,13 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let c = controls();
+        let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            (pads, source.keys(), source.mouse(&c))
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, &mouse, &c);
         self.deliver(events);
     }
 
@@ -481,11 +670,13 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: &Mouse,
+        c: &Controls,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(fallback_with(&keys, mouse, c), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -494,7 +685,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(fallback_with(&keys, mouse, c)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1177,6 +1368,8 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        /// The mouse's velocity (counts a second) and when it was last read.
+        mouse: (f32, f32, Option<Instant>),
     }
 
     impl Source for Host {
@@ -1231,6 +1424,33 @@ mod host {
                 .collect()
         }
 
+        fn mouse(&mut self, c: &Controls) -> Mouse {
+            use std::sync::atomic::Ordering::Relaxed;
+            let (dx, dy) = (MOUSE_MOVED[0].swap(0, Relaxed), MOUSE_MOVED[1].swap(0, Relaxed));
+            let now = Instant::now();
+            let dt = self.mouse.2.map_or(0.008, |t| now.duration_since(t).as_secs_f32()).clamp(0.001, 0.1);
+            self.mouse.2 = Some(now);
+            if !focused() {
+                self.mouse.0 = 0.0;
+                self.mouse.1 = 0.0;
+                return Mouse::default();
+            }
+            let buttons = [0x01_u8, 0x02, 0x04, 0x05, 0x06]
+                .into_iter()
+                // SAFETY: plain queries.
+                .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+                .collect();
+            if !c.mouse {
+                return Mouse { buttons, ..Default::default() };
+            }
+            // Smoothed over about 25 ms: the title reads the pad once a frame.
+            let a = (dt / 0.025).min(1.0);
+            self.mouse.0 += (dx as f32 / dt - self.mouse.0) * a;
+            self.mouse.1 += (dy as f32 / dt - self.mouse.1) * a;
+            let (x, y) = mouse_stick(self.mouse.0, self.mouse.1, c);
+            Mouse { buttons, x, y }
+        }
+
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
@@ -1241,30 +1461,34 @@ mod host {
         }
     }
 
+    /// A scripted key's virtual key: a letter, a digit, or `Enter`, `Esc`,
+    /// `Tab`, `Back`, `Up`, `Down`, `Left`, `Right`.
+    fn key_code(name: &str) -> Option<u8> {
+        Some(match name.trim() {
+            "Enter" => 0x0D,
+            "Esc" => 0x1B,
+            "Tab" => 0x09,
+            "Back" => 0x08,
+            "Up" => 0x26,
+            "Down" => 0x28,
+            "Left" => 0x25,
+            "Right" => 0x27,
+            k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0].to_ascii_uppercase(),
+            _ => return None,
+        })
+    }
+
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
     /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
-    /// time), with or without focus. A key is a
-    /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
-    /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
+    /// time), with or without focus. Keys as [`key_code`] names them (the
+    /// stand-in pad's table maps them to buttons). Also the keys of
+    /// [`live`] (`VICTORY_KEYS_FILE`).
     fn scripted() -> Vec<u8> {
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
             let keys = list.split(',').filter_map(|entry| {
                 let (at, key) = entry.split_once(':')?;
-                let vk = match key.trim() {
-                    "Enter" => 0x0D,
-                    "Esc" => 0x1B,
-                    "Tab" => 0x09,
-                    "Back" => 0x08,
-                    "Up" => 0x26,
-                    "Down" => 0x28,
-                    "Left" => 0x25,
-                    "Right" => 0x27,
-                    k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
-                        k.as_bytes()[0].to_ascii_uppercase()
-                    }
-                    _ => return None,
-                };
+                let vk = key_code(key)?;
                 let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
                 let (from, to) = match at.split_once('-') {
                     Some((from, to)) => (time(from)?, time(to)?),
@@ -1276,10 +1500,107 @@ mod host {
         });
         let (start, keys) = &*SCRIPT;
         let now = start.elapsed();
-        keys.iter()
+        let mut down: Vec<u8> = keys
+            .iter()
             .filter(|&&(from, to, _)| (from..to).contains(&now))
             .map(|&(_, _, vk)| vk)
-            .collect()
+            .collect();
+        for vk in live() {
+            if !down.contains(&vk) {
+                down.push(vk);
+            }
+        }
+        down
+    }
+
+    /// A key [`live`] holds: from `from` for `hold`.
+    struct LiveKey {
+        from: Instant,
+        hold: Duration,
+        vk: u8,
+    }
+
+    /// One line of `VICTORY_KEYS_FILE`: `<key> [<hold s> [<after s>]]`, held
+    /// 0.2 s by default, starting `after` seconds after it is read (0 by
+    /// default). `None` for a line that says nothing of the kind.
+    fn live_line(line: &str, read: Instant) -> Option<LiveKey> {
+        let mut words = line.split_whitespace();
+        let vk = key_code(words.next()?)?;
+        let mut seconds = || words.next().and_then(|w| w.parse::<f64>().ok()).and_then(|s| Duration::try_from_secs_f64(s).ok());
+        let hold = seconds().unwrap_or(Duration::from_millis(200)).min(Duration::from_secs(60));
+        let after = seconds().unwrap_or_default().min(Duration::from_secs(600));
+        Some(LiveKey { from: read + after, hold, vk })
+    }
+
+    /// Debugging aid for a driver outside the process:
+    /// `VICTORY_KEYS_FILE=<file>`, a text file the driver appends lines to
+    /// while the title runs, each `<key> [<hold seconds> [<after seconds>]]`
+    /// (keys as [`key_code`] names them), e.g. `Enter`, `W 3` (walk ahead for
+    /// three seconds) or `Enter 0.2 5`. A thread of ours reads what was
+    /// appended every 50 ms; lines in the file before the run are skipped.
+    /// With or without focus, as [`scripted`]. The keys held now.
+    fn live() -> Vec<u8> {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::sync::Mutex;
+        static KEYS: Mutex<Vec<LiveKey>> = Mutex::new(Vec::new());
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let Some(path) = std::env::var_os("VICTORY_KEYS_FILE") else { return };
+            tracing::info!(file = %std::path::Path::new(&path).display(), "keys are read from a file as it grows (VICTORY_KEYS_FILE)");
+            let _ = std::thread::Builder::new().name("victory-keys-file".into()).spawn(move || {
+                // Skip what is there already.
+                let mut at = std::fs::metadata(&path).map_or(0, |m| m.len());
+                let mut rest = String::new();
+                loop {
+                    std::thread::sleep(Duration::from_millis(50));
+                    let Ok(mut file) = std::fs::File::open(&path) else { continue };
+                    let len = file.metadata().map_or(0, |m| m.len());
+                    if len < at {
+                        // Emptied or replaced: read it from the start.
+                        at = 0;
+                        rest.clear();
+                    }
+                    if len == at || file.seek(SeekFrom::Start(at)).is_err() {
+                        continue;
+                    }
+                    let mut bytes = Vec::new();
+                    let Ok(n) = file.read_to_end(&mut bytes) else { continue };
+                    at += n as u64;
+                    rest.push_str(&String::from_utf8_lossy(&bytes));
+                    let read = Instant::now();
+                    // Whole lines only; a line still being written waits.
+                    let Some(end) = rest.rfind('\n') else { continue };
+                    let lines: String = rest.drain(..=end).collect();
+                    let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+                    for line in lines.lines().filter(|l| !l.trim().is_empty()) {
+                        match live_line(line, read) {
+                            Some(key) => keys.push(key),
+                            None => tracing::warn!(line, "VICTORY_KEYS_FILE: not a key line"),
+                        }
+                    }
+                }
+            });
+        });
+        let now = Instant::now();
+        let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        keys.retain(|k| now < k.from + k.hold);
+        keys.iter().filter(|k| k.from <= now).map(|k| k.vk).collect()
+    }
+
+    #[test]
+    fn live_key_lines() {
+        let t = Instant::now();
+        let k = live_line("Enter", t).unwrap();
+        assert_eq!((k.vk, k.from, k.hold), (0x0D, t, Duration::from_millis(200)));
+        let k = live_line("  w 3  ", t).unwrap();
+        assert_eq!((k.vk, k.hold), (b'W', Duration::from_secs(3)));
+        let k = live_line("Up 0.5 2", t).unwrap();
+        assert_eq!((k.vk, k.from, k.hold), (0x26, t + Duration::from_secs(2), Duration::from_millis(500)));
+        // Holds are kept to a minute; unknown keys and bad numbers say nothing or fall back.
+        assert_eq!(live_line("S 999", t).unwrap().hold, Duration::from_secs(60));
+        assert_eq!(live_line("D x", t).unwrap().hold, Duration::from_millis(200));
+        assert!(live_line("Shift", t).is_none());
+        assert!(live_line("", t).is_none());
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
@@ -1534,6 +1855,49 @@ mod tests {
         let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(rest), PadState::default());
         release(rest);
+    }
+
+    #[test]
+    fn the_controls_file_rebinds_keys_and_sets_the_mouse() {
+        let c = Controls::parse("a 20\nrt 43 2\nmouse 0\nsensitivity 2.5\ninvert_y 1\nmove_up 57 26\nnonsense 1\n");
+        let i = |name: &str| FUNCTIONS.iter().position(|(n, ..)| *n == name).unwrap();
+        assert_eq!(c.keys[i("a")], [0x20, 0]);
+        assert_eq!(c.keys[i("rt")], [0x43, 0x02]);
+        assert_eq!(c.keys[i("move_up")], [b'W', 0x26]);
+        assert_eq!(c.keys[i("b")], [0x08, 0], "what is not in the file keeps its default");
+        assert!(!c.mouse && c.invert_y && c.sensitivity == 2.5);
+        // Space presses A now, Enter no longer; the right mouse button pulls
+        // the right trigger; Shift is either Shift key.
+        let mouse = Mouse { buttons: vec![0x02], ..Default::default() };
+        let p = fallback_with(&[key(0x20), key(0x26)], &mouse, &c);
+        // (Up stays the d-pad's too.)
+        assert_eq!((p.buttons, p.right_trigger, p.left_y), (A | UP, 1.0, 1.0));
+        assert_eq!(fallback_with(&[key(0x0D)], &Mouse::default(), &c).buttons, 0);
+        let shift = Controls::parse("ls 10");
+        assert_eq!(fallback_with(&[key(0xA1)], &Mouse::default(), &shift).buttons, LEFT_STICK);
+    }
+
+    #[test]
+    fn the_mouse_moves_the_right_stick_past_the_dead_zone() {
+        let c = Controls::default();
+        assert_eq!(mouse_stick(0.0, 0.0, &c), (0.0, 0.0));
+        // Slow movement still gets past the title's dead zone.
+        let (x, y) = mouse_stick(60.0, 0.0, &c);
+        assert!(x > c.deadzone && x < 0.3 && y == 0.0, "{x}");
+        // Fast movement pushes it all the way; down on the mouse is down on the stick.
+        let (x, y) = mouse_stick(0.0, 5000.0, &c);
+        assert!(x == 0.0 && (y + 1.0).abs() < 1e-6, "{y}");
+        let inverted = Controls { invert_y: true, ..Controls::default() };
+        assert!(mouse_stick(0.0, 5000.0, &inverted).1 > 0.99);
+        // A moving mouse beats keys held for the right stick, a still one does not.
+        let held = [key(b'L')];
+        assert_eq!(fallback_with(&held, &Mouse::default(), &c).right_x, 1.0);
+        let moving = Mouse { x: 0.0, y: -1.0, ..Default::default() };
+        let still = fallback_with(&held, &moving, &c);
+        assert_eq!((still.right_x, still.right_y), (1.0, 0.0), "equal pushes keep the keys'");
+        let fast = Mouse { x: -0.6, y: -0.9, ..Default::default() };
+        let p = fallback_with(&held, &fast, &c);
+        assert_eq!((p.right_x, p.right_y), (-0.6, -0.9));
     }
 
     #[test]

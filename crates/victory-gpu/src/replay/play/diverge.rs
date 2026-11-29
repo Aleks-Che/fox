@@ -1108,8 +1108,13 @@ impl Player {
     /// What the heap slots hold that a draw's constants name, as the title's
     /// shaders find them: byte offsets in the view heap among its first
     /// constants, a descriptor of 32 bytes each.
-    pub fn slots(&self, list: u32, command: usize, say: &mut dyn FnMut(String)) -> Result<()> {
+    ///
+    /// `VICTORY_REPLAY_READ=<slot>:<byte>:<words>,...` adds, for each, the view in
+    /// that slot and words of its buffer from that byte of the view on: what a
+    /// shader that takes its texture indices from a buffer finds there.
+    pub fn slots(&mut self, list: u32, command: usize, say: &mut dyn FnMut(String)) -> Result<()> {
         let mut here = 0;
+        let mut found = None;
         for (i, s) in self.frame.submits.iter().enumerate() {
             for &l in s.lists.iter().filter(|&&l| l != MISSING) {
                 if here == list {
@@ -1138,6 +1143,7 @@ impl Player {
                         }
                     }
                     say(format!("heap {heap}, constants {values:x?}"));
+                    found = Some((heap, i));
                     let mut bases: Vec<u32> = values
                         .iter()
                         .flatten()
@@ -1157,6 +1163,53 @@ impl Player {
                     }
                 }
                 here += 1;
+            }
+        }
+        if let (Some((heap, submit)), Ok(reads)) = (found, std::env::var("VICTORY_REPLAY_READ")) {
+            for read in reads.split(',') {
+                let mut parts = read.split(':').map(|p| {
+                    let p = p.trim();
+                    p.strip_prefix("0x").map_or_else(|| p.parse::<u64>().ok(), |h| u64::from_str_radix(h, 16).ok())
+                });
+                let (Some(Some(at)), Some(Some(byte)), Some(Some(words))) = (parts.next(), parts.next(), parts.next()) else {
+                    say(format!("VICTORY_REPLAY_READ {read}: not <slot>:<byte>:<words>"));
+                    continue;
+                };
+                let s = self.slot_at(heap, at as u32, submit);
+                say(format!("slot {at}: {}", if s.kind == slot::EMPTY { "never written".to_owned() } else { self.slot_text(&s) }));
+                if s.kind == slot::SRV && s.res != NONE {
+                    let got = self.view_words(&s, byte / 4, words)?;
+                    say(format!("  words from byte {byte:#x}: {got:x?}"));
+                }
+                if s.kind == slot::CBV && s.res != NONE {
+                    // In a capture a constant buffer view holds the offset in its buffer.
+                    let from = u64::from_le_bytes(s.desc[..8].try_into().unwrap_or_default());
+                    let bytes = self.slice(s.res, from + byte, words * 4)?;
+                    let got: Vec<u32> = bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap_or_default())).collect();
+                    say(format!("  words from byte {byte:#x} of the view: {got:x?}"));
+                }
+            }
+        }
+        // `VICTORY_REPLAY_FIND=<slot>:<word>,...`: where in the buffer view of that slot words of
+        // that value lie (the first 400 places, in bytes of the view).
+        if let (Some((heap, submit)), Ok(finds)) = (found, std::env::var("VICTORY_REPLAY_FIND")) {
+            for find in finds.split(',') {
+                let mut parts = find.split(':').map(|p| {
+                    let p = p.trim();
+                    p.strip_prefix("0x").map_or_else(|| p.parse::<u64>().ok(), |h| u64::from_str_radix(h, 16).ok())
+                });
+                let (Some(Some(at)), Some(Some(word))) = (parts.next(), parts.next()) else {
+                    say(format!("VICTORY_REPLAY_FIND {find}: not <slot>:<word>"));
+                    continue;
+                };
+                let s = self.slot_at(heap, at as u32, submit);
+                if s.kind != slot::SRV || s.res == NONE {
+                    say(format!("slot {at}: no buffer view"));
+                    continue;
+                }
+                let all = self.view_words(&s, 0, u64::MAX)?;
+                let places: Vec<usize> = all.iter().enumerate().filter(|(_, w)| u64::from(**w) == word).map(|(i, _)| i * 4).collect();
+                say(format!("slot {at}: {} words of {word:#x} in {} words; at bytes {:x?}", places.len(), all.len(), &places[..places.len().min(400)]));
             }
         }
         Ok(())
