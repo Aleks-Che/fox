@@ -5045,7 +5045,7 @@ impl<'a> Lower<'a> {
         let (lyes, lno, ljoin) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(wait, Term::CondBr(first, lyes, lno));
         let theirs = self.s.m.element(lyes, lds, other);
-        let seen_yes = self.s.m.load_volatile(lyes, theirs);
+        let seen_yes = self.s.m.atomic(lyes, Rmw::Add, theirs, zero);
         self.s.m.terminate(lyes, Term::Br(ljoin));
         self.s.m.terminate(lno, Term::Br(ljoin));
         let seen_lane = self.s.m.phi(ljoin, i32t);
@@ -6231,6 +6231,8 @@ impl<'a> Lower<'a> {
         }
         let at = self.begin_guarded(guard);
         let r = match rmw {
+            Some(Rmw::Sub) => self.lds_subtract(p, v0),
+            Some(Rmw::Add) if let Some(x) = self.s.m.negated(v0) => self.lds_subtract(p, x),
             Some(op) => self.s.m.atomic(self.cur, op, p, v0),
             // Compare with data0, store data1.
             None => self
@@ -6469,6 +6471,23 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// An atomic subtract of `x` from the LDS dword at `p`: its old value.
+    ///
+    /// Written as an add of `x` times -1 read from the first lane, which the
+    /// driver cannot fold back into a subtract. NVIDIA's Blackwell compiler
+    /// refuses pipelines with a group-shared atomic subtract (`atomicrmw sub`,
+    /// or `atomicrmw add` of `0 - x`) with `E_OUTOFMEMORY`
+    /// (`weatherParticle::CS_BeginUpdate`); an add of `x * WaveReadLaneFirst(-1)`
+    /// succeeds cleanly.
+    fn lds_subtract(&mut self, p: V, x: V) -> V {
+        let c = self.cur;
+        let (i32t, all) = (self.s.t.i32, self.s.m.i32(u32::MAX));
+        let minus_one = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[all]);
+        self.s.flags |= flags::WAVE_OPS;
+        let minus_x = self.s.m.bin(c, Bin::Mul, x, minus_one);
+        self.s.m.atomic(c, super::bitcode::Rmw::Add, p, minus_x)
     }
 
     /// Writes to buffers made before are seen, by every group, before those made after.

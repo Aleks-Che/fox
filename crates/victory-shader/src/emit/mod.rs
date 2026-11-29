@@ -111,6 +111,7 @@ mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
+mod water_tile_slots;
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -420,13 +421,24 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+/// Brings a console program into the form this host translates, where one differs from the
+/// program as the title has it: on a host of 32-lane waves the water light's tile lists take
+/// a slot a lane ([`water_tile_slots`]). [`translate`] does this itself; a caller that parses
+/// the container and calls [`emit`] calls this first. Returns whether the program changed.
+pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
+    lower::host_max_wave() == 32
+        && c.digest == water_tile_slots::CONTAINER
+        && water_tile_slots::on()
+        && water_tile_slots::rewrite(native)
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -438,6 +450,9 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    // The water light's tile lists on a host of 32-lane waves: a slot a lane
+    // ([`water_tile_slots`]), so no tile is lost between the two host waves of a group.
+    host_form(&c, &mut native);
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
@@ -451,6 +466,38 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
 thread_local! {
     /// The hash-scoped wave policy for this thread's current translation.
     static WIDE_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The hash of the shader this thread translates ([`with_shader`]).
+    static SHADER: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Whether the two host waves of a console wave in a group of several console waves take
+/// the per-lane branches around their exchanges wave-wide, meeting only each other, before
+/// any approximate form (`VICTORY_PAIR_MEET=0`: off). Part of the translation: the shader
+/// cache keys on it.
+pub fn pair_meetings() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAIR_MEET").is_none_or(|v| v != "0"))
+}
+
+/// Programs that keep the forms they had without [`pair_meetings`] by default:
+/// `compute_graph_ops:CS_FormulaOperation` (0aa7934094794dbf) gave the face rig wrong results
+/// with it (glowing eyes and a twisted mouth in the prologue's close-ups).
+const PAIR_SKIP_DEFAULT: &str = "0aa7934094794dbf";
+
+/// Whether the shader this thread translates ([`with_shader`]) is one of the container
+/// hashes in `VICTORY_PAIR_MEET_SKIP` (comma-separated; unset: [`PAIR_SKIP_DEFAULT`];
+/// `none`: no program). Part of the translation: the shader cache keys on it.
+fn pair_skipped() -> bool {
+    static SKIP: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let skip = SKIP.get_or_init(|| {
+        std::env::var("VICTORY_PAIR_MEET_SKIP")
+            .unwrap_or_else(|_| PAIR_SKIP_DEFAULT.to_owned())
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect()
+    });
+    !skip.is_empty() && SHADER.with_borrow(|hash| skip.iter().any(|s| s.eq_ignore_ascii_case(hash)))
 }
 
 /// Uses the wave-wide form only for the named container hashes.
@@ -467,6 +514,20 @@ pub fn wave_wide_only(hash: &str) -> bool {
     })
     .iter()
     .any(|candidate| candidate.eq_ignore_ascii_case(hash))
+}
+
+/// Runs the translation of the shader `hash` (16 hex digits) on this thread with its own
+/// wave-wide policy ([`wave_wide_only`]) and shader identity for [`pair_skipped`].
+pub fn with_shader<T>(hash: &str, translate: impl FnOnce() -> T) -> T {
+    struct Restore(bool, String);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WIDE_HERE.set(self.0);
+            SHADER.set(std::mem::take(&mut self.1));
+        }
+    }
+    let _restore = Restore(WIDE_HERE.replace(wave_wide_only(hash)), SHADER.replace(hash.to_owned()));
+    translate()
 }
 
 /// Runs one translation with its own wave-wide policy on this thread.
@@ -693,7 +754,16 @@ pub fn emit(
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
-                if wide_on || driver_loop || defrag {
+                // A group of several whole console waves takes this form whether or not
+                // the wide forms are on ([`pair_meetings`]): each console wave's two host
+                // waves meet only each other, so the waves of a group may branch apart.
+                let multi = native.wave64
+                    && lower::host_max_wave() == 32
+                    && matches!(native.io, crate::native::StageIo::Cs(cs)
+                        if (128..=1024).contains(&cs.threads.iter().product::<u32>())
+                            && cs.threads.iter().product::<u32>().is_multiple_of(64));
+                let pair_default = multi && pair_meetings() && !pair_skipped();
+                if wide_on || driver_loop || defrag || pair_default {
                     let bases = [
                         deep.as_ref().map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
@@ -701,7 +771,8 @@ pub fn emit(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = if defrag {
+                        let paired = (wide_on || pair_default) && multi;
+                        let again = if defrag || paired {
                             lower::with_half_meets(|| widen(c, native, base, why, driver_loop))
                         } else {
                             widen(c, native, base, why, driver_loop)
@@ -822,9 +893,11 @@ fn widen(
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
-        // One program only: two console waves, and a meet per wave instead of a group barrier.
+        // Each complete console wave meets its own two host halves.
         crate::native::StageIo::Cs(cs)
-            if lower::half_meets() && cs.threads.iter().product::<u32>() == 128 => {}
+            if lower::half_meets()
+                && (64..=1024).contains(&cs.threads.iter().product::<u32>())
+                && cs.threads.iter().product::<u32>().is_multiple_of(64) => {}
         crate::native::StageIo::Cs(cs) => {
             if why {
                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
@@ -941,7 +1014,7 @@ fn emit_program(
         };
     }
     // (DexNom/VIctory 5f4c3df4.)
-    if native.stage == HwStage::Vs
+    if matches!(native.stage, HwStage::Vs | HwStage::Ms)
         && let Some(psv) = c.part(FourCC::PSV0)
     {
         vertex_output_interpolation(psv.data, &mut outputs)?;

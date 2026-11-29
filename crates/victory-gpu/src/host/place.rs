@@ -43,6 +43,24 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_COPIES_IN_PLACE").is_none_or(|v| v != "0"))
 }
 
+/// Buffers promoted by a copy decay at an ExecuteCommandLists boundary,
+/// not between lists in one call. Keep a list with copies at such a
+/// boundary on both sides: earlier shader reads must decay before a copy,
+/// and copy destinations must decay before later shader reads.
+pub(super) fn submission_parts(parts: &[usize], copies: impl IntoIterator<Item = bool>) -> Vec<usize> {
+    let copies: Vec<_> = copies.into_iter().collect();
+    let mut cuts = parts.to_vec();
+    for (n, copied) in copies.iter().enumerate() {
+        if *copied {
+            cuts.extend([n, n + 1]);
+        }
+    }
+    cuts.retain(|&n| n > 0 && n < copies.len());
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
+}
+
 /// The most bytes copied out of memory shaders do not write.
 const MOST: usize = 8 << 20;
 
@@ -301,6 +319,16 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_lists_keep_existing_submission_boundaries() {
+        assert_eq!(submission_parts(&[2], [false; 4]), [2]);
+        assert_eq!(submission_parts(&[2], [true, false, true, false]), [1, 2, 3]);
+        assert_eq!(submission_parts(&[], [false, true, false, false]), [1, 2]);
+        assert!(submission_parts(&[], [true]).is_empty());
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.

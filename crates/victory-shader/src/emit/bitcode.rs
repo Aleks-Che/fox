@@ -324,6 +324,15 @@ impl Module {
         self.constant(ty, Const::Aggregate(ids))
     }
 
+    /// `x` if `v` is `sub 0, x` (an integer negation).
+    pub fn negated(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Sub, zero, x) if self.int_value(zero) == Some(0) => Some(x),
+            _ => None,
+        }
+    }
+
     /// The value of an integer constant; `None` for anything else.
     pub fn int_value(&self, v: V) -> Option<i64> {
         match v {
@@ -436,6 +445,27 @@ impl Module {
     /// Instructions aimed at `from` after this belong in `to` (a meet closed `from`).
     pub fn continues(&mut self, from: usize, to: usize) {
         self.redirect.insert(from, to);
+    }
+
+    /// A join's value from a block a meet closed comes from its continuation: the closed
+    /// block branches into the meet, and the continuation holds the branch that leaves.
+    pub(crate) fn settle_meets(&mut self) {
+        if self.redirect.is_empty() {
+            return;
+        }
+        for b in 0..self.blocks.len() {
+            for n in 0..self.blocks[b].phis.len() {
+                let p = self.blocks[b].phis[n] as usize;
+                let Op::Phi(incoming) = &self.insts[p].op else {
+                    continue;
+                };
+                if incoming.iter().all(|&(_, from)| self.follow(from) == from) {
+                    continue;
+                }
+                let settled = incoming.iter().map(|&(v, from)| (v, self.follow(from))).collect();
+                self.insts[p].op = Op::Phi(settled);
+            }
+        }
     }
 
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {

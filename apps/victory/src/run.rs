@@ -146,6 +146,9 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // The builder's two methods get wrappers when compacted sizes are
+    // answered; every other import binds as before.
+    let with_dlls = BuilderWatch(&with_dlls);
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -208,6 +211,9 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // Outside the diagnostics too: a title's hang watchdog fires while the
+    // first world frames wait for their compute pipelines.
+    poke(&hash[..16], image.base(), image.info().size_of_image as usize);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -237,7 +243,6 @@ fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) 
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
     timers(image.base(), image.info().size_of_image as usize);
-    poke(image.base(), image.info().size_of_image as usize);
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
     let size = image.info().size_of_image as usize;
@@ -325,23 +330,27 @@ fn timers(base: usize, size: usize) {
     });
 }
 
-/// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
+/// Debugging aid: `VICTORY_POKE=[<hash>@]<rva>:<byte>,...` (hex) writes the byte at
 /// each title+rva twice a second. A title that ends itself when its main
 /// loop has not ticked for a while (Grand Theft Auto VI: 30 s) runs on
 /// through slower frames with its tick flag poked. The address must be
-/// writable title data.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn poke(base: usize, size: usize) {
+/// writable title data. Grand Theft Auto VI's watchdog (title+0x2215a60)
+/// starts its count again on every pass while title+0x71b6330 has bit 0 set.
+/// An entry `<hash>@<rva>:<byte>` is only for the title build whose image
+/// hash starts with `<hash>`. `VICTORY_POKE=off`: nothing.
+#[cfg(windows)]
+fn poke(title: &str, base: usize, size: usize) {
     let Ok(list) = std::env::var("VICTORY_POKE") else {
         return;
     };
-    let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
-    let pokes: Vec<(usize, u8)> = list
-        .split(',')
-        .filter_map(|p| p.split_once(':'))
-        .filter_map(|(rva, byte)| Some((hex(rva)?, u8::try_from(hex(byte)?).ok()?)))
-        .filter(|&(rva, _)| rva < size)
-        .collect();
+    let pokes = pokes_for(&list, title, size);
+    if pokes.is_empty() {
+        if !list.trim().eq_ignore_ascii_case("off") {
+            eprintln!("VICTORY_POKE: nothing for title build {title} ({list}), nothing written");
+        }
+        return;
+    }
+    println!("poke           {title}: {pokes:x?}");
     std::thread::spawn(move || {
         loop {
             for &(rva, byte) in &pokes {
@@ -351,6 +360,25 @@ fn poke(base: usize, size: usize) {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     });
+}
+
+/// The `(rva, byte)` writes `VICTORY_POKE`'s `list` asks of the title whose image hash is
+/// `title`, inside an image of `size` bytes.
+#[cfg(any(windows, test))]
+fn pokes_for(list: &str, title: &str, size: usize) -> Vec<(usize, u8)> {
+    let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    list.split(',')
+        .filter_map(|entry| match entry.split_once('@') {
+            Some((build, rest)) => {
+                let build = build.trim();
+                (!build.is_empty() && title.starts_with(&build.to_ascii_lowercase())).then_some(rest)
+            }
+            None => Some(entry),
+        })
+        .filter_map(|p| p.split_once(':'))
+        .filter_map(|(rva, byte)| Some((hex(rva)?, u8::try_from(hex(byte)?).ok()?)))
+        .filter(|&(rva, _)| rva < size)
+        .collect()
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.
@@ -597,6 +625,52 @@ mod cpu_check_tests {
     #[test]
     fn skip_env_var_bypasses_missing_avx2() {
         assert!(check_cpu_features_with(false, Some("1")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod poke_tests {
+    use super::pokes_for;
+
+    const GTA: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    #[test]
+    fn a_poke_for_a_build_writes_only_into_that_build() {
+        let launchers = "b99f876b74d4a77f@71b6330:1";
+        assert_eq!(pokes_for(launchers, GTA, 0x8000000), [(0x71b6330, 1)]);
+        assert_eq!(pokes_for(launchers, "0123456789abcdef", 0x8000000), []);
+        assert_eq!(pokes_for("B99F876B74D4A77F@71b6330:1", GTA, 0x8000000), [(0x71b6330, 1)]);
+        assert_eq!(pokes_for("71b6330:1,0x10:ff", "0123", 0x8000000), [(0x71b6330, 1), (0x10, 0xff)]);
+        assert_eq!(pokes_for("off", GTA, 0x8000000), []);
+        assert_eq!(pokes_for(launchers, GTA, 0x1000), []);
+        assert_eq!(pokes_for("@71b6330:1", GTA, 0x8000000), []);
+    }
+}
+
+/// Binds imports of the title's acceleration-structure builder to the
+/// wrappers that answer its compacted-size queries, when they are on.
+#[cfg(windows)]
+struct BuilderWatch<'a>(&'a dyn victory_loader::ImportResolver);
+
+#[cfg(windows)]
+impl victory_loader::ImportResolver for BuilderWatch<'_> {
+    fn resolve(&self, dll: &str, symbol: &victory_pe::ImportSymbol) -> victory_loader::Resolution {
+        use victory_loader::{Provenance, Resolution};
+        let found = self.0.resolve(dll, symbol);
+        if let Resolution::Found {
+            address,
+            provenance: Provenance::Title,
+        } = found
+            && dll.eq_ignore_ascii_case("XboxBvhBuilder.dll")
+            && let victory_pe::ImportSymbol::Name { name, .. } = symbol
+            && let Some(wrapper) = victory_hle::dxr::hook(name, address)
+        {
+            return Resolution::Found {
+                address: wrapper,
+                provenance: Provenance::Title,
+            };
+        }
+        found
     }
 }
 

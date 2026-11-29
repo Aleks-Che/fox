@@ -28,6 +28,8 @@ pub use victory_gpu::console;
 pub use victory_gpu::replay;
 
 #[cfg(windows)]
+pub use victory_gpu::dxr;
+#[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};

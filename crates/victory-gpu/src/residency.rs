@@ -95,6 +95,19 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
+/// PCs with under 24 GiB of RAM: scale speculative caches down so shared L0
+/// memory stays within Windows' half-RAM cap.
+pub(crate) fn small_host_ram() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys < 24 * GIB))
+}
+
+/// The default of a switch whose size follows [`small_host_ram`]: the value
+/// read decides when given, else the small host's value or the large one's.
+pub(crate) fn scaled_default(found: Option<u64>, small: u64, large: u64) -> u64 {
+    found.unwrap_or(if small_host_ram() { small } else { large })
+}
+
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     if was {
         physical < 5 * GIB || commit < 6 * GIB

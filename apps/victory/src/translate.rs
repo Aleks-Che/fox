@@ -554,8 +554,8 @@ fn translate(
     // has them (`.cdxil`), to work on a translator gap offline
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    // `VICTORY_WAVE_WIDE_ONLY`: the wave-wide form for the containers it names.
-    emit::with_wave_wide(emit::wave_wide_only(&hash), || translate_programs(&container, programs, &example, t, checks));
+    // `VICTORY_WAVE_WIDE_ONLY` / `VICTORY_PAIR_MEET_SKIP`: keyed by container hash.
+    emit::with_shader(&hash, || translate_programs(&container, programs, &example, t, checks));
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);

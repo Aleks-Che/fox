@@ -65,6 +65,8 @@ fn build() -> [u8; 32] {
         for name in [
             "VICTORY_WAVE_WIDE",
             "VICTORY_WAVE_WIDE_ONLY",
+            "VICTORY_PAIR_MEET",
+            "VICTORY_PAIR_MEET_SKIP",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
@@ -76,6 +78,7 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_WATER_TILE_SLOTS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -124,8 +127,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
         let hash = blake3::hash(c).to_hex();
-        let wide = victory_shader::emit::wave_wide_only(&hash[..16]);
-        victory_shader::emit::with_wave_wide(wide, || victory_shader::emit::translate(c))
+        victory_shader::emit::with_shader(&hash[..16], || victory_shader::emit::translate(c))
             .map_err(|e| e.to_string())
     };
     match CACHE.get() {

@@ -593,6 +593,8 @@ unsafe fn piece_at(
     beside: bool,
     copy: *const crate::shadow::Shadow,
 ) -> u64 {
+    let filtered = crate::dxr::exclude_answers(title, parts);
+    let parts = filtered.as_deref().unwrap_or(parts);
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
     };
