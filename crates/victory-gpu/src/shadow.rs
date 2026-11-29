@@ -24,6 +24,90 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+/// Title memory the title asked for write-combined (the console's 0x400
+/// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
+static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+
+/// The title asked for `[at, at + len)` write-combined: its CPU writes the
+/// memory and does not read it (reads of such memory are uncached on the
+/// console, the GDK's read-back memory is cacheable).
+pub fn title_memory_write_combined(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    all.push((at as u64, (at + len) as u64));
+}
+
+/// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
+/// write-combined regions in it are forgotten.
+pub(crate) fn write_combined_freed(at: usize, len: usize) {
+    let (at, end) = (at as u64, at.saturating_add(len) as u64);
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    all.retain(|&(from, to)| {
+        if len == 0 {
+            from != at
+        } else {
+            to <= at || from >= end
+        }
+    });
+}
+
+/// Whether all of `[start, start + len)` lies in write-combined title memory
+/// (in one region the title asked for so: regions are hundreds of MB to GB).
+fn is_write_combined(start: u64, len: u64) -> bool {
+    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+    all.iter()
+        .any(|&(from, to)| from <= start && start + len <= to)
+}
+
+/// Whether what shaders write into copies in the card's memory of
+/// write-combined title memory stays on the card and is not compared,
+/// fetched and merged into title memory (`VICTORY_WC_NO_BACK=1`; off by
+/// default: an experiment). From trustno1-coder/VIctory-NVIDIA, whose
+/// play launcher has it on with `VICTORY_WC_NO_BACK_MIN_KB=1024`.
+///
+/// The write-back of shader writes (`Shadow::gpu_writes`: hashes after
+/// sends, compare passes after the lists, fetches of the pieces that differ
+/// and their merge into title memory) keeps title memory the newest for the
+/// title's CPU. Of what the gameplay frame compared (log
+/// coolfox-20261126-184458), seven of the eight largest ranges, about 360 of
+/// 730 MB a frame, lie in the title's write-combined memory (protection
+/// 0x2404: 2.2 and 3.2 GB), and 36 MB a frame of it came back.
+///
+/// What it risks, and why it may hold:
+/// - The title's CPU reading what shaders wrote there reads older bytes.
+///   Write-combined memory is what the CPU writes and the GPU reads; read
+///   back it is uncached on the console too, and results the CPU reads go
+///   to cacheable memory.
+/// - A page the CPU writes goes up whole from title memory (as before) and
+///   so takes back what shaders wrote in the same 4 KiB page since: mixed
+///   pages lose the shaders' bytes (with the write-back they were in title
+///   memory). Not the dwords alone (`send_changed`): the title writing a
+///   value it wrote before (a counter set to 0 again) would not go up.
+/// - Another host copy of the same bytes (a texture placed there) does not
+///   see what shaders wrote through title memory.
+fn wc_no_back() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+}
+
+/// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
+/// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, 0 unset: all). With every copy
+/// left, the 4070 SUPER's cutscenes went near black (run xd-wcnoback,
+/// 2026-11-26: small results the title reads back, such as exposure, came
+/// back stale) while most of the saving is in a few ranges of hundreds of MB.
+fn wc_no_back_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) * 1024
+    })
+}
+
+/// Bytes shaders were declared to write in write-combined copies and that
+/// were left on the card ([`wc_no_back`]), since the last frame-rate line.
+pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -83,6 +167,9 @@ pub(crate) struct Shadow {
     unsized_asks: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
+    /// Whether all of its title memory was asked for write-combined: 0 not
+    /// known yet, 1 no, 2 yes ([`Shadow::write_combined`]).
+    wc: AtomicU8,
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
@@ -128,6 +215,8 @@ struct Card {
     touched: std::sync::atomic::AtomicBool,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// Bytes charged to the room kept for large buffers, returned when this side is released.
+    reserved_bytes: u64,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -249,6 +338,34 @@ fn card_limits() -> (u64, u64) {
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static CARD_RESERVED: AtomicU64 = AtomicU64::new(0);
+static CARD_ADMISSION: Mutex<()> = Mutex::new(());
+
+/// Keep at most one eighth of the existing quota (64 MiB on small cards)
+/// for large buffers first used after the other copies have been made.
+fn card_reserve(most: u64) -> u64 {
+    let bytes = (most / 8).min(64 << 20) / 65536 * 65536;
+    if bytes >= 16 << 20 { bytes } else { 0 }
+}
+
+/// How many of this copy's bytes need the room kept for large buffers.
+fn card_reserved_bytes(size: u64, len: u64, used: u64, reserved: u64, most: u64) -> Option<u64> {
+    if size > most.saturating_sub(used) {
+        return None;
+    }
+    let ordinary_used = used.saturating_sub(reserved);
+    let ordinary_free = (most - card_reserve(most)).saturating_sub(ordinary_used);
+    let needed = size.saturating_sub(ordinary_free);
+    (needed == 0 || len >= 16 << 20).then_some(needed)
+}
+
+fn card_release(size: u64, reserved_bytes: u64) {
+    let _admission = CARD_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+    CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    if reserved_bytes != 0 {
+        CARD_RESERVED.fetch_sub(reserved_bytes, Ordering::Relaxed);
+    }
+}
 
 /// Whether the texture queue leaves room on the card for the card copies
 /// of title buffers that are not made yet
@@ -320,6 +437,12 @@ pub(crate) fn live_span_bytes() -> u64 {
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
 }
 
+/// The bytes of the card copies of title buffers (and windows) alive, and
+/// of their "before" twins.
+pub(crate) fn card_bytes() -> (u64, u64) {
+    (live_span_bytes(), CARD_BYTES[1].load(Ordering::Relaxed))
+}
+
 /// [`CARD_STATS`], taken; then the copies in the card's memory, their
 /// bytes and their "before" twins' bytes.
 pub(crate) fn card_stats() -> [u64; 10] {
@@ -346,8 +469,8 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = card_room_for(size);
+fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+    let there = card_room_for(size, len);
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
     }
@@ -357,8 +480,9 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     let (buffer, _) = host.shared_buffer(size)?;
+    let _admission = CARD_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
+    Some((buffer, 0))
 }
 
 /// Whether every title buffer's copy has two sides, however small
@@ -376,12 +500,19 @@ fn card_all() -> bool {
 }
 
 /// [`card_for`] in the card's own memory.
-fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+fn card_size_eligible(size: u64, len: u64, least: u64) -> bool {
+    // The minimum describes title data, not committed-resource padding.
+    // A 1 KiB constant buffer needs a 64 KiB allocation, but must not
+    // consume the quota intended for buffers of at least 64 KiB.
+    len >= least && size < 1 << 30
+}
+
+fn card_room_for(size: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
     if !cards() {
         return None;
     }
     let (least, most) = card_limits();
-    if size < least || size >= 1 << 30 {
+    if !card_size_eligible(size, len, least) {
         return None;
     }
     let host = host()?;
@@ -422,15 +553,29 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        return None;
-    }
+    let reserved_bytes = {
+        let _admission = CARD_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+        let live = CARD_BYTES[0].load(Ordering::Relaxed);
+        let kept = CARD_RESERVED.load(Ordering::Relaxed);
+        let Some(reserved_bytes) = card_reserved_bytes(size, len, live, kept, most) else {
+            #[cfg(feature = "diagnostics")]
+            if std::env::var_os("VICTORY_TRACE_BUFFER_PLACEMENT").is_some() {
+                tracing::info!(size, live, kept, most, "card copy refused by byte quota");
+            }
+            return None;
+        };
+        CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+        if reserved_bytes != 0 {
+            CARD_RESERVED.fetch_add(reserved_bytes, Ordering::Relaxed);
+        }
+        reserved_bytes
+    };
+    // Admission bookkeeping is released before calling the driver.
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        card_release(size, reserved_bytes);
     }
-    buffer
+    buffer.map(|buffer| (buffer, reserved_bytes))
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
@@ -2115,7 +2260,7 @@ fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize,
 /// 12 MB this way and finds 80,000 runs.
 fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     #[cfg(target_arch = "x86_64")]
-    if at % 4 == 0 && title.len() % 4 == 0 && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and the lengths are the same.
         return unsafe { word_runs_avx2(title, held) };
     }
@@ -2499,7 +2644,7 @@ impl Drop for Shadow {
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
-                CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+                card_release(card.size, card.reserved_bytes);
             }
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
@@ -3001,6 +3146,7 @@ impl Shadow {
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
+            wc: AtomicU8::new(0),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -3038,9 +3184,41 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // Write-combined title memory, which the title's CPU does not read
+        // (`VICTORY_WC_NO_BACK`): what shaders write stays
+        // on the card.
+        if self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min()
+            && self.write_combined()
+        {
+            self.written.store(true, Ordering::Relaxed);
+            WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            return;
+        }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Whether all of the copy's title memory was asked for write-combined
+    /// ([`title_memory_write_combined`]); found once.
+    fn write_combined(&self) -> bool {
+        // 0 unknown, 1 no, 2 yes.
+        match self.wc.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let wc = is_write_combined(self.start, self.len);
+                self.wc.store(if wc { 2 } else { 1 }, Ordering::Relaxed);
+                if wc {
+                    tracing::info!(
+                        start = format_args!("{:#x}", self.start),
+                        len = format_args!("{:#x}", self.len),
+                        "write-combined title memory: what shaders write in its copy is not copied back (VICTORY_WC_NO_BACK)"
+                    );
+                }
+                wc
+            }
+        }
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -4444,6 +4622,7 @@ impl Shadow {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
+                reserved_bytes: 0,
             });
         }
         let shadow = Arc::new(shadow);
@@ -4600,6 +4779,7 @@ mod land_tests {
             sent: Mutex::default(),
                 touched: Default::default(),
             size: len as u64,
+            reserved_bytes: 0,
         });
         Some(shadow)
     }
@@ -4738,7 +4918,7 @@ mod land_tests {
             });
             let mut now = vec![0u8; LEN];
             for round in 1..200u32 {
-                for block in (0..BLOCKS).filter(|b| (*b as u32 * 5 + round) % 3 != 0) {
+                for block in (0..BLOCKS).filter(|b| !(*b as u32 * 5 + round).is_multiple_of(3)) {
                     for i in (block * PIECE / 4 + 3..(block + 1) * PIECE / 4).step_by(4) {
                         now[i * 4..i * 4 + 4].copy_from_slice(&(round << 20 | i as u32).to_le_bytes());
                     }
@@ -4996,7 +5176,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // (`crate::inplace::place_for`): the buffer is the title's own
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
-        let big = cards() && (size >= card_limits().0 || card_all());
+        let big = cards() && (len >= card_limits().0 || card_all());
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
@@ -5011,8 +5191,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
+        let (buffer, card) = match card_for(size, len) {
+            Some((on_card, reserved_bytes)) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
                     start = format_args!("{:#x}", key.0),
@@ -5026,6 +5206,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     sent: Mutex::default(),
                 touched: Default::default(),
                     size,
+                    reserved_bytes,
                 };
                 (on_card, Some(card))
             }
@@ -5205,6 +5386,33 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
         .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
 }
 
+/// How many MiB of title memory seen by address go on the card's own memory
+/// when `VICTORY_MEMORY_CARD_MB` is unset. 4 GiB, unless the PC has 32 GiB or
+/// less of RAM (`residency::limited_host_ram`) and the card has a budget of
+/// 12 GiB or more: then 8 GiB, so the rest is not paged out of a full RAM
+/// while the card has room (#115: RTX 5070 Ti 16 GB with 32 GB of RAM went
+/// from 30 GB resident and 10 GB of swap to 15 GB, 4-6 fps to 11-12).
+/// Each placement still checks the card's room as it goes.
+fn default_card_mb(limited_host_ram: bool, card_budget: Option<u64>) -> u64 {
+    match card_budget {
+        Some(budget) if limited_host_ram && budget >= 12 << 30 => 8192,
+        _ => 4096,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn the_card_takes_more_title_memory_only_where_ram_is_short_and_the_card_is_big() {
+    const GIB: u64 = 1 << 30;
+    // RTX 5070 Ti 16 GB (about 15 GiB of budget) with 32 GB of RAM: 8 GiB.
+    assert_eq!(default_card_mb(true, Some(15 * GIB)), 8192);
+    assert_eq!(default_card_mb(true, Some(12 * GIB)), 8192);
+    // An 8 or 10 GB card, plenty of RAM, or no budget known: as before.
+    assert_eq!(default_card_mb(true, Some(10 * GIB)), 4096);
+    assert_eq!(default_card_mb(false, Some(23 * GIB)), 4096);
+    assert_eq!(default_card_mb(true, None), 4096);
+}
+
 /// A copy of the memory `[start, start + len)` (an arena of
 /// [`crate::memory`]'s, its directory, title memory around a small buffer)
 /// for the programs that find memory by address, on the card: the structures
@@ -5218,14 +5426,20 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if !cards() || !host.card_ready() {
         return None;
     }
-    // At most so much on the card's own memory (4 GiB unless
+    // At most so much on the card's own memory (`default_card_mb` unless
     // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        mb.unwrap_or(4096) << 20
+        let mb = mb.unwrap_or_else(|| {
+            let budget = host.video_memory().map(|[budget, ..]| budget);
+            let mb = default_card_mb(crate::residency::limited_host_ram(), budget);
+            tracing::info!(mb, budget_mb = budget.map(|b| b >> 20), "title memory by address: at most so much on the card");
+            mb
+        });
+        mb << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
@@ -5254,6 +5468,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         sent: Mutex::default(),
         touched: Default::default(),
         size: len,
+        reserved_bytes: 0,
     });
     let shadow = Arc::new(shadow);
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
@@ -5343,6 +5558,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 sent: Mutex::default(),
                 touched: Default::default(),
                 size: len,
+                reserved_bytes: 0,
             };
             (on_card, Some(card))
         }
@@ -5418,12 +5634,42 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
         });
     }
-    let (buffer, data) = host()?.shared_buffer(len.next_multiple_of(256))?;
+    // A view's alignment copy is read and written just as a title buffer
+    // is. Keeping it in shared memory bypassed the card policy even when
+    // its original buffer was local: every access to a large compute
+    // scratch view then crossed the bus. Use the same two-sided copy and
+    // allocation limits as registered buffers, with the original fallback.
+    let alignment = if cards() && (len >= card_limits().0 || card_all()) { 1 << 16 } else { 256 };
+    let size = len.next_multiple_of(alignment);
+    let (staging, data) = host()?.shared_buffer(size)?;
+    let (buffer, card) = match card_for(size, len) {
+        Some((buffer, reserved_bytes)) => (buffer, Some(Card {
+            staging,
+            before: Mutex::default(),
+            dirty: Mutex::default(),
+            sent: Mutex::default(),
+            touched: Default::default(),
+            size,
+            reserved_bytes,
+        })),
+        None => (staging, None),
+    };
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
+    let mut shadow = Shadow::new(buffer, data, gpu, address, len);
+    shadow.card = card;
+    let shadow = Arc::new(shadow);
+    if shadow.card.is_some() {
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    }
     map.insert((address, len), (shadow.clone(), now));
+    #[cfg(feature = "diagnostics")]
+    if std::env::var_os("VICTORY_TRACE_BUFFER_PLACEMENT").is_some() {
+        tracing::info!(address = format_args!("{address:#x}"), len, size, carded = shadow.carded(),
+            live = CARD_BYTES[0].load(Ordering::Relaxed), limits = ?card_limits(),
+            "alignment copy created");
+    }
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
     Some(shadow)
@@ -5431,6 +5677,122 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// Copies of single views' bytes made since the start.
 pub(crate) static OWN_MADE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+mod exact_card_tests {
+    use super::*;
+    use crate::host::transition;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE};
+
+    #[test]
+    fn card_minimum_uses_title_bytes_and_keeps_the_allocation_ceiling() {
+        const PAGE: u64 = 65536;
+        for len in [4, 1040, 4096, PAGE - 1] {
+            assert!(!card_size_eligible(PAGE, len, PAGE));
+        }
+        assert!(card_size_eligible(PAGE, PAGE, PAGE));
+        assert!(card_size_eligible(3 * PAGE, 2 * PAGE + 1, PAGE));
+        assert!(!card_size_eligible(1 << 30, (1 << 30) - 1, PAGE));
+        // CARD_ALL sets the minimum to zero; a zero budget still rejects
+        // allocation later, independently of this minimum-size predicate.
+        assert!(card_size_eligible(PAGE, 4, 0));
+    }
+
+    #[test]
+    fn late_large_copies_use_reserved_room_without_raising_the_total() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(card_reserve(512 * MB), 64 * MB);
+        assert_eq!(card_reserve(2048 * MB), 64 * MB);
+        assert_eq!(card_reserve(64 * MB), 0);
+        assert_eq!(card_reserved_bytes(448 * MB, 448 * MB, 0, 0, 512 * MB), Some(0));
+        assert_eq!(card_reserved_bytes(20 * MB, 20 * MB, 448 * MB, 0, 512 * MB), Some(20 * MB));
+        assert_eq!(card_reserved_bytes(MB, MB, 468 * MB, 20 * MB, 512 * MB), None);
+        assert_eq!(card_reserved_bytes(44 * MB, 44 * MB, 468 * MB, 20 * MB, 512 * MB), Some(44 * MB));
+        assert_eq!(card_reserved_bytes(16 * MB, 16 * MB, 512 * MB, 64 * MB, 512 * MB), None);
+        // Dropping a reserved copy restores its room; ordinary room is still full.
+        assert_eq!(card_reserved_bytes(24 * MB, 24 * MB, 468 * MB, 20 * MB, 512 * MB), Some(24 * MB));
+        assert_eq!(card_reserved_bytes(500 * MB, 500 * MB, 0, 0, 512 * MB), Some(52 * MB));
+        assert_eq!(card_reserved_bytes(513 * MB, 513 * MB, 0, 0, 512 * MB), None);
+        assert_eq!(card_reserved_bytes(MB, MB, 0, 0, 0), None);
+    }
+
+    #[test]
+    fn large_copy_can_charge_part_of_its_size_to_each_pool() {
+        const MB: u64 = 1 << 20;
+        // 12 MiB ordinary and 64 MiB reserved remain. A 72 MiB request fits
+        // without using the final 4 MiB reserved for large requests.
+        let charge = card_reserved_bytes(72 * MB, 72 * MB, 436 * MB, 0, 512 * MB).unwrap();
+        assert_eq!(charge, 60 * MB);
+        // The small size class cannot use the remaining reserve.
+        assert_eq!(card_reserved_bytes(4 * MB, 4 * MB, 508 * MB, charge, 512 * MB), None);
+        // A 20 MiB ordinary copy retires. The next 24 MiB copy takes those
+        // ordinary bytes and the remaining 4 MiB reserved.
+        let second = card_reserved_bytes(24 * MB, 24 * MB, 488 * MB, charge, 512 * MB).unwrap();
+        assert_eq!(second, 4 * MB);
+        // Retiring the first mixed copy leaves the second one's charge in use.
+        assert_eq!(card_reserved_bytes(64 * MB, 64 * MB, 440 * MB, second, 512 * MB), Some(52 * MB));
+        assert_eq!(card_reserved_bytes(77 * MB, 77 * MB, 436 * MB, 0, 512 * MB), None);
+    }
+
+    #[test]
+    #[ignore = "GPU integration: exact alignment copies upload and merge writes"]
+    fn alignment_copy_is_local_and_preserves_deferred_uploads_and_gpu_writes() {
+        let host = host().expect("D3D12 required");
+        const LEN: usize = 20 << 20;
+        // A logical range starts four bytes into a page and crosses a 64 KiB
+        // boundary. Its last word must survive padding and checksum alignment.
+        let allocation = unsafe { VirtualAlloc(std::ptr::null(), LEN + 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!allocation.is_null());
+        struct Pages(*mut std::ffi::c_void);
+        impl Drop for Pages { fn drop(&mut self) { unsafe { VirtualFree(self.0, 0, MEM_RELEASE); } } }
+        let _pages = Pages(allocation);
+        let address = allocation as u64 + 4;
+        let offsets = [0usize, 65532, LEN - 4];
+        for (&offset, value) in offsets.iter().zip([11u32, 22, 33]) {
+            unsafe { ((address as usize + offset) as *mut u32).write(value); }
+        }
+        let shadow = exact(address, LEN as u64).unwrap();
+        assert!(shadow.carded(), "alignment copies must follow the GPU-local policy too");
+        let mut heap = D3D12_HEAP_PROPERTIES::default();
+        unsafe { shadow.buffer.GetHeapProperties(Some(&mut heap), None).unwrap(); }
+        assert_eq!(heap.Type, D3D12_HEAP_TYPE_DEFAULT);
+        let (updates, data) = host.upload_buffer(256).unwrap();
+        unsafe { data.cast::<[u32; 3]>().write([101, 202, 303]); }
+        let readback = host.read_back_buffer(256).unwrap();
+        let list = host.new_list().unwrap();
+        shadow.refresh(&list, address, LEN as u64);
+        for &offset in &offsets { shadow.gpu_writes(&list, address + offset as u64, 4); }
+        // Both copies run through the ordinary upload/compare/readback path.
+        unsafe {
+            list.list.ResourceBarrier(&[transition(&shadow.buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            for (i, &offset) in offsets.iter().enumerate() {
+                list.list.CopyBufferRegion(&readback, i as u64 * 4, &shadow.buffer, offset as u64, 4);
+            }
+            list.list.ResourceBarrier(&[transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            for (i, &offset) in offsets.iter().enumerate() {
+                list.list.CopyBufferRegion(&shadow.buffer, offset as u64, &updates, i as u64 * 4, 4);
+            }
+            list.list.ResourceBarrier(&[transition(&shadow.buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+        }
+        list.close();
+        for expected in [[123u32, 22, 33], [999, 202, 303]] {
+            // The first byte changes after recording, and again before reusing
+            // the same closed list: its source cannot be a recording snapshot.
+            unsafe { (address as *mut u32).write(expected[0]); }
+            host.execute_sync_internal(&list);
+            let mut mapped = std::ptr::null_mut();
+            unsafe {
+                readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 12 }), Some(&mut mapped)).unwrap();
+                assert_eq!(mapped.cast::<[u32; 3]>().read(), expected);
+                readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+                assert_eq!(offsets.map(|offset| ((address as usize + offset) as *const u32).read()), [101, 202, 303]);
+            }
+        }
+        EXACT.lock().unwrap_or_else(|e| e.into_inner()).1.remove(&(address, LEN as u64));
+        unsafe { assert!(host.device.GetDeviceRemovedReason().is_ok()); }
+    }
+}
 
 /// With the frame line: the buffer views that got a copy of their own
 /// bytes ([`exact`]), per frame over `frames`, and the copies kept now.
@@ -5618,4 +5980,40 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod write_combined_tests {
+    use super::{is_write_combined, title_memory_write_combined, write_combined_freed};
+
+    /// A copy counts as write-combined only inside one such region, and not
+    /// after the region is let go (part of it or the whole allocation).
+    #[test]
+    fn write_combined_regions() {
+        // Addresses of their own: other tests share the registry.
+        let base = 0x7f00_0000_0000usize;
+        title_memory_write_combined(base, 0x100_0000);
+        assert!(is_write_combined(base as u64, 0x1000));
+        assert!(is_write_combined(base as u64 + 0xff_f000, 0x1000));
+        assert!(
+            !is_write_combined(base as u64 + 0xff_f000, 0x2000),
+            "past its end"
+        );
+        assert!(
+            !is_write_combined(base as u64 - 0x1000, 0x2000),
+            "before its start"
+        );
+        write_combined_freed(base + 0x10_0000, 0x1000);
+        assert!(
+            !is_write_combined(base as u64, 0x1000),
+            "part of it decommitted"
+        );
+        let other = base + 0x1000_0000;
+        title_memory_write_combined(other, 0x10_0000);
+        write_combined_freed(other, 0);
+        assert!(
+            !is_write_combined(other as u64, 0x1000),
+            "the allocation released"
+        );
+    }
 }

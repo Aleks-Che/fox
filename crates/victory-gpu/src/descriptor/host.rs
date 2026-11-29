@@ -563,7 +563,9 @@ pub(crate) struct Spans {
     first: std::collections::HashMap<u32, (u32, u64)>,
     /// The bytes a placed texture takes, by resource description: worked
     /// out once for each (a title writes the views of a few thousand
-    /// descriptions, thousands of times a frame).
+    /// descriptions, thousands of times a frame). By description without
+    /// its filler words (`crate::resource::without_filler`), which do not
+    /// change the size.
     sizes: std::collections::HashMap<[u32; 14], Option<u64>>,
 }
 
@@ -597,12 +599,8 @@ impl Spans {
     /// The bytes of title memory a placed texture with the resource
     /// description `desc` takes (`crate::resource::placed_bytes`).
     fn bytes(&mut self, desc: &[u32; 14]) -> Option<u64> {
-        if let Some(&known) = self.sizes.get(desc) {
-            return known;
-        }
-        let bytes = crate::resource::placed_bytes(desc);
-        self.sizes.insert(*desc, bytes);
-        bytes
+        let desc = crate::resource::without_filler(desc);
+        *self.sizes.entry(desc).or_insert_with(|| crate::resource::placed_bytes(&desc))
     }
 
     /// The starts of the spans that overlap `[start, end)`, each taken to
@@ -3647,6 +3645,39 @@ macro_rules! once {
     }};
 }
 
+/// A texture view `desc` on a host copy that leaves out the title's
+/// `drop` largest levels (`crate::resource::drop_levels`): its levels
+/// shift down by as many ([`crate::resource::shift_levels`]). 2D textures,
+/// arrays and cubes only, the dimensions such copies have.
+fn shift_view_levels(drop: u32, desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC) {
+    if drop == 0 {
+        return;
+    }
+    let shift = crate::resource::shift_levels;
+    // SAFETY: each arm reads and writes the union member its dimension names.
+    unsafe {
+        match desc.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE2D => {
+                let t = &mut desc.Anonymous.Texture2D;
+                shift(drop, &mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                let t = &mut desc.Anonymous.Texture2DArray;
+                shift(drop, &mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                let t = &mut desc.Anonymous.TextureCube;
+                shift(drop, &mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                let t = &mut desc.Anonymous.TextureCubeArray;
+                shift(drop, &mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// A view description from its words, with the format as the host has it.
 fn srv_desc(words: &[u32; 10]) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     let mut words = *words;
@@ -4495,6 +4526,9 @@ fn make_twinned(
                     && let Some(desc) = &mut desc
                 {
                     from_base(desc, copy.base);
+                    // The title may request more levels than remain after
+                    // the host copy was shortened. D3D12 rejects that view.
+                    clamp_view_mips(desc, u32::from(unsafe { texture.GetDesc() }.MipLevels));
                 }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
@@ -4648,6 +4682,39 @@ fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
         t.MipLevels = t.MipLevels.saturating_sub(lost).max(1);
     }
     t.ResourceMinLODClamp = (t.ResourceMinLODClamp - base as f32).max(0.0);
+}
+
+/// Keep a shortened texture's explicit SRV mip range within its host copy.
+fn clamp_view_mips(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, levels: u32) {
+    fn clamp(first: &mut u32, count: &mut u32, levels: u32) {
+        let levels = levels.max(1);
+        *first = (*first).min(levels - 1);
+        if *count != u32::MAX {
+            *count = (*count).clamp(1, levels - *first);
+        }
+    }
+    // SAFETY: each arm accesses the union member named by the dimension.
+    unsafe {
+        match desc.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE2D => {
+                let t = &mut desc.Anonymous.Texture2D;
+                clamp(&mut t.MostDetailedMip, &mut t.MipLevels, levels);
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                let t = &mut desc.Anonymous.Texture2DArray;
+                clamp(&mut t.MostDetailedMip, &mut t.MipLevels, levels);
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                let t = &mut desc.Anonymous.TextureCube;
+                clamp(&mut t.MostDetailedMip, &mut t.MipLevels, levels);
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                let t = &mut desc.Anonymous.TextureCubeArray;
+                clamp(&mut t.MostDetailedMip, &mut t.MipLevels, levels);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Writes of a slot with another view of the placed texture it showed,
@@ -5124,6 +5191,19 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn shortened_view_mip_range_fits_the_host_texture() {
+        let mut desc = srv_desc(&[98, 4, 5768, 0, 4, 5, 0, 0, 0, 0]);
+        from_base(&mut desc, 1);
+        clamp_view_mips(&mut desc, 7);
+        let t = unsafe { desc.Anonymous.Texture2D };
+        assert_eq!((t.MostDetailedMip, t.MipLevels), (3, 4));
+        let mut desc = srv_desc(&[98, 4, 5768, 0, 99, u32::MAX, 0, 0, 0, 0]);
+        clamp_view_mips(&mut desc, 7);
+        let t = unsafe { desc.Anonymous.Texture2D };
+        assert_eq!((t.MostDetailedMip, t.MipLevels), (6, u32::MAX));
+    }
+
     /// A view of a host copy that begins at a later level shows the same
     /// levels of it.
     #[test]
@@ -5428,10 +5508,40 @@ mod tests {
             crate::host::read_into(at.ptr as *const u8, &mut bytes).then_some(bytes)
         };
         heap.raw_at(index, &buffer, 64, 1024);
-        let (slot, beside) = (bytes(heap.cpu(index)), bytes(staged(false, 0).unwrap()));
-        assert_eq!(slot, beside, "copied as it was made");
+        // The same view made in place, in two other slots of the heap. Not
+        // the bytes of the slot beside it: a heap the card does not see may
+        // hold descriptors in another form, which the copy converts (#88: an
+        // NVIDIA driver on Windows, the first 16 bytes addresses). Where the
+        // two made in place differ, a descriptor tells where it is (WARP's
+        // are addresses of the slot's own storage), and bytes say nothing.
+        let direct = [heap.dynamic(1).unwrap(), heap.dynamic(1).unwrap()];
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: 64 / 4,
+                    NumElements: 1024 / 4,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        for at in direct {
+            // SAFETY: a slot of our heap and a live buffer covering the range.
+            unsafe { host.device.CreateShaderResourceView(&buffer, Some(&desc), heap.cpu(at)) };
+        }
+        let slot = bytes(heap.cpu(index));
+        let made = direct.map(|at| bytes(heap.cpu(at)));
+        let comparable = made[0] == made[1];
+        if comparable {
+            assert_eq!(slot, made[0], "copied as it was made");
+        }
         heap.null_raw_at(index);
-        assert_ne!(bytes(heap.cpu(index)), slot, "another view since");
+        if comparable {
+            assert_ne!(bytes(heap.cpu(index)), slot, "another view since");
+        }
         // SAFETY: a plain query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
@@ -5511,7 +5621,16 @@ mod tests {
             return; // no host GPU here
         };
         let memory = vec![0u64; 1 << 13];
-        let start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        let mut start = (memory.as_ptr() as u64).next_multiple_of(4096);
+        // Off its elements or not is a matter of the view's offset in the copy
+        // it would be made on: the window around it, not `start`. Where the
+        // memory lands so that `start + 8` is on a 456-byte element of that
+        // window (a page in 57), the structured view is rightly made on the
+        // window (4 MiB wide, "left: 4194304, right: 2048"). A page on it is
+        // not: 4096 is no multiple of 456.
+        if crate::shadow::find(start + 8, 4 * 456).is_some_and(|w| w.offset(start + 8) % 456 == 0) {
+            start += 4096;
+        }
         // SAFETY: a plain CPU-side heap of one view.
         let cpu: ID3D12DescriptorHeap = unsafe {
             host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {

@@ -79,3 +79,6 @@ validate_*.txt
 *.swp
 Thumbs.db
 .DS_Store
+
+# Play-session logs written by the Play-VIctory*.cmd launchers
+/logs/

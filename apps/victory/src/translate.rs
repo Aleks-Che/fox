@@ -203,8 +203,18 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                                 counts[3].fetch_add(1, Ordering::Relaxed);
                                 break;
                             }
-                            if (!all && !wanted.contains(&hash)) || !lock(&done).insert(hash) {
+                            if (!all && !wanted.contains(&hash)) || !lock(&done).insert(hash.clone()) {
                                 continue;
+                            }
+                            // Optional local inspection of explicitly selected containers.
+                            if !all && let Some(dir) = std::env::var_os("VICTORY_WARM_CAPTURE") {
+                                let dir = PathBuf::from(dir);
+                                let _ = std::fs::create_dir_all(&dir);
+                                let _ = std::fs::write(dir.join(format!("{hash}.cdxil")), &bytes);
+                                if std::env::var_os("VICTORY_CAPTURE_ONLY").is_some() {
+                                    counts[0].fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
                             }
                             let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
                             if n.is_multiple_of(1000) {
@@ -423,16 +433,26 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                             if !lock(&seen).insert(hash) {
                                 continue;
                             }
-                            match victory_hle::modules::d3d12x::precompile(&bytes) {
-                                Ok(_) => {
+                            if std::env::var_os("VICTORY_WAVE_WHY").is_some() && bytes.len() >= 20 && &bytes[..4] == b"DXBC" {
+                                let d: String = bytes[4..20].iter().map(|b| format!("{b:02x}")).collect();
+                                println!("HASH-DIGEST {} {d}", &hash.to_hex()[..16]);
+                            }
+                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                victory_hle::modules::d3d12x::precompile(&bytes)
+                            })) {
+                                Ok(Ok(_)) => {
                                     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                                     if n.is_multiple_of(1000) {
                                         println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
                                     }
                                 }
-                                Err(why) => {
+                                Ok(Err(why)) => {
                                     let mut failed = lock(&failed);
                                     failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+                                }
+                                Err(_) => {
+                                    let mut failed = lock(&failed);
+                                    failed.entry("translation panicked".into()).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
                                 }
                             }
                         }
@@ -520,16 +540,20 @@ fn translate(
         }
         return;
     }
-    let programs = match native_programs(dxil) {
+    let mut programs = match native_programs(dxil) {
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };
+    // (the form a run translates: `victory_shader::emit::translate` does the same)
+    for program in &mut programs {
+        emit::host_form(&container, program);
+    }
     // `VICTORY_FAIL_DUMP=<dir>`: the first 3 containers of each failure reason, as the title
     // has them (`.cdxil`), to work on a translator gap offline
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
     // `VICTORY_WAVE_WIDE_ONLY`: the wave-wide form for the containers it names.
-    emit::with_wave_wide(emit::wave_wide_only(&hash), || translate_programs(&container, programs, &example, t, checks));
+    emit::with_shader(&hash, || translate_programs(&container, programs, &example, t, checks));
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);

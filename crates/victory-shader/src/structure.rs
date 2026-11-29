@@ -437,6 +437,10 @@ pub struct Structured {
     /// Blocks whose closing branch the whole wave takes together ([`structure_wide`]): its
     /// `when` is still the lane's own bit; the wave goes by all of them.
     pub wide: HashSet<usize>,
+    /// Scalar mask SCC branches emitted wave-wide. Their edges give no facts
+    /// about a lane's own bit. Kept apart from supplied `wide` branches so
+    /// the lowerer's existing convergence checks for exchanges stay conservative.
+    pub wave_scc: HashSet<usize>,
     /// Per block closed by a branch on a lane mask: whether the console takes it when some
     /// lane's `when` holds (`true`) or when every lane's does (`false`).
     pub wave_any: Vec<Option<bool>>,
@@ -453,6 +457,26 @@ impl Structured {
         }
         .copied()
     }
+}
+
+thread_local! {
+    /// Set by [`with_per_lane`]: no branch is taken wave-wide of its own accord.
+    static PER_LANE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the branches on a mask operation's SCC split per lane, each lane by its own
+/// bit ([`Structured::wave_scc`] left empty), as before #66: inexact where an arm runs lanes
+/// whose own bit went the other way, but a program whose wave-wide form does not translate
+/// is drawn instead of dropped (`emit::emit`).
+pub fn with_per_lane<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PER_LANE.set(self.0);
+        }
+    }
+    let _restore = Restore(PER_LANE.replace(true));
+    f()
 }
 
 /// Builds the per-lane form of `program`.
@@ -532,6 +556,8 @@ struct Lanes<'a> {
     active: HashSet<Value>,
     /// See [`Structured::wide`].
     wide: HashSet<usize>,
+    /// See [`Structured::wave_scc`].
+    wave_scc: HashSet<usize>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
     scc_every: HashSet<Value>,
@@ -615,6 +641,7 @@ impl<'a> Lanes<'a> {
             when: vec![None; blocks.len()],
             active: HashSet::new(),
             wide: HashSet::new(),
+            wave_scc: HashSet::new(),
             scc_every: HashSet::new(),
             wave_any: vec![None; blocks.len()],
         })
@@ -627,6 +654,7 @@ impl<'a> Lanes<'a> {
         self.seen.clear();
         self.scc_lane.clear();
         self.scc_every.clear();
+        self.wave_scc.clear();
         self.wave_any.fill(None);
         self.joins.clear();
         self.phi_joins.clear();
@@ -687,6 +715,16 @@ impl<'a> Lanes<'a> {
             {
                 self.when[b] = Some(self.branch(last));
                 self.wave_any[b] = self.wave_kind(last);
+                if !PER_LANE.get()
+                    && matches!(last.name(), "s_cbranch_scc0" | "s_cbranch_scc1")
+                    && let Some(scc) = last.read(Reg::Scc)
+                    && self.scc_lane.contains_key(&scc)
+                    && !self.scc_every.contains(&scc)
+                    && let Some(&(writer, index)) = self.defs.get(&scc)
+                    && p.blocks[writer].insts[index].write(Reg::S(EXEC)).is_none()
+                {
+                    self.wave_scc.insert(b);
+                }
             }
         }
         execs
@@ -694,7 +732,7 @@ impl<'a> Lanes<'a> {
 
     /// `c` narrowed by the branch at the end of `q` towards one successor.
     fn edge(&mut self, c: Bool, q: usize, taken: bool) -> Bool {
-        if self.wide.contains(&q) {
+        if self.wide.contains(&q) || self.wave_scc.contains(&q) {
             // the wave's decision: it says nothing about this lane's own bit
             return c;
         }
@@ -860,6 +898,7 @@ impl<'a> Lanes<'a> {
             paired_masks: if self.p.wave64 { self.masks } else { Map::default() },
             active: self.active,
             wide: self.wide,
+            wave_scc: self.wave_scc,
             wave_any: self.wave_any,
             scc_some: self
                 .scc_lane
@@ -1028,6 +1067,18 @@ impl<'a> Lanes<'a> {
             (Some((b, _)), _) | (_, Some((b, _))) => b,
             _ => return None,
         };
+        // A half that is no phi here comes in unchanged on every edge, so it
+        // must be defined above the join: one written in the block itself
+        // (after its phis) or below it does not exist on those edges, and
+        // its mask would be read before it is made (a compare into s[0:1]
+        // beside an `s_lshr_b32 s8` in a loop header, #111).
+        let above = |v: Value| {
+            let at = self.defs.get(&v).or(self.phis.get(&v)).map(|&(b, _)| b);
+            at.is_none_or(|b| b != block && self.index[b] < self.index[block])
+        };
+        if (lo.is_none() && !above(k.0)) || (hi.is_none() && !above(k.1)) {
+            return None;
+        }
         let target = &p.blocks[block];
         let arg = |phi: Option<(usize, usize)>, own: Value, n: usize| {
             phi.map_or(own, |(_, i)| target.phis[i].args[n])
@@ -1716,6 +1767,49 @@ mod tests {
             s.bools.node(when),
             Some((Atom::Lane(_), Bool::TRUE, Bool::FALSE))
         ));
+    }
+
+    /// A pair read in a loop whose high dword is carried around it (a phi in
+    /// the header) and whose low dword the header itself writes: the low
+    /// dword does not exist on the edges into the header, so no join of the
+    /// pair may name it there (#111: lowering read it before it was made,
+    /// "forward reference outside a phi").
+    #[test]
+    fn a_pair_half_written_in_a_loop_header_is_no_join_there() {
+        let p = build(
+            &[
+                0xBE82_0480, // s_mov_b64 s[2:3], 0
+                0xBE88_0480, // s_mov_b64 s[8:9], 0
+                0x9008_8202, // 8: s_lshr_b32 s8, s2, 2
+                0x4A00_0081, // v_add_nc_u32 v0, 1, v0
+                0x7D84_0080, // v_cmp_eq_u32 vcc, 0, v0
+                0x8882_086A, // s_or_b64 s[2:3], vcc, s[8:9]
+                0xBE89_0303, // s_mov_b32 s9, s3
+                0x8AFE_027E, // s_andn2_b64 exec, exec, s[2:3]
+                0xBF89_FFF9, // s_cbranch_execnz -> 8
+                0x88FE_027E, // s_or_b64 exec, exec, s[2:3]
+                0x7E02_0280, // v_mov_b32 v1, 0
+                S_ENDPGM,
+            ],
+            true,
+        );
+        let header = p
+            .blocks
+            .iter()
+            .position(|b| b.insts.first().is_some_and(|i| i.name() == "s_lshr_b32"))
+            .expect("the loop header");
+        let s8 = Reg::S(8);
+        let written_here = p.blocks[header].insts[0].write(s8).expect("s8");
+        let s = structure(&p).unwrap();
+        for (id, edges) in &s.phi_masks {
+            for &m in edges {
+                for atom in s.bools.support(m) {
+                    if let Atom::Opaque(v) | Atom::Lane(v) | Atom::Uniform(v) = atom {
+                        assert_ne!(v, written_here, "join {id:?} reads the header's s8 on an edge into it");
+                    }
+                }
+            }
+        }
     }
 
     /// `s_cselect` on the SCC a lane loop ended with (the blend-shape skinning

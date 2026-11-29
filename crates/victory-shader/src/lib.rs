@@ -6,6 +6,8 @@
 //! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
+#[cfg(all(test, windows, feature = "agility-sdk"))]
+mod agility_tests;
 pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
@@ -26,7 +28,7 @@ pub mod structure;
 /// translated before is kept across the rebuild. `victory shaders`
 /// translates again what an earlier build of the translator cached and says
 /// how many came out different: if any did, the bump was due.
-pub const TRANSLATOR_VERSION: u32 = 2;
+pub const TRANSLATOR_VERSION: u32 = 7;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

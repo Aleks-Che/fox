@@ -41,6 +41,16 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    /// A thread is making it ([`Pending::make_with`]); others wait for `made`
+    /// or `failed` instead of making it too.
+    building: AtomicBool,
+    /// Its making ended the thread making it twice ([`reap`], [`rescue`]):
+    /// `made` is then never set, and no one waits for it.
+    failed: AtomicBool,
+    /// Made again on a thread with [`RESCUE_STACK`] after its worker ended ([`rescue`]).
+    rescued: AtomicBool,
+    /// When its making began ([`Pending::make`]), for [`wait`].
+    began: OnceLock<Instant>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -58,6 +68,9 @@ pub(crate) struct Pending {
     required_initialization: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// The frame a draw first waited for it, plus one; 0: never waited
+    /// ([`wait_again_budget`]).
+    first_wait: AtomicU64,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -136,8 +149,10 @@ impl Pending {
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
-        let left_out = left_out(&shaders);
-        Pending {
+        let key = key.finalize().to_hex()[..32].to_owned();
+        let refused = left_out(&shaders).is_none() && super::library::refused(&key);
+        let left_out = left_out(&shaders).or(refused.then_some("its making ended a thread in an earlier run, left out"));
+        let pending = Pending {
             screen,
             scene_input,
             required_initialization,
@@ -147,11 +162,33 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
-            key: key.finalize().to_hex()[..32].to_owned(),
+            building: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            rescued: AtomicBool::new(false),
+            began: OnceLock::new(),
+            key,
             used: AtomicBool::new(false),
             reported_pending: AtomicBool::new(false),
             created_at: Instant::now(),
+            first_wait: AtomicU64::new(0),
+        };
+        if refused {
+            static SAID: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+            if SAID.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(pending.key.clone()) {
+                pending.say_refused();
+            }
         }
+        pending
+    }
+
+    /// Says, once a pipeline, that it is left out for having ended a thread.
+    fn say_refused(&self) {
+        tracing::info!(
+            pipeline = %hashes(self),
+            names = ?names(self),
+            key = %self.key,
+            "a pipeline left out: making it ended a thread in an earlier run (VICTORY_REFUSED_RETRY=1: tried again)"
+        );
     }
 
     pub(super) fn key(&self) -> &str {
@@ -159,6 +196,7 @@ impl Pending {
     }
 
     fn make(&self) {
+        let _ = self.began.set(Instant::now());
         self.make_with(|| {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
@@ -167,30 +205,58 @@ impl Pending {
         });
     }
 
+    /// Makes it with `build` unless made, or waits for the thread making it until it is made
+    /// or given up ([`reap`]). Not inside `made`'s initialisation: a thread that ends while
+    /// making a pipeline (a stack overflow in vkd3d-proton under Wine ends it without
+    /// unwinding) would hold that for good, and every later caller (a dispatch waiting for
+    /// its compute pipeline, on the title's own thread) would wait for ever.
     fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
-        self.made.get_or_init(|| {
+        if self.made.get().is_none() {
+            if self.building.swap(true, Ordering::AcqRel) {
+                let (lock, done) = &DONE;
+                let mut asked = Instant::now();
+                while self.made.get().is_none() && !self.failed.load(Ordering::Acquire) {
+                    {
+                        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if self.made.get().is_some() || self.failed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        // (timed: a notification may come between the test and the wait)
+                        let _ = done.wait_timeout(held, Duration::from_millis(50));
+                    }
+                    // Whether the thread making it ended is asked here too: with no frame
+                    // budget (`VICTORY_PIPELINE_WAIT_MS=0`) `wait` never asks, and a dispatch
+                    // waiting for its compute pipeline would wait for ever. Outside `DONE`,
+                    // which `give_up` takes.
+                    if asked.elapsed() >= Duration::from_secs(1) {
+                        reap();
+                        asked = Instant::now();
+                    }
+                }
+                return;
+            }
             // A failed translation must complete this queue entry and wake its waiters.
-            match catch_unwind(AssertUnwindSafe(build)) {
+            let made = match catch_unwind(AssertUnwindSafe(build)) {
                 Ok(pipeline) => pipeline,
                 Err(_) => {
                     tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
                     None
                 }
-            }
-        });
+            };
+            let _ = self.made.set(made);
+        }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
 }
 
-/// Why a pipeline has no host pipeline (diagnostics): its shaders that do
-/// not translate, else "refused" or "being made"; `None` if it has one.
-#[cfg(feature = "diagnostics")]
+/// Explain a missing host pipeline, including passes skipped before queueing.
+/// A completed host pipeline has no missing reason.
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
-        None => Some("being made".into()),
+        None => Some(p.left_out.unwrap_or("being made").to_owned()),
         Some(None) => {
             let failed: Vec<String> = p
                 .shaders
@@ -239,6 +305,32 @@ fn screen_budget() -> Duration {
     })
 }
 
+/// What a pipeline still being made may take of a frame's budget after the
+/// first frame that waited for it (`VICTORY_PIPELINE_WAIT_AGAIN_MS`; unset:
+/// [`wait_budget`] every frame, as before). The budget is a frame's, so one
+/// 3.4 s compile cost about seven frames of half a second each; with this a
+/// draw whose pipeline is not made by then is dropped sooner (it pops in
+/// later) instead of holding up each frame. Not for passes over the screen.
+fn wait_again_budget() -> Option<Duration> {
+    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_PIPELINE_WAIT_AGAIN_MS").ok()?.trim().parse::<u64>().ok()?;
+        tracing::info!(millis, "host pipeline wait budget after its first frame");
+        Some(Duration::from_millis(millis))
+    })
+}
+
+/// The most a pipeline may wait in frame `frame`: `full` in the first frame
+/// that waited for it (`first_wait` is that frame plus one, 0 if none),
+/// `again` in later ones.
+fn budget_for(first_wait: u64, frame: u64, full: Duration, again: Option<Duration>) -> Duration {
+    if first_wait == 0 || first_wait == frame.wrapping_add(1) {
+        full
+    } else {
+        again.unwrap_or(full)
+    }
+}
+
 /// Whether passes over the screen go before the others.
 fn screens_first() -> bool {
     !screen_budget().is_zero()
@@ -255,7 +347,7 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    if p.left_out.is_some() {
+    if p.left_out.is_some() || p.failed.load(Ordering::Relaxed) {
         return None;
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
@@ -320,7 +412,7 @@ fn compute_waits() -> bool {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
-    if p.left_out.is_some() {
+    if p.left_out.is_some() || p.failed.load(Ordering::Relaxed) {
         return false;
     }
     p.make();
@@ -331,6 +423,7 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.
 pub(crate) fn early(p: &Arc<Pending>) {
+    drop_test(p);
     if p.left_out.is_some() {
         return;
     }
@@ -360,17 +453,39 @@ fn wait(p: &Pending, frame: u64) {
     if budget.is_zero() {
         return;
     }
+    // Not for one being made longer than that already: what takes seconds
+    // ends in some later frame whatever this one waits, and every frame
+    // that drew with it waited the whole budget for nothing (run merged1:
+    // one pipeline 91 s in the making, 500 ms of each 684 ms frame).
+    // Passes over the screen keep their budget. `VICTORY_PIPELINE_WAIT_LONG=1`:
+    // waited for, as before. Asked before the budget is taken, so none of
+    // it is held for nothing.
+    if !screen && making_long(p) {
+        return;
+    }
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now); of the passes over the screen too.
     static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
     let spent_of = &SPENT[usize::from(screen)];
+    let again = if screen { None } else { wait_again_budget() };
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
+        let mut left = budget.saturating_sub(spent.1);
+        // Marked only when it may wait, so one dropped without waiting has
+        // its full budget the next frame. Up to five recording threads may
+        // wait for it at once. Only what is taken here is given back below.
+        if let Some(again) = again.filter(|_| !left.is_zero()) {
+            let mine = frame.wrapping_add(1);
+            let first = match p.first_wait.compare_exchange(0, mine, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => mine,
+                Err(first) => first,
+            };
+            left = left.min(budget_for(first, frame, budget, Some(again)));
+        }
         if shared {
             spent.1 += left;
         }
@@ -382,7 +497,7 @@ fn wait(p: &Pending, frame: u64) {
     let started = Instant::now();
     let (lock, done) = &DONE;
     let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
+    while p.made.get().is_none() && !p.failed.load(Ordering::Relaxed) {
         let rest = left.saturating_sub(started.elapsed());
         if rest.is_zero() {
             break;
@@ -391,6 +506,10 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    if p.made.get().is_none() && waited >= left {
+        reap();
+        stalled(p, waited);
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
@@ -415,6 +534,13 @@ fn wait(p: &Pending, frame: u64) {
         crate::copystat::C::PipelineWaitUs,
         started.elapsed().as_micros() as u64,
     );
+}
+
+/// Whether `p` has been in the making for longer than a second.
+fn making_long(p: &Pending) -> bool {
+    static WAIT_LONG: OnceLock<bool> = OnceLock::new();
+    !*WAIT_LONG.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_LONG").is_some_and(|v| v == "1"))
+        && p.began.get().is_some_and(|t| t.elapsed() > Duration::from_secs(1))
 }
 
 const NOT_QUEUED: u8 = 0;
@@ -578,8 +704,23 @@ fn workers() -> bool {
         );
         tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        WORKERS.store(workers, Ordering::Relaxed);
         for i in 0..workers + screens {
-            let screens_only = i >= workers;
+            running |= spawn_worker(i);
+        }
+        running
+    })
+}
+
+/// Workers that take any pipeline (the rest, up to [`SCREEN_WORKERS`] more,
+/// take passes over the screen alone).
+static WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Starts worker `i` (its slot in [`NOW_MAKING`]); whether it started.
+fn spawn_worker(i: usize) -> bool {
+    {
+        {
+            let screens_only = i >= WORKERS.load(Ordering::Relaxed);
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
                 .stack_size(victory_shader::emit::PIPELINE_STACK)
@@ -596,7 +737,12 @@ fn workers() -> bool {
                     }
                     loop {
                         let p = next(screens_only);
+                        // SAFETY: a plain query of this thread.
+                        let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+                        *NOW_MAKING[i.min(NOW_MAKING.len() - 1)].lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(Making { pipeline: p.clone(), thread: tid, since: Instant::now() });
                         p.make();
+                        *NOW_MAKING[i.min(NOW_MAKING.len() - 1)].lock().unwrap_or_else(|e| e.into_inner()) = None;
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
@@ -609,14 +755,218 @@ fn workers() -> bool {
                         }
                     }
                 });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "no pipeline worker");
-            } else {
-                running = true;
+            match spawned {
+                Err(e) => {
+                    tracing::warn!(error = %e, "no pipeline worker");
+                    false
+                }
+                Ok(_) => true,
             }
         }
-        running
-    })
+    }
+}
+
+/// What a worker is making, on which thread, since when.
+struct Making {
+    pipeline: Arc<Pending>,
+    thread: u32,
+    since: Instant,
+}
+
+/// What each worker is making ([`stalled`], [`reap`]).
+static NOW_MAKING: [Mutex<Option<Making>>; 80] = [const { Mutex::new(None) }; 80];
+
+/// Whether the thread with id `tid` has ended (or is no more).
+fn ended(tid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{GetExitCodeThread, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+    // SAFETY: plain queries of a thread of this process, its handle closed.
+    unsafe {
+        let Ok(thread) = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid) else {
+            return true;
+        };
+        let mut code = 0u32;
+        let ok = GetExitCodeThread(thread, &mut code).is_ok();
+        let _ = CloseHandle(thread);
+        ok && code != STILL_ACTIVE.0 as u32
+    }
+}
+
+/// The names the title's shader containers carry (`CS_..._1234abcd`), for
+/// the log: printable runs of a stage prefix, an underscore and more.
+fn names(p: &Pending) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for shader in &p.shaders {
+        for name in super::container_names(&shader.container) {
+            if !found.contains(&name) {
+                found.push(name);
+            }
+        }
+    }
+    found
+}
+
+/// Pipelines whose worker ended while making them (a stack overflow in the
+/// host's compiler ends a thread under Wine without an exception anyone can
+/// catch): made once more on a thread with [`RESCUE_STACK`] ([`rescue`]), and the
+/// worker started again. A pipeline whose second making ends its thread too is
+/// failed, so draws go without it at once and no frame waits for it, and noted,
+/// so no later run makes it. Before this, the pipeline stayed "being made" for
+/// good, and every frame that drew with it waited the whole half second (run 6:
+/// 500 ms of each 525 ms frame); then it was failed at the first death, and its
+/// dispatch dropped (#39: `CS_Prop_BatchNoCull` under Proton, right before the
+/// title's write to 0 at +0x23cf683).
+fn reap() {
+    for (i, slot) in NOW_MAKING.iter().enumerate() {
+        let dead = {
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            match slot.as_ref() {
+                Some(m) if m.since.elapsed() > Duration::from_secs(2) && ended(m.thread) => slot.take(),
+                _ => None,
+            }
+        };
+        let Some(m) = dead else { continue };
+        let p = &m.pipeline;
+        if p.was_slow.load(Ordering::Relaxed) {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            queue.slow_now = queue.slow_now.saturating_sub(1);
+        }
+        let _ = WAITING.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |w| Some(w.saturating_sub(1)));
+        let again = rescues() && !p.rescued.swap(true, Ordering::AcqRel) && rescue(p.clone());
+        tracing::warn!(
+            pipeline = %hashes(p),
+            names = ?names(p),
+            key = %p.key,
+            thread = m.thread,
+            after_ms = m.since.elapsed().as_millis() as u64,
+            again,
+            "a pipeline worker ended while making a pipeline (a stack overflow in the host's compiler?): \
+             made again on a thread with a larger stack if `again` (VICTORY_PIPELINE_RESCUE=0: not), \
+             and the worker is started again"
+        );
+        if !again {
+            give_up(p);
+        }
+        spawn_worker(i);
+    }
+    let gone: Vec<Making> = {
+        let mut rescuing = RESCUING.lock().unwrap_or_else(|e| e.into_inner());
+        let (gone, alive) = std::mem::take(&mut *rescuing).into_iter().partition(|m| m.pipeline.made.get().is_some() || ended(m.thread));
+        *rescuing = alive;
+        gone
+    };
+    for m in gone {
+        if m.pipeline.made.get().is_none() {
+            tracing::warn!(
+                pipeline = %hashes(&m.pipeline),
+                names = ?names(&m.pipeline),
+                key = %m.pipeline.key,
+                after_ms = m.since.elapsed().as_millis() as u64,
+                "making a pipeline ended its thread again, with a stack of 4 GiB: \
+                 its draws and dispatches go without it, later runs leave it out (VICTORY_REFUSED_RETRY=1: tried again)"
+            );
+            give_up(&m.pipeline);
+        }
+    }
+}
+
+/// The stack of the thread that makes a pipeline again after its worker ended ([`rescue`]):
+/// reserved only, its pages committed as they are used. vkd3d-proton converts DXIL
+/// recursively over its control flow, and one compute program used all 256 MiB of
+/// a worker's ([`victory_shader::emit::PIPELINE_STACK`]).
+const RESCUE_STACK: usize = 4 << 30;
+
+/// Pipelines being made again on a thread of their own ([`rescue`]), for [`reap`].
+static RESCUING: Mutex<Vec<Making>> = Mutex::new(Vec::new());
+
+/// Whether a pipeline whose worker ended is made again ([`rescue`]); `VICTORY_PIPELINE_RESCUE=0`: not.
+fn rescues() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_RESCUE").is_none_or(|v| v != "0"))
+}
+
+/// Makes `p` again on a thread with [`RESCUE_STACK`]; whether that thread started.
+fn rescue(p: Arc<Pending>) -> bool {
+    rescue_with(p, |p| HostPipeline::new(&p.shaders, p.graphics.as_deref()))
+}
+
+fn rescue_with(p: Arc<Pending>, build: impl FnOnce(&Pending) -> Option<HostPipeline> + Send + 'static) -> bool {
+    let (tell, told) = std::sync::mpsc::channel();
+    let pipeline = p.clone();
+    let started = std::thread::Builder::new()
+        .name("victory-pipeline-rescue".to_owned())
+        .stack_size(RESCUE_STACK)
+        .spawn(move || {
+            // SAFETY: a plain query of this thread.
+            let _ = tell.send(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
+            let made = catch_unwind(AssertUnwindSafe(|| build(&pipeline))).unwrap_or(None);
+            let _ = pipeline.made.set(made);
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        });
+    if started.is_err() {
+        return false;
+    }
+    let Ok(thread) = told.recv() else { return false };
+    RESCUING.lock().unwrap_or_else(|e| e.into_inner()).push(Making { pipeline: p, thread, since: Instant::now() });
+    true
+}
+
+/// `p` is not made: its draws and dispatches go without it, no one waits for it, and no
+/// later run makes it.
+fn give_up(p: &Pending) {
+    p.failed.store(true, Ordering::Release);
+    super::library::note_refused(&p.key, &hashes(p));
+    let (lock, done) = &DONE;
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    done.notify_all();
+}
+
+/// A wait used up what was left of the frame's budget and `p` is still not
+/// made: said, at most every 2 s, with what the workers are making, so a
+/// pipeline that nobody makes (or whose making does not end) is named.
+fn stalled(p: &Pending, waited: Duration) {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let workers: Vec<String> = NOW_MAKING
+        .iter()
+        .enumerate()
+        .filter_map(|(i, w)| {
+            let w = w.lock().unwrap_or_else(|e| e.into_inner());
+            w.as_ref().map(|m| {
+                format!("{i}: {} on thread {} for {} ms", hashes(&m.pipeline), m.thread, m.since.elapsed().as_millis())
+            })
+        })
+        .collect();
+    let queued = {
+        let q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        format!(
+            "screen {}, requested {}, early {}, slow {} ({} of them being made)",
+            q.screen.len(),
+            q.requested.len(),
+            q.early.len(),
+            q.slow.len(),
+            q.slow_now
+        )
+    };
+    tracing::warn!(
+        pipeline = %hashes(p),
+        key = %p.key,
+        screen = p.screen,
+        queue_state = p.queue_state.load(Ordering::Relaxed),
+        waited_ms = waited.as_millis() as u64,
+        waiting = WAITING.load(Ordering::Relaxed),
+        %queued,
+        making = ?workers,
+        "a pipeline waited for the whole of the frame's budget and is not made"
+    );
 }
 
 /// The most pipelines waiting at once since the workers last ran out.
@@ -635,6 +985,44 @@ fn drained() {
         );
     }
     super::library::save(false);
+}
+
+/// Diagnostic, menu only (`VICTORY_PSO_DROP_TEST=1`): 25 s after the first
+/// pipeline, the host pipelines made but never requested by a draw or
+/// dispatch get one extra release, so the driver destroys them (their
+/// handles then dangle: never enter the world with this on). Whether the
+/// card memory the driver keeps per pipeline (nvidia-smi) comes back. Only
+/// in builds with diagnostics, as it leaves dangling handles on purpose.
+fn drop_test(p: &Arc<Pending>) {
+    if !cfg!(feature = "diagnostics") {
+        return;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    static ALL: Mutex<Vec<std::sync::Weak<Pending>>> = Mutex::new(Vec::new());
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PSO_DROP_TEST").is_some_and(|v| v == "1")) {
+        return;
+    }
+    ALL.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(p));
+    STARTED.call_once(|| {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(25));
+            let all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut made, mut dropped) = (0, 0);
+            for p in all.iter().filter_map(std::sync::Weak::upgrade) {
+                let Some(Some(host)) = p.made.get() else { continue };
+                made += 1;
+                if p.used.load(Ordering::Relaxed) {
+                    continue;
+                }
+                use windows::core::Interface;
+                // SAFETY: diagnostic; drops the one reference the host pipeline holds.
+                drop(unsafe { windows::Win32::Graphics::Direct3D12::ID3D12PipelineState::from_raw(host.pso.as_raw()) });
+                dropped += 1;
+            }
+            tracing::warn!(made, dropped, "PSO DROP TEST: unused host pipelines released");
+        });
+    });
 }
 
 #[cfg(test)]
@@ -656,6 +1044,18 @@ mod tests {
         assert!(!pending("compute", b"CS_PedStandardSkinning_0").required_initialization);
     }
 
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn an_intentionally_skipped_pipeline_reports_its_reason() {
+        let mut pending = Pending::new(Vec::new(), None);
+        assert_eq!(missing(&pending).as_deref(), Some("being made"));
+        pending.left_out = Some("sample pass disabled");
+        let pending = Arc::new(pending);
+        assert!(ready(&pending).is_none());
+        assert_eq!(pending.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert_eq!(missing(&pending).as_deref(), pending.left_out);
+    }
+
     #[test]
     fn first_initialization_dispatch_waits_for_the_compiler_past_the_frame_budget() {
         let mut p = Pending::new(Vec::new(), None);
@@ -671,7 +1071,7 @@ mod tests {
             let worker = p.clone();
             let worker_entered = &entered;
             scope.spawn(move || {
-                worker.made.get_or_init(|| {
+                worker.make_with(|| {
                     worker_entered.wait();
                     gate.recv().unwrap();
                     None
@@ -701,6 +1101,62 @@ mod tests {
         assert_eq!(worker_count_for(None, 16, true), 8);
         assert_eq!(worker_count_for(None, 24, true), 8);
         assert_eq!(worker_count_for(Some(12), 8, true), 12);
+    }
+
+    /// A thread that ends while making a pipeline without unwinding (ExitThread: what a
+    /// stack overflow in vkd3d-proton does under Wine) leaves it "being made". A second
+    /// caller waits instead of making it too or waiting for ever; [`rescue_with`] makes it
+    /// and wakes it, and a rescue that ends its thread too has [`reap`] give it up.
+    #[test]
+    fn a_pipeline_whose_maker_ended_is_made_again_or_given_up() {
+        fn ends_its_thread(p: Arc<Pending>) {
+            std::thread::spawn(move || {
+                p.make_with(|| {
+                    // SAFETY: ends this test thread, which holds nothing but `p`'s claim.
+                    unsafe { windows::Win32::System::Threading::ExitThread(0) }
+                })
+            });
+        }
+        let waits_for = |p: &Arc<Pending>| {
+            let (tell, told) = std::sync::mpsc::channel();
+            let q = p.clone();
+            std::thread::spawn(move || {
+                q.make_with(|| panic!("the second caller must not make it too"));
+                let _ = tell.send(q.made.get().is_some());
+            });
+            told
+        };
+        for rescue_ends_too in [false, true] {
+            let mut p = Pending::new(Vec::new(), None);
+            p.key = format!("rescue-test-{rescue_ends_too}");
+            let p = Arc::new(p);
+            ends_its_thread(p.clone());
+            let started = Instant::now();
+            while !p.building.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(10) {
+                std::thread::yield_now();
+            }
+            let told = waits_for(&p);
+            assert!(told.recv_timeout(Duration::from_millis(300)).is_err(), "the second caller waits");
+            assert!(rescue_with(p.clone(), move |_| {
+                if rescue_ends_too {
+                    // SAFETY: as above, the rescue thread.
+                    unsafe { windows::Win32::System::Threading::ExitThread(0) }
+                }
+                None
+            }));
+            if rescue_ends_too {
+                let started = Instant::now();
+                while !p.failed.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(10) {
+                    reap();
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert!(p.failed.load(Ordering::Acquire), "given up once the rescue ended too");
+                assert_eq!(told.recv_timeout(Duration::from_secs(10)), Ok(false));
+            } else {
+                assert_eq!(told.recv_timeout(Duration::from_secs(10)), Ok(true), "made by the rescue");
+                assert!(!p.failed.load(Ordering::Acquire));
+            }
+        }
     }
 
     #[test]
@@ -792,6 +1248,18 @@ mod tests {
         queue.slow_now -= 1;
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
         assert!(queue.pop(false, 1).is_none());
+    }
+
+    /// A pipeline still being made waits the full budget in the first frame
+    /// that waits for it, and `VICTORY_PIPELINE_WAIT_AGAIN_MS` in later ones.
+    #[test]
+    fn later_frames_wait_the_again_budget() {
+        let full = Duration::from_millis(500);
+        let again = Some(Duration::from_millis(8));
+        assert_eq!(budget_for(0, 7, full, again), full);
+        assert_eq!(budget_for(8, 7, full, again), full);
+        assert_eq!(budget_for(8, 9, full, again), Duration::from_millis(8));
+        assert_eq!(budget_for(8, 9, full, None), full);
     }
 
     /// Passes over the screen go before all others, and workers of their own

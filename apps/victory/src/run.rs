@@ -208,6 +208,9 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // Outside the diagnostics too: a title's hang watchdog fires while the
+    // first world frames wait for their compute pipelines.
+    poke(&hash[..16], image.base(), image.info().size_of_image as usize);
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -237,7 +240,6 @@ fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) 
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
     timers(image.base(), image.info().size_of_image as usize);
-    poke(image.base(), image.info().size_of_image as usize);
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
     let size = image.info().size_of_image as usize;
@@ -329,19 +331,27 @@ fn timers(base: usize, size: usize) {
 /// each title+rva twice a second. A title that ends itself when its main
 /// loop has not ticked for a while (Grand Theft Auto VI: 30 s) runs on
 /// through slower frames with its tick flag poked. The address must be
-/// writable title data.
-#[cfg(all(windows, feature = "diagnostics"))]
-fn poke(base: usize, size: usize) {
+/// writable title data. Grand Theft Auto VI's watchdog (title+0x2215a60)
+/// starts its count again on every pass while title+0x71b6330 has bit 0 set.
+/// An entry `<hash>@<rva>:<byte>` is only for the title build whose image
+/// hash (`victory-image-<hash>.dll`) starts with `<hash>`: the launchers'
+/// `b99f876b74d4a77f@71b6330:1` writes nothing into another build, where
+/// that address is other data. `VICTORY_POKE=off`: nothing.
+#[cfg(windows)]
+fn poke(title: &str, base: usize, size: usize) {
     let Ok(list) = std::env::var("VICTORY_POKE") else {
         return;
     };
-    let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
-    let pokes: Vec<(usize, u8)> = list
-        .split(',')
-        .filter_map(|p| p.split_once(':'))
-        .filter_map(|(rva, byte)| Some((hex(rva)?, u8::try_from(hex(byte)?).ok()?)))
-        .filter(|&(rva, _)| rva < size)
-        .collect();
+    let pokes = pokes_for(&list, title, size);
+    // Said at warn, which the launchers log: whether a run had the
+    // watchdog's flag held is otherwise not in its log (#161).
+    if pokes.is_empty() {
+        if !list.trim().eq_ignore_ascii_case("off") {
+            tracing::warn!(list = %list, title, "VICTORY_POKE: nothing for this title build, nothing written");
+        }
+        return;
+    }
+    tracing::warn!(?pokes, title, "VICTORY_POKE: these title bytes are written twice a second");
     std::thread::spawn(move || {
         loop {
             for &(rva, byte) in &pokes {
@@ -351,6 +361,25 @@ fn poke(base: usize, size: usize) {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     });
+}
+
+/// The `(rva, byte)` writes `VICTORY_POKE`'s `list` asks of the title whose image hash is
+/// `title`, inside an image of `size` bytes.
+#[cfg(any(windows, test))]
+fn pokes_for(list: &str, title: &str, size: usize) -> Vec<(usize, u8)> {
+    let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    list.split(',')
+        .filter_map(|entry| match entry.split_once('@') {
+            Some((build, rest)) => {
+                let build = build.trim();
+                (!build.is_empty() && title.starts_with(&build.to_ascii_lowercase())).then_some(rest)
+            }
+            None => Some(entry),
+        })
+        .filter_map(|p| p.split_once(':'))
+        .filter_map(|(rva, byte)| Some((hex(rva)?, u8::try_from(hex(byte)?).ok()?)))
+        .filter(|&(rva, _)| rva < size)
+        .collect()
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.
@@ -535,6 +564,27 @@ mod absent_tests {
         let wanted = |dll: &str| dll.starts_with("Title");
         assert!(absent_title_dlls(&["Title.dll", "Host.dll"], &["TITLE.DLL"], &wanted).is_empty());
         assert!(absent_title_dlls(&[], &[], &wanted).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod poke_tests {
+    use super::pokes_for;
+
+    const GTA: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    #[test]
+    fn a_poke_for_a_build_writes_only_into_that_build() {
+        let launchers = "b99f876b74d4a77f@71b6330:1";
+        assert_eq!(pokes_for(launchers, GTA, 0x8000000), [(0x71b6330, 1)]);
+        assert_eq!(pokes_for(launchers, "0123456789abcdef", 0x8000000), []);
+        assert_eq!(pokes_for("B99F876B74D4A77F@71b6330:1", GTA, 0x8000000), [(0x71b6330, 1)]);
+        // Without a build: any title, as before.
+        assert_eq!(pokes_for("71b6330:1,0x10:ff", "0123", 0x8000000), [(0x71b6330, 1), (0x10, 0xff)]);
+        // Off, past the image, or an empty build: nothing.
+        assert_eq!(pokes_for("off", GTA, 0x8000000), []);
+        assert_eq!(pokes_for(launchers, GTA, 0x1000), []);
+        assert_eq!(pokes_for("@71b6330:1", GTA, 0x8000000), []);
     }
 }
 

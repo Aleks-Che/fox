@@ -65,8 +65,54 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => kept_for(budget),
         _ => SPARE,
+    }
+}
+
+/// Empty blocks kept while the card has room: [`SPARE_KEPT`], or below a
+/// 12 GiB budget a tenth of it (an 8 GB card's 5.4 GB: 8 blocks, where 64
+/// were 4 GiB of empty blocks on it).
+fn kept_for(budget: u64) -> usize {
+    if budget >= 12 << 30 {
+        return SPARE_KEPT;
+    }
+    ((budget / 10 / BLOCK) as usize).clamp(SPARE, SPARE_KEPT)
+}
+
+/// What a piece given back waits for besides [`REST`]: every submission
+/// begun or queued when it came back has finished, [`crate::host::bury_lag`]
+/// more after them, and [`SETTLE`] ms. Then
+/// nothing the card was told before is still running (as [`REST`] is meant
+/// to make sure of) and the piece is used again. With [`REST`] alone, the
+/// pieces of the textures and staging buffers of a world loading at some
+/// 1 GB/s rested 2.5 s each: 4.1 GB of texture blocks and 2.8 GB of staging
+/// on an 8 GB card that also shows a desktop (run vtree4, under Proton, where
+/// what does not fit is refused and not moved to the PC's memory).
+/// `VICTORY_POOL_FENCED=0`: [`REST`] alone, as before.
+#[derive(Clone, Copy)]
+struct Resting {
+    at: u64,
+    begun: u64,
+}
+
+/// Milliseconds a piece given back rests at least ([`Resting`]).
+const SETTLE: u64 = 100;
+
+impl Resting {
+    fn now(at: u64) -> Resting {
+        Resting { at, begun: crate::host::submissions().0 + crate::queue::queued() }
+    }
+
+    fn over(self, now: u64, finished: u64) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_FENCED").is_none_or(|v| v != "0"))
+            // (Before any submission there is nothing to wait for, and
+            // nothing to tell the timer from: it decides.)
+            && self.begun > 0
+            && now >= self.at + SETTLE
+            // With the same margin as objects let go ([`crate::host::retire`]).
+            && finished.saturating_sub(crate::host::bury_lag()) >= self.begun
     }
 }
 
@@ -193,8 +239,10 @@ struct Block<B> {
 struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
-    /// Pieces given back, and when each may be used again.
-    resting: VecDeque<(u64, Piece)>,
+    /// Pieces given back: when each may be used again at the latest, the
+    /// submissions begun (and queued) when it came back ([`Resting`]), and
+    /// the piece.
+    resting: VecDeque<(u64, Resting, Piece)>,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -299,7 +347,7 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+        self.resting.push_back((now + REST, Resting::now(now), piece));
     }
 
     /// Makes the pieces that rested long enough free, and lets go of empty
@@ -310,8 +358,9 @@ impl<B: Clone> Pool<B> {
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
         let mut any = false;
-        while let Some(&(ready, piece)) = self.resting.front()
-            && ready <= now
+        let finished = crate::host::submissions().1;
+        while let Some(&(ready, resting, piece)) = self.resting.front()
+            && (ready <= now || resting.over(now, finished))
         {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
@@ -360,6 +409,11 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
     (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+}
+
+/// Bytes of the card's memory in texture blocks.
+pub(crate) fn texture_block_bytes() -> u64 {
+    lock(&TEXTURES).blocks() as u64 * BLOCK
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -511,10 +565,12 @@ pub(crate) unsafe fn texture(
     // (the top mip is 64 KiB at most): 64 KiB each otherwise.
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+    d.Alignment = if small_alignment_might_fit(&d) {
+        u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT)
+    } else { 0 };
     // SAFETY: plain queries.
     let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
+    if d.Alignment != 0 && (info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment) {
         d.Alignment = 0;
         info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
     }
@@ -579,9 +635,88 @@ pub(crate) unsafe fn texture(
     }
 }
 
+/// Rule out only descriptions that cannot use 4 KiB alignment. For the
+/// remaining cases the driver still decides, including its tile rounding.
+fn small_alignment_might_fit(d: &D3D12_RESOURCE_DESC) -> bool {
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+        || d.SampleDesc.Count != 1
+        || d.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN
+        || d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        || d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+    { return false; }
+    let Some((bytes, block)) = crate::resource::element(d.Format.0 as u32) else { return true; };
+    // One slice is a lower bound even for arrays and volumes. Do not
+    // reject a small slice just because the complete array is large.
+    d.Width.div_ceil(block).checked_mul(u64::from(d.Height).div_ceil(block))
+        .and_then(|blocks| blocks.checked_mul(bytes))
+        .is_some_and(|minimum| minimum <= D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_alignment_does_not_rule_out_large_arrays_of_small_slices() {
+        let mut d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 64, Height: 64,
+            DepthOrArraySize: 128, MipLevels: 1,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28),
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(small_alignment_might_fit(&d), "the driver must still check array layout rounding");
+        d.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(0);
+        assert!(small_alignment_might_fit(&d), "unknown formats retain their old driver query");
+        d.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(28);
+        d.Width = u64::MAX;
+        assert!(!small_alignment_might_fit(&d));
+        d.Width = 64;
+        d.SampleDesc.Count = 4;
+        assert!(!small_alignment_might_fit(&d), "4 KiB alignment is never an MSAA alignment");
+    }
+
+    #[test]
+    fn small_alignment_keeps_the_drivers_footprints_and_reduces_queries() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+        let Some(host) = crate::host::host() else { return };
+        let descriptions: Vec<_> = [(1024,512,99), (1024,512,71), (1920,1080,28),
+                                    (512,512,10), (128,128,28), (160,90,42), (1024,1,42)]
+            .into_iter().map(|(width,height,format)| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: width, Height: height,
+                DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT(format),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            }).collect();
+        let query = |original: &D3D12_RESOURCE_DESC, legacy: bool| {
+            let mut d = *original;
+            d.Alignment = if legacy || small_alignment_might_fit(&d) { 4096 } else { 0 };
+            // SAFETY: valid descriptions; this queries sizes without allocating the textures.
+            let mut info = unsafe { host.device.GetResourceAllocationInfo(0, &[d]) };
+            let mut calls = 1;
+            if d.Alignment != 0 && (info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment) {
+                d.Alignment = 0;
+                info = unsafe { host.device.GetResourceAllocationInfo(0, &[d]) };
+                calls += 1;
+            }
+            assert_ne!(info.SizeInBytes, u64::MAX);
+            (info.SizeInBytes, info.Alignment, calls)
+        };
+        let mut saved = 0;
+        for d in &descriptions {
+            let before = query(d, true); let after = query(d, false);
+            assert_eq!((before.0,before.1), (after.0,after.1));
+            saved += before.2 - after.2;
+        }
+        assert!(saved >= 4, "the large captured formats should avoid their failed probes");
+        let mut timing = Vec::new();
+        for legacy in [true,false,true] {
+            let started = std::time::Instant::now(); let mut calls = 0;
+            for _ in 0..300 { for d in &descriptions { calls += query(d,legacy).2; } }
+            timing.push((legacy,calls,started.elapsed().as_micros()));
+        }
+        eprintln!("allocation queries (legacy, calls, microseconds), same 2100 descriptions each: {timing:?}");
+    }
 
     #[test]
     fn ranges_are_cut_aligned_and_join_again() {
@@ -599,10 +734,14 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
+        const GB: u64 = 1 << 30;
+        assert_eq!(spares(Some([100 * GB, 84 * GB, 0, 0]), true), SPARE_KEPT);
+        assert_eq!(spares(Some([100 * GB, 85 * GB, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([100 * GB, 10 * GB, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+        // A small card keeps a tenth of its budget empty, not 4 GiB.
+        assert_eq!(spares(Some([5 * GB + GB / 2, GB, 0, 0]), true), 8);
+        assert_eq!(spares(Some([GB, 0, 0, 0]), true), SPARE);
     }
 
     #[test]

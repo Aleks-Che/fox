@@ -116,8 +116,18 @@ fn idle_without_rays(container: &[u8]) -> bool {
     !victory_shader::emit::rays() && container.windows(NAME.len()).any(|w| w == NAME)
 }
 
+/// Whether `VICTORY_HAIR`'s value asks for the hair strands' programs to run:
+/// any value but an empty one, `0`, `off`, `false` or `no` (issue #59: only
+/// whether the variable was set was asked, so `VICTORY_HAIR=0` ran them).
+fn hair_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.to_string_lossy();
+        !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no")
+    })
+}
+
 /// Whether a container's program is one of those that animate and draw hair
-/// strands, by its name. `VICTORY_HAIR` has them run.
+/// strands, by its name. `VICTORY_HAIR=1` has them run ([`hair_asked`]).
 /// shortcut: left out, as some of them do not translate (an address from a
 /// phi) and the others draw lines all over the screen without them.
 #[cfg(windows)]
@@ -143,7 +153,7 @@ fn hair_strands(container: &[u8]) -> bool {
         b"CS_CullMaskPass",
         b"CS_LodBlend",
     ];
-    if *RUN.get_or_init(|| std::env::var_os("VICTORY_HAIR").is_some()) {
+    if *RUN.get_or_init(|| hair_asked(std::env::var_os("VICTORY_HAIR").as_deref())) {
         return false;
     }
     const END: &[u8] = b"_Wrapped";
@@ -231,6 +241,7 @@ impl Shader {
                     Ok(t) => tracing::info!(
                         stage = self.stage,
                         hash = %self.hash,
+                        names = ?container_names(&self.container),
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
                         "shader translated"
@@ -257,6 +268,18 @@ impl Shader {
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
         victory_shader::native_programs(part.data).ok()
     }
+}
+
+/// [`translate`]'s outcome alone (nothing kept).
+#[cfg(windows)]
+pub(crate) fn translate_check(container: &[u8]) -> Result<(), String> {
+    translate(container).map(|_| ())
+}
+
+/// [`translate`]'s outcome, for tests that look at real programs.
+#[cfg(all(windows, test))]
+pub(crate) fn translate_for_test(container: &[u8]) -> Result<(), String> {
+    translate(container).map(|_| ())
 }
 
 #[cfg(windows)]
@@ -528,9 +551,8 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
-/// Draws and dispatches dropped since the last [`take_drops`], by reason
-/// (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// Draws and dispatches dropped since the last [`take_drops`], by reason.
+#[cfg(windows)]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
@@ -573,32 +595,33 @@ pub(crate) fn is_skipped(this: This) -> bool {
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
-/// for want of a host pipeline (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// for want of a host pipeline. Release builds count them too: the frame
+/// line's "dropped ... without a host pipeline" is otherwise all a log says.
+#[cfg(windows)]
 pub(crate) fn note_drop(this: This) {
     let why = if this.is_null() {
-        Some("no pipeline set".to_owned())
+        "no pipeline set".to_owned()
     } else {
         let p = pipeline(this);
         skipped_shader(p)
             .map(|hash| format!("skipped shader {hash}"))
             .or_else(|| make::missing(&p.host))
+            .unwrap_or_else(|| "its host pipeline was made (dropped at binding)".to_owned())
     };
-    if let Some(why) = why {
-        note_why(why);
-    }
+    note_why(why);
 }
 
-/// Counts a draw or dispatch dropped for `why` (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// Counts a draw or dispatch dropped for `why`.
+#[cfg(windows)]
 pub(crate) fn note_why(why: String) {
+    #[cfg(feature = "diagnostics")]
     crate::capture::op(0, || format!("DROPPED {why}"));
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
 }
 
-/// The drops counted since the last call, most first (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// The drops counted since the last call, most first.
+#[cfg(windows)]
 pub(crate) fn take_drops() -> Vec<(String, u64)> {
     let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut drops: Vec<(String, u64)> = drops.into_iter().flatten().collect();
@@ -694,6 +717,25 @@ pub(crate) extern "system" fn create_compute(
         iid,
         out,
     )
+}
+
+/// A compute pipeline from a whole shader container the layer made itself
+/// (`device::fspx_compute`), shared like a title's container; `None` (and
+/// nothing handed out) when its shader does not translate. Such a pipeline
+/// made anyway had every dispatch dropped, and the title, told it was
+/// there, took no other way: the world drew grey (2026-11-28, RTX 5070 Ti,
+/// 332 of these). Without it the title goes without, as before.
+pub(crate) fn create_compute_container(bytes: &[u8], iid: *const Iid, out: *mut This) -> Option<HRESULT> {
+    let s = shader("compute", bytes);
+    #[cfg(windows)]
+    s.translated()?;
+    Some(hand_out(
+        vec![s],
+        #[cfg(windows)]
+        None,
+        iid,
+        out,
+    ))
 }
 
 /// Device method 0x1f0: the plain compute description plus console
@@ -852,8 +894,39 @@ pub fn save_pipeline_cache() {
     library::save(true);
 }
 
+/// The names a title's shader container carries (`CS_..._1234abcd`), for the
+/// log: printable runs of a stage prefix, an underscore and more.
+pub(crate) fn container_names(container: &[u8]) -> Vec<String> {
+    let mut found = Vec::new();
+    for run in container.split(|b| !(b.is_ascii_alphanumeric() || *b == b'_')) {
+        if run.len() >= 6
+            && run.len() <= 96
+            && run[2] == b'_'
+            && matches!(&run[..2], b"CS" | b"PS" | b"VS" | b"MS" | b"AS" | b"GS" | b"HS" | b"DS")
+        {
+            let name = String::from_utf8_lossy(run).into_owned();
+            if !found.contains(&name) {
+                found.push(name);
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hair_runs_only_when_asked_for_with_a_value_that_says_so() {
+        use std::ffi::OsStr;
+        assert!(!super::hair_asked(None));
+        for off in ["", "0", " 0 ", "off", "OFF", "false", "no"] {
+            assert!(!super::hair_asked(Some(OsStr::new(off))), "{off:?}");
+        }
+        for on in ["1", "yes", "on", "true", "2"] {
+            assert!(super::hair_asked(Some(OsStr::new(on))), "{on:?}");
+        }
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {

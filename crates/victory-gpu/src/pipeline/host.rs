@@ -604,14 +604,14 @@ impl HostPipeline {
                 return None;
             }
         };
-        let code = |i: usize| {
-            stages.get(i).and_then(|(s, _)| s.translated()).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+        let dxil = |i: usize| {
+            stages.get(i).and_then(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice())
+        };
+        let code = |i| {
+            dxil(i).map_or(D3D12_SHADER_BYTECODE::default(), |bytes| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            })
         };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -620,7 +620,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::library::name("compute", &root_blob, &[dxil(0).unwrap_or_default()], "");
             let made = super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.
@@ -637,7 +637,10 @@ impl HostPipeline {
                 }
             };
             tracing::info!(?shaders, "host pipeline");
+            budget_watch(host, || format!("{shaders:?}"));
             crate::host::name(&pso, || format!("{shaders:?}"));
+            // SAFETY: the description points at live data.
+            pso_twin_test(|| unsafe { host.device.CreateComputePipelineState::<ID3D12PipelineState>(&desc) });
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -678,7 +681,7 @@ impl HostPipeline {
             let name = super::library::name(
                 "mesh triangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[dxil(0).unwrap_or_default(), dxil(1).unwrap_or_default()],
                 &state,
             );
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
@@ -756,13 +759,13 @@ impl HostPipeline {
             Some(gs) => super::library::name(
                 "graphics rectangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[dxil(0).unwrap_or_default(), dxil(1).unwrap_or_default(), &gs[..]],
                 &state,
             ),
             None => super::library::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[dxil(0).unwrap_or_default(), dxil(1).unwrap_or_default()],
                 &state,
             ),
         };
@@ -796,6 +799,7 @@ impl HostPipeline {
             }
         };
         tracing::info!(?shaders, "host pipeline");
+        budget_watch(host, || format!("{shaders:?}"));
         crate::host::name(&pso, || format!("{shaders:?}"));
         tracing::debug!(
             ?shaders,
@@ -1013,13 +1017,43 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+/// Whether the D3D12 runtime accepts the directly-indexed heap flags
+/// (CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | SAMPLER_HEAP_DIRECTLY_INDEXED).
+/// Probed once with an empty root signature; false on runtimes that
+/// predate shader model 6.6 bindless.
+fn bindless_heaps_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: 0,
+                    pParameters: std::ptr::null(),
+                    NumStaticSamplers: 0,
+                    pStaticSamplers: std::ptr::null(),
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                },
+            },
+        };
+        // SAFETY: an empty description; the blob is dropped at once.
+        let ok = unsafe {
+            let mut blob: Option<ID3DBlob> = None;
+            D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).is_ok()
+        };
+        tracing::info!(ok, "bindless heap root signature flags probe");
+        if !ok {
+            // Windows 10's own D3D12 (issues #68, #69): the translated programs index the heaps
+            // directly, so their pipelines are refused (0x80070057) and the title stalls.
+            tracing::warn!(
+                "this D3D12 runtime has no shader model 6.6 bindless heaps (Windows 10?): pipelines \
+                 that index the heaps are refused. Build with `--features agility-sdk` and run \
+                 scripts\\get-agility-sdk.ps1 (see the README's build steps)"
+            );
+        }
+        ok
+    })
 }
 
 fn root_signature(
@@ -1033,6 +1067,12 @@ fn root_signature(
     } else {
         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
     };
+    let bindless = if bindless_heaps_supported() {
+        D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+    } else {
+        D3D12_ROOT_SIGNATURE_FLAGS(0)
+    };
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -1041,9 +1081,7 @@ fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input
-                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                Flags: input | bindless,
             },
         },
     };
@@ -1066,6 +1104,65 @@ fn root_signature(
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+    }
+}
+
+/// Diagnostic (`VICTORY_PSO_TWIN_TEST=n`): a second, identical host pipeline
+/// for each of the first `n` compute pipelines, all held, then let go 25 s
+/// after the first: whether the driver's card memory per pipeline (seen
+/// with nvidia-smi, outside the memory budget's usage) is per object and
+/// is given back when one is released.
+fn pso_twin_test(make: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static MADE: AtomicUsize = AtomicUsize::new(0);
+    static HELD: std::sync::Mutex<Vec<ID3D12PipelineState>> = std::sync::Mutex::new(Vec::new());
+    let n = *N.get_or_init(|| std::env::var("VICTORY_PSO_TWIN_TEST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    if n == 0 || MADE.load(Ordering::Relaxed) >= n {
+        return;
+    }
+    let Ok(twin) = make() else { return };
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    held.push(twin);
+    let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
+    if made == 1 {
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(25));
+            let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+            tracing::warn!(twins = held.len(), "PSO TWIN TEST: releasing the twins now");
+            held.clear();
+            drop(held);
+            tracing::warn!("PSO TWIN TEST: twins released");
+        });
+    }
+    if made == n {
+        tracing::warn!(twins = made, "PSO TWIN TEST: all twins made");
+    }
+}
+
+/// Diagnostic (`VICTORY_PSO_BUDGET_WATCH=1`, best with
+/// `VICTORY_PIPELINE_WORKERS=1`): the card's budget as the system gives it,
+/// looked at after each host pipeline is made; a fall of 64 MB or more is
+/// put down with the pipeline that was just made (the driver's per-thread
+/// memory for programs grows with the most any one program needs).
+fn budget_watch(host: &crate::host::Host, what: impl FnOnce() -> String) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PSO_BUDGET_WATCH").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let Some([_, _, _, _]) = host.video_memory() else { return };
+    let Some([[budget, used, ..], _]) = host.video_memory_groups() else { return };
+    let last = LAST.swap(budget, Ordering::Relaxed);
+    if last != 0 && last >= budget + (64 << 20) {
+        tracing::warn!(
+            fell_mb = (last - budget) >> 20,
+            budget_mb = budget >> 20,
+            used_mb = used >> 20,
+            pipeline = what(),
+            "PSO BUDGET WATCH: the card's budget fell right after this pipeline was made"
+        );
     }
 }
 
@@ -1118,6 +1215,42 @@ mod tests {
         D3D12_SHADER_BYTECODE {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
+        }
+    }
+
+    /// A name the library does not have is `E_INVALIDARG`, the code the trail now calls
+    /// "not in it yet" (issue #70 read it as the library refusing the pipeline).
+    #[test]
+    fn a_name_the_library_lacks_is_invalid_arg() {
+        use windows::core::Interface;
+        let Some(host) = host() else {
+            return; // no host GPU here
+        };
+        let Ok(device) = host.device.cast::<ID3D12Device1>() else {
+            return;
+        };
+        let (root, _) = root_signature(&host.device, &[], &[], true).unwrap();
+        // SAFETY: an empty library (no blob at all, which every runtime takes), then a
+        // lookup of a name never stored with a description that names a live root signature.
+        unsafe {
+            let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+            (Interface::vtable(&device).CreatePipelineLibrary)(
+                device.as_raw(),
+                std::ptr::null(),
+                0,
+                &ID3D12PipelineLibrary::IID,
+                &mut raw,
+            )
+            .ok()
+            .expect("an empty pipeline library");
+            let library = ID3D12PipelineLibrary::from_raw(raw);
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+                ..Default::default()
+            };
+            let got = library.LoadComputePipeline::<_, ID3D12PipelineState>(windows::core::w!("never stored"), &desc);
+            drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+            assert_eq!(got.err().map(|e| e.code()), Some(windows::Win32::Foundation::E_INVALIDARG));
         }
     }
 
@@ -1238,14 +1371,17 @@ mod tests {
         let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
 
         let mut g = GraphicsState::default();
-        // Subobject 21 (`DEPTH_STENCIL1`) with `DepthBoundsTestEnable = true`,
-        // depth test itself off so only depth bounds gates the draw.
+        // Subobject 21 (`DEPTH_STENCIL1`) with `DepthBoundsTestEnable = true`
+        // and a depth test that always passes and writes nothing, so only
+        // depth bounds gates the draw. (With the depth test off, the draw
+        // outside the bounds passed on the CI runners' adapter, WARP,
+        // which seems to leave the whole depth stage out then.)
         #[repr(C, align(8))]
         struct Sub21(u32, D3D12_DEPTH_STENCIL_DESC1);
         let sub = Sub21(
             21,
             D3D12_DEPTH_STENCIL_DESC1 {
-                DepthEnable: false.into(),
+                DepthEnable: true.into(),
                 DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
                 DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
                 DepthBoundsTestEnable: true.into(),
