@@ -396,10 +396,21 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Natural loop headers whose `LaneExit::Jump` backedges are guarded by
+    /// the loop's own exiting branches instead of branching to `abort_block`
+    /// (`ret void`). Keeping the loop single-exit preserves post-dominance on
+    /// NVIDIA SM 7.0+ (Independent Thread Scheduling) so divergent warps
+    /// reconverge before downstream wave intrinsics and group barriers.
+    guarded_jump_headers: HashSet<usize>,
+    /// Exiting branches `(header, stay_target)` that enforce `LOOP_LIMIT` for
+    /// headers in `guarded_jump_headers`.
+    jump_branch_guards: HashMap<usize, Vec<(usize, usize)>>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// This shader meets the two halves of each console wave on their own.
     half_meet: bool,
+    /// Record per-group half-meet counters into `SLOT_MEET` (`DEFRAG` diagnostics).
+    tally_meets: bool,
     /// First LDS dword of the per-wave meet table, and how many sites fit.
     meet_base: u32,
     meet_cap: u32,
@@ -488,24 +499,241 @@ pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
 /// not post-dominate it, which only some lanes run. Not the branches the wave takes together
 /// ([`Structured::wide`]), nor those on scalar conditions. None with an indirect exit.
 fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
-    control_regions(st, true)
+    control_regions(st, true, true)
 }
 
-/// Blocks every thread of the group reaches: not inside any branch, wave-wide ones included.
-/// A wave-wide branch is uniform for one console wave and not for the other wave of a group.
+/// Blocks every thread of the group reaches in lockstep: not inside any conditional branch
+/// (wave-wide and scalar branches included, since different console waves in a multi-wave
+/// group can take different arms of an `s_cbranch_scc` or `s_cbranch_execz/nz`) and not in
+/// any loop/cycle (where different waves can iterate a different number of times).
 fn every_thread_blocks(st: &Structured) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
-    for (_, region) in control_regions(st, false)? {
+    for (_, region) in control_regions(st, false, false)? {
         for b in (0..n).filter(|&b| region[b]) {
             all[b] = false;
+        }
+    }
+    // Any block belonging to a cycle (reachable from itself via >= 1 edge) may be visited a
+    // different number of times by different waves of the group.
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (b, e) in st.exits.iter().enumerate() {
+        match *e {
+            LaneExit::Jump(t) => succ[b].push(t),
+            LaneExit::Branch { taken, not_taken, .. } => {
+                succ[b].push(taken);
+                succ[b].push(not_taken);
+            }
+            LaneExit::End | LaneExit::Indirect => {}
+        }
+    }
+    for start in 0..n {
+        if !all[start] {
+            continue;
+        }
+        let mut seen = vec![false; n];
+        let mut stack = succ[start].clone();
+        while let Some(u) = stack.pop() {
+            if u == start {
+                all[start] = false;
+                break;
+            }
+            if !seen[u] {
+                seen[u] = true;
+                stack.extend(succ[u].iter().copied());
+            }
         }
     }
     Some(all)
 }
 
-/// Per-lane branch regions. `skip_wide` leaves out branches the wave takes together.
-fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<bool>)>> {
+/// Identifies natural loops with `LaneExit::Jump` backedges whose iteration
+/// limit can be enforced on the loop's own exiting branches instead of
+/// branching from the latch to `abort_block` (`ret void`).
+///
+/// Adding a `ret void` exit edge from a loop latch breaks post-dominance for
+/// everything after the loop: on NVIDIA SM 7.0+ (Independent Thread Scheduling),
+/// a warp that diverges inside the loop may stay split across subsequent
+/// `WaveActive*` intrinsics and `dx.op.barrier` calls, corrupting Wave64-in-Wave32
+/// LDS exchanges (`CS_DepthProcessing`, `ScreenProbesInject`, etc.).
+fn plan_jump_loop_guards(
+    st: &Structured,
+    order: &[usize],
+    rpo: &[usize],
+    headers: &HashSet<usize>,
+) -> (HashSet<usize>, HashMap<usize, Vec<(usize, usize)>>) {
+    let n = st.exits.len();
+    if order.is_empty() || n == 0 {
+        return (HashSet::new(), HashMap::new());
+    }
+    let entry = order[0];
+    let mut st_reach = vec![false; n];
+    let mut stack = Vec::new();
+    if entry < n && rpo.get(entry).copied().unwrap_or(usize::MAX) != usize::MAX {
+        st_reach[entry] = true;
+        stack.push(entry);
+    }
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    while let Some(u) = stack.pop() {
+        let targets: [Option<usize>; 2] = match st.exits[u] {
+            LaneExit::Jump(t) => [Some(t), None],
+            LaneExit::Branch {
+                taken, not_taken, ..
+            } => [Some(taken), Some(not_taken)],
+            LaneExit::End | LaneExit::Indirect => [None, None],
+        };
+        for t in targets.into_iter().flatten() {
+            if t < n && rpo.get(t).copied().unwrap_or(usize::MAX) != usize::MAX {
+                succ[u].push(t);
+                preds[t].push(u);
+                if !st_reach[t] {
+                    st_reach[t] = true;
+                    stack.push(t);
+                }
+            }
+        }
+    }
+    // Exact dominators on the `st.exits` CFG rooted at `entry`.
+    let words = n.div_ceil(64);
+    let mut all_reach = vec![0u64; words];
+    for (u, &r) in st_reach.iter().enumerate() {
+        if r {
+            all_reach[u / 64] |= 1u64 << (u % 64);
+        }
+    }
+    let mut dom: Vec<Vec<u64>> = (0..n)
+        .map(|u| {
+            if u == entry {
+                let mut v = vec![0u64; words];
+                v[u / 64] |= 1u64 << (u % 64);
+                v
+            } else {
+                all_reach.clone()
+            }
+        })
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &u in order {
+            if u == entry || u >= n || !st_reach[u] || preds[u].is_empty() {
+                continue;
+            }
+            let mut next = all_reach.clone();
+            for &p in &preds[u] {
+                for w in 0..words {
+                    next[w] &= dom[p][w];
+                }
+            }
+            next[u / 64] |= 1u64 << (u % 64);
+            if next != dom[u] {
+                dom[u] = next;
+                changed = true;
+            }
+        }
+    }
+    let doms = |h: usize, u: usize| -> bool { (dom[u][h / 64] >> (h % 64)) & 1 != 0 };
+
+    // Group `LaneExit::Jump` backedges by header (deterministic BTreeMap order).
+    let mut jump_latches: std::collections::BTreeMap<usize, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for &b in order {
+        if b < n
+            && let LaneExit::Jump(h) = st.exits[b]
+            && headers.contains(&h)
+            && rpo[h] <= rpo[b]
+        {
+            jump_latches.entry(h).or_default().push(b);
+        }
+    }
+
+    let mut guarded_headers = HashSet::new();
+    let mut branch_guards: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    for (h, latches) in jump_latches {
+        if h >= n || !st_reach[h] || !latches.iter().all(|&b| st_reach[b] && doms(h, b)) {
+            continue;
+        }
+        // Natural loop body of header `h` for its `Jump` backedges.
+        let mut in_loop = vec![false; n];
+        in_loop[h] = true;
+        let mut work = Vec::new();
+        for &b in &latches {
+            if !in_loop[b] {
+                in_loop[b] = true;
+                work.push(b);
+            }
+        }
+        while let Some(u) = work.pop() {
+            for &p in &preds[u] {
+                if !in_loop[p] {
+                    in_loop[p] = true;
+                    work.push(p);
+                }
+            }
+        }
+        // Every node in the loop must be dominated by `h` so `phi(h)` dominates
+        // every exiting branch we guard.
+        if (0..n).any(|u| in_loop[u] && !doms(h, u)) {
+            continue;
+        }
+        let mut exiting: Vec<(usize, usize)> = Vec::new();
+        for u in 0..n {
+            if !in_loop[u] {
+                continue;
+            }
+            if let LaneExit::Branch {
+                taken, not_taken, ..
+            } = st.exits[u]
+                && taken < n
+                && not_taken < n
+            {
+                if taken != h && in_loop[taken] && !in_loop[not_taken] {
+                    exiting.push((u, taken));
+                } else if not_taken != h && in_loop[not_taken] && !in_loop[taken] {
+                    exiting.push((u, not_taken));
+                }
+            }
+        }
+        if exiting.is_empty() {
+            continue;
+        }
+        // Prove termination: with every exiting branch's stay-in-loop edge cut,
+        // no `Jump(h)` latch may remain reachable from `h` inside `in_loop`.
+        let mut seen = vec![false; n];
+        seen[h] = true;
+        let mut dfs = vec![h];
+        while let Some(x) = dfs.pop() {
+            for &v in &succ[x] {
+                if !in_loop[v] || v == h || seen[v] {
+                    continue;
+                }
+                if exiting.iter().any(|&(u, stay)| u == x && stay == v) {
+                    continue;
+                }
+                seen[v] = true;
+                dfs.push(v);
+            }
+        }
+        if latches.iter().any(|&b| seen[b]) {
+            continue;
+        }
+        guarded_headers.insert(h);
+        for (u, stay) in exiting {
+            branch_guards.entry(u).or_default().push((h, stay));
+        }
+    }
+    (guarded_headers, branch_guards)
+}
+
+/// Branch regions. `skip_wide` leaves out branches the wave takes together; `skip_uniform`
+/// leaves out scalar (`Atom::Uniform`) branches, which are uniform within one console wave
+/// but not necessarily across multiple console waves of a thread group.
+fn control_regions(
+    st: &Structured,
+    skip_wide: bool,
+    skip_uniform: bool,
+) -> Option<Vec<(usize, Vec<bool>)>> {
     let n = st.exits.len();
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (b, e) in st.exits.iter().enumerate() {
@@ -547,9 +775,14 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
     for (d, e) in st.exits.iter().enumerate() {
         let LaneExit::Branch { when, .. } = *e else { continue };
         if (skip_wide && st.wide.contains(&d))
-            || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_)))
+            || (skip_uniform
+                && st
+                    .bools
+                    .support(when)
+                    .iter()
+                    .all(|a| matches!(a, Atom::Uniform(_))))
         {
-            continue; // a wave-wide or uniform branch: all lanes go the same way
+            continue; // a wave-wide or uniform branch: all lanes of a console wave go the same way
         }
         // blocks reachable from the lane branch that do not post-dominate it
         let mut seen = vec![false; n];
@@ -1916,52 +2149,77 @@ impl<'a> Lower<'a> {
                 s.wave_size = Some(wave);
             }
         }
-        // Room for one dword pair per console wave per meet, behind the program's LDS.
-        // A site that does not fit is refused rather than declared past the host's 32 KiB.
-        let half_meet = HALF_MEETS.get() && s.wave_size == Some(32);
+        // One monotonic counter pair in LDS per console wave (2 * waves dwords) plus three tally
+        // dwords for per-wave half-meets when explicitly requested via `with_half_meets` (`DEFRAG`).
+        let group = s.threads.map(|t| t.into_iter().product::<u32>()).unwrap_or(0);
+        let tally_meets = HALF_MEETS.get() && s.wave_size == Some(32);
+        let half_meet = tally_meets;
         let (meet_base, meet_cap, meet_waves, meet_tally, wave_all, group_all) = if half_meet {
-            let group = s.threads.map(|t| t.into_iter().product::<u32>()).unwrap_or(0);
             let waves = group.div_ceil(64).max(1);
-            // Three dwords past the table count meetings, wait polls and wait atomics.
-            let spare = HOST_LDS_DWORDS.saturating_sub(s.lds_dwords).saturating_sub(3);
-            let per = 2 * waves;
-            let cap = spare.checked_div(per).unwrap_or(0);
-            let base = s.lds_dwords;
-            s.lds_dwords += cap * per;
-            let tally = s.lds_dwords;
-            s.lds_dwords += 3;
-            (
-                base,
-                cap,
-                waves,
-                tally,
-                all_lane_blocks(x.st).unwrap_or_default(),
-                every_thread_blocks(x.st).unwrap_or_default(),
-            )
+            let pair_dwords = 2 * waves;
+            let tally_dwords = if tally_meets { 3 } else { 0 };
+            let need_dwords = pair_dwords + tally_dwords;
+            if s.lds_dwords + need_dwords <= HOST_LDS_DWORDS {
+                let base = s.lds_dwords;
+                s.lds_dwords += pair_dwords;
+                let tally = s.lds_dwords;
+                s.lds_dwords += tally_dwords;
+                (
+                    base,
+                    u32::MAX,
+                    waves,
+                    tally,
+                    all_lane_blocks(x.st).unwrap_or_default(),
+                    every_thread_blocks(x.st).unwrap_or_default(),
+                )
+            } else {
+                (
+                    0,
+                    0,
+                    waves,
+                    0,
+                    all_lane_blocks(x.st).unwrap_or_default(),
+                    every_thread_blocks(x.st).unwrap_or_default(),
+                )
+            }
         } else {
             (0, 0, 0, 0, Vec::new(), Vec::new())
         };
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        let mut place = vec![usize::MAX; p.blocks.len()];
+        for (n, &b) in order.iter().enumerate() {
+            place[b] = n;
+        }
+        let back = |from: usize, to: usize| {
+            let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
+            at(from) != usize::MAX && at(to) <= at(from)
+        };
+        let loop_headers: HashSet<usize> = order
+            .iter()
+            .copied()
+            .filter(|&b| {
+                p.blocks[b]
+                    .preds
+                    .iter()
+                    .any(|&q| place[q] != usize::MAX && place[b] <= place[q])
+            })
+            .collect();
+        let (guarded_jump_headers, jump_branch_guards) =
+            plan_jump_loop_guards(x.st, &order, &place, &loop_headers);
         // The title's barriers a thread of the group may never reach, which
         // leaves the others waiting on the host: those in blocks some lanes
-        // do not run, and all of them in a program with a loop closed by a
-        // plain jump (a lane still in it at the iteration limit leaves the
-        // program there, `abort_block`).
+        // do not run, and all of them in a program with an unguarded loop
+        // closed by a plain jump (a lane still in it at the iteration limit
+        // leaves the program there, `abort_block`).
         let fence_only: HashSet<usize> = if insts().any(|i| i.name() == "s_barrier") {
-            let order = crate::ir::reverse_postorder(&p.blocks);
-            let mut place = vec![usize::MAX; p.blocks.len()];
-            for (n, &b) in order.iter().enumerate() {
-                place[b] = n;
-            }
-            let back = |from: usize, to: usize| {
-                let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
-                at(from) != usize::MAX && at(to) <= at(from)
-            };
             let cut_short = x
                 .st
                 .exits
                 .iter()
                 .enumerate()
-                .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
+                .any(|(b, e)| {
+                    matches!(*e, LaneExit::Jump(t) if back(b, t) && !guarded_jump_headers.contains(&t))
+                });
             let all = all_lane_blocks(x.st);
             (0..p.blocks.len())
                 .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
@@ -2136,8 +2394,11 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            guarded_jump_headers,
+            jump_branch_guards,
             abort: None,
             half_meet,
+            tally_meets,
             meet_base,
             meet_cap,
             meet_waves,
@@ -2751,7 +3012,9 @@ impl<'a> Lower<'a> {
             // The meet slots start at zero, then the wave counter, both before any thread leaves.
             self.zero_meet_slots();
             let _ = self.wave_base();
-            self.meet_uav = Some(self.s.root_uav_handle(super::shader::SLOT_MEET));
+            if self.tally_meets {
+                self.meet_uav = Some(self.s.root_uav_handle(super::shader::SLOT_MEET));
+            }
         }
         if counted {
             // Before anything else, so that wave counts, reads of the first
@@ -2807,6 +3070,13 @@ impl<'a> Lower<'a> {
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
+        } else if self.half_meet && !order.is_empty() && p.blocks[order[0]].preds.is_empty() {
+            // Keep `self.s.entry` as a dedicated prologue block so lazy entry instructions
+            // (`console_thread`, `exchange_pair`, handles) strictly dominate every block even
+            // if block `order[0]` is later split by a half-meet.
+            let first = self.s.m.new_block();
+            self.s.m.terminate(self.cur, Term::Br(first));
+            self.block[order[0]] = Some(first);
         }
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
@@ -2872,7 +3142,7 @@ impl<'a> Lower<'a> {
         if let Some(what) = self.meet_refuse {
             return Err(Stop::Fail(ShaderError::Unsupported { offset: 0, what }));
         }
-        if self.half_meet {
+        if self.tally_meets {
             MEET_SITES.store(self.meets, std::sync::atomic::Ordering::Relaxed);
             MEET_LDS_READS.store(self.lds_reads, std::sync::atomic::Ordering::Relaxed);
             MEET_LDS_WRITES.store(self.lds_writes, std::sync::atomic::Ordering::Relaxed);
@@ -4633,13 +4903,18 @@ impl<'a> Lower<'a> {
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
 
-    /// Every thread of the group runs the IR block now being lowered.
-    fn reached_by_group(&self) -> bool {
-        self.group_all.get(self.cur_ir).copied().unwrap_or(false)
+    /// Every thread of the group runs `ir_block` in lockstep (no branch or cycle around it).
+    fn reached_by_group_at(&self, ir_block: usize) -> bool {
+        self.group_all.get(ir_block).copied().unwrap_or(false)
     }
 
-    /// Both halves of each console wave run `block` (a wave-wide branch counts; the other
-    /// console wave of the group need not).
+    /// Every thread of the group runs the IR block now being lowered.
+    fn reached_by_group(&self) -> bool {
+        self.reached_by_group_at(self.cur_ir)
+    }
+
+    /// Both halves of each console wave run `block` (a wave-wide or scalar branch counts;
+    /// the other console wave of the group need not).
     fn both_halves(&self, block: usize) -> bool {
         self.wave_all.get(block).copied().unwrap_or(false)
     }
@@ -4647,32 +4922,38 @@ impl<'a> Lower<'a> {
     /// A group barrier when every thread arrives, otherwise a meet of this console wave's two
     /// halves. A meet in a block a half does not run is refused: the wait would not finish.
     fn order_waves(&mut self, block: usize, everyone: bool) -> usize {
+        self.order_waves_at(block, self.cur_ir, everyone)
+    }
+
+    fn order_waves_at(&mut self, block: usize, ir_block: usize, everyone: bool) -> usize {
         // A meet or a group barrier ends a run of reads: the next access orders again.
         self.lds_run = None;
+        let resolved = self.s.m.follow(block);
         let done = if !self.half_meet || everyone {
             #[cfg(test)]
-            self.group_sync_blocks.push(self.cur_ir);
-            self.group_sync(block);
-            block
-        } else if !self.both_halves(self.cur_ir) {
+            self.group_sync_blocks.push(ir_block);
+            self.group_sync(resolved);
+            resolved
+        } else if !self.both_halves(ir_block) {
             if self.meet_refuse.is_none() {
-                need(self.cur_ir);
+                need(ir_block);
                 self.meet_refuse = Some("a half-meet where not every lane runs");
             }
-            block
+            resolved
         } else {
-            self.half_meet_at(block)
+            self.half_meet_at(resolved)
         };
-        if block == self.cur {
+        if block == self.cur || resolved == self.cur {
             self.cur = done;
         }
         self.sync_block = done;
         done
     }
 
-    /// One visit of this console wave, in its own pair of LDS dwords, with its own wait block.
-    /// The first lane of each half publishes the next count; the other half reads that dword
-    /// until the count has reached this visit. A later visit of a loop does not reuse the count.
+    /// Lock-free release-acquire meet of one console wave's two host Wave32 halves using a
+    /// single monotonic counter pair in LDS (`meet_base + wave * 2 + half`). Because neither
+    /// half can enter meet `k + 1` until both have passed meet `k`, `|c0 - c1| <= 1` holds
+    /// across arbitrarily many sites and loops.
     fn half_meet_at(&mut self, block: usize) -> usize {
         if self.meets >= self.meet_cap {
             if self.meet_refuse.is_none() {
@@ -4680,7 +4961,9 @@ impl<'a> Lower<'a> {
             }
             return block;
         }
-        let site = self.meets;
+        let block = self.s.m.follow(block);
+        let saved_term = self.s.m.take_term(block);
+        let saved_cur = self.cur;
         self.meets += 1;
         #[cfg(test)]
         {
@@ -4693,25 +4976,31 @@ impl<'a> Lower<'a> {
         let half = self.s.m.bin(block, Bin::LShr, in_wave, five);
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(block, Bin::LShr, thread, six);
-        let per = self.s.m.i32(2 * self.meet_waves);
-        let site_v = self.s.m.i32(site);
-        let wave_pair = self.s.m.bin(block, Bin::Mul, site_v, per);
         let two = self.s.m.i32(2);
         let base = self.s.m.i32(self.meet_base);
-        let at_wave = self.s.m.bin(block, Bin::Add, base, wave_pair);
         let wave_off = self.s.m.bin(block, Bin::Mul, wave, two);
-        let at_wave = self.s.m.bin(block, Bin::Add, at_wave, wave_off);
+        let at_wave = self.s.m.bin(block, Bin::Add, base, wave_off);
         let index = self.s.m.bin(block, Bin::Add, at_wave, half);
-        let one = self.s.m.i32(1);
-        let flipped = self.s.m.bin(block, Bin::Xor, half, one);
+        let one_const = self.s.m.i32(1);
+        let flipped = self.s.m.bin(block, Bin::Xor, half, one_const);
         let other = self.s.m.bin(block, Bin::Add, at_wave, flipped);
         let thirty1 = self.s.m.i32(31);
         let lane_in_half = self.s.m.bin(block, Bin::And, in_wave, thirty1);
         let zero = self.s.m.i32(0);
         let first = self.s.m.cmp(block, pred::EQ, lane_in_half, zero);
-        // Publish on this half's dword, then wait on the other half's. One lane of the
-        // half does each: the other lanes take that lane's value. A plain load waits,
-        // so the publisher is the only writer of its dword.
+        // Release: ensure all 32 lanes of this host warp have completed prior LDS stores and
+        // made them visible in CTA shared memory before lane 0 increments its monotonic counter.
+        let i32t = self.s.t.i32;
+        let void = self.s.t.void;
+        let lds_fence = self.s.m.i32(8); // MEMORY_TYPE_GROUP_SHARED without group sync
+        self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[lds_fence]);
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let tr = self.s.m.bool(true);
+        let ballot = self.s.op(block, "waveActiveBallot", Attr::NoUnwind, four, 116, &[tr]);
+        let ballot_lo = self.s.m.extract(block, ballot, 0);
+        // Lane 0 is active when `first` is true, so `ballot_lo & 1 == 1`, keeping the warp-sync
+        // ballot live so ITS GPUs (Volta/Ampere/Ada/Blackwell) converge all 32 lanes before publish.
+        let one = self.s.m.bin(block, Bin::And, ballot_lo, one_const);
         let (yes, no, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(block, Term::CondBr(first, yes, no));
         let lds = self.s.lds();
@@ -4719,12 +5008,11 @@ impl<'a> Lower<'a> {
         let old_yes = self.s.m.atomic(yes, Rmw::Add, mine, one);
         self.s.m.terminate(yes, Term::Br(join));
         self.s.m.terminate(no, Term::Br(join));
-        let i32t = self.s.t.i32;
         let old = self.s.m.phi(join, i32t);
         self.s.m.set_phi(old, vec![(old_yes, yes), (zero, no)]);
         let shared = self.s.op(join, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
         self.s.flags |= flags::WAVE_OPS;
-        let generation = self.s.m.bin(join, Bin::Add, shared, one);
+        let generation = self.s.m.bin(join, Bin::Add, shared, one_const);
         let (wait, done) = (self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(join, Term::Br(wait));
         let polls = self.s.m.phi(wait, i32t);
@@ -4738,19 +5026,34 @@ impl<'a> Lower<'a> {
         self.s.m.set_phi(seen_lane, vec![(seen_yes, lyes), (zero, lno)]);
         let seen = self.s.op(ljoin, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[seen_lane]);
         let ready = self.s.m.cmp(ljoin, pred::IUGE, seen, generation);
-        let polled = self.s.m.bin(ljoin, Bin::Add, polls, one);
+        let polled = self.s.m.bin(ljoin, Bin::Add, polls, one_const);
         self.s.m.terminate(ljoin, Term::CondBr(ready, done, wait));
         let start = self.s.m.i32(0);
         self.s.m.set_phi(polls, vec![(start, join), (polled, ljoin)]);
-        self.cur = done;
-        let who = self.tally_lane(done);
-        let guarded = self.begin_guarded(Some(who));
-        let here = self.cur;
-        self.lds_tally(here, 0, one);
-        self.lds_tally(here, 1, polled);
-        self.end_guarded(guarded, &[]);
-        let after = self.cur;
-        // The rest of this instruction was aimed at the block the meet closed.
+        // Acquire: prevent subsequent LDS reads from being hoisted above the wait loop.
+        self.s.op(done, "barrier", Attr::NoDuplicate, void, 80, &[lds_fence]);
+        let after = if self.meet_uav.is_some() {
+            self.cur = done;
+            let who = self.tally_lane(done);
+            let guarded = self.begin_guarded(Some(who));
+            let here = self.cur;
+            self.lds_tally(here, 0, one_const);
+            self.lds_tally(here, 1, polled);
+            self.end_guarded(guarded, &[]);
+            self.cur
+        } else {
+            done
+        };
+        if let Some(t) = saved_term {
+            self.s.m.terminate(after, t);
+            for tail in &mut self.tail {
+                if *tail == Some(block) {
+                    *tail = Some(after);
+                }
+            }
+        }
+        self.cur = if saved_cur == block { after } else { saved_cur };
+        // Any later instruction aimed at `block` belongs in `after`.
         self.s.m.continues(block, after);
         after
     }
@@ -4802,29 +5105,51 @@ impl<'a> Lower<'a> {
         self.end_guarded(guarded, &[]);
     }
 
-    /// Zeroes the meet table. Every thread runs it, then one group barrier, before any meet.
+    /// Zeroes the per-wave meet counters (and optional tally dwords) before any meet.
     fn zero_meet_slots(&mut self) {
         if self.meet_cap == 0 {
             return;
         }
-        let n = self.meet_cap * 2 * self.meet_waves.max(1) + 3;
+        let n = 2 * self.meet_waves.max(1) + if self.tally_meets { 3 } else { 0 };
+        let group = self
+            .s
+            .threads
+            .map(|t| t.into_iter().product::<u32>())
+            .unwrap_or(0);
         let entry = self.s.entry;
-        let (head, done) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(entry, Term::Br(head));
-        let i = self.s.m.phi(head, self.s.t.i32);
-        let base = self.s.m.i32(self.meet_base);
-        let idx = self.s.m.bin(head, Bin::Add, base, i);
+        let i32t = self.s.t.i32;
         let lds = self.s.lds();
-        let ptr = self.s.m.element(head, lds, idx);
+        let base = self.s.m.i32(self.meet_base);
         let zero = self.s.m.i32(0);
-        self.s.m.store(head, ptr, zero);
-        let one = self.s.m.i32(1);
-        let next = self.s.m.bin(head, Bin::Add, i, one);
         let last = self.s.m.i32(n);
-        let more = self.s.m.cmp(head, pred::IULT, next, last);
-        self.s.m.terminate(head, Term::CondBr(more, head, done));
-        let start = self.s.m.i32(0);
-        self.s.m.set_phi(i, vec![(start, entry), (next, head)]);
+        let done = if group >= n {
+            // Fast path: every real threadgroup has `group >= n` (e.g. 256 threads vs 8 dwords),
+            // so the first `n` threads zero one dword each in O(1) with no loop.
+            let flat = self
+                .s
+                .op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            let in_range = self.s.m.cmp(entry, pred::IULT, flat, last);
+            let (yes, done) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(entry, Term::CondBr(in_range, yes, done));
+            let idx = self.s.m.bin(yes, Bin::Add, base, flat);
+            let ptr = self.s.m.element(yes, lds, idx);
+            self.s.m.store(yes, ptr, zero);
+            self.s.m.terminate(yes, Term::Br(done));
+            done
+        } else {
+            let (head, done) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(entry, Term::Br(head));
+            let i = self.s.m.phi(head, i32t);
+            let idx = self.s.m.bin(head, Bin::Add, base, i);
+            let ptr = self.s.m.element(head, lds, idx);
+            self.s.m.store(head, ptr, zero);
+            let one = self.s.m.i32(1);
+            let next = self.s.m.bin(head, Bin::Add, i, one);
+            let more = self.s.m.cmp(head, pred::IULT, next, last);
+            self.s.m.terminate(head, Term::CondBr(more, head, done));
+            self.s.m.set_phi(i, vec![(zero, entry), (next, head)]);
+            done
+        };
         self.group_sync(done);
         self.s.entry = done;
     }
@@ -4870,7 +5195,9 @@ impl<'a> Lower<'a> {
         let lds = self.s.lds();
         let ptr = self.s.m.element(at, lds, index);
         self.s.m.store(at, ptr, mine);
-        let at = self.order_waves(at, self.reached_by_group());
+        let ir_block = barrier_block.unwrap_or(self.cur_ir);
+        let everyone = self.reached_by_group_at(ir_block);
+        let at = self.order_waves_at(at, ir_block, everyone);
         let one = self.s.m.i32(1);
         let k1 = self.s.m.bin(at, Bin::Add, pair, one);
         let p0 = self.s.m.element(at, lds, pair);
@@ -4878,7 +5205,7 @@ impl<'a> Lower<'a> {
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
         // the slots are written again only after every thread read them
-        let _at = self.order_waves(at, self.reached_by_group());
+        let _at = self.order_waves_at(at, ir_block, everyone);
         Ok((lo, hi))
     }
 
@@ -6064,7 +6391,7 @@ impl<'a> Lower<'a> {
                 if !waits {
                     mode &= !1;
                 }
-                if waits && self.half_meet && !self.reached_by_group() {
+                if waits && self.tally_meets && !self.reached_by_group() {
                     if self.writes_uavs {
                         self.memory_fence();
                     }
@@ -13294,9 +13621,14 @@ impl<'a> Lower<'a> {
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
-                let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
-                Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                if self.guarded_jump_headers.contains(&t) {
+                    let _ = self.increment_iteration(t);
+                    Term::Br(self.block[t].expect("reachable"))
+                } else {
+                    let ok = self.count_iteration(t, pred::IULT);
+                    let abort = self.abort_block();
+                    Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                }
             }
             LaneExit::Jump(t) => {
                 self.enter_loop(b, t, self.cur);
@@ -13331,7 +13663,7 @@ impl<'a> Lower<'a> {
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
-                let cond = if back(self, taken) {
+                let mut cond = if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
                 } else if back(self, not_taken) {
@@ -13340,6 +13672,17 @@ impl<'a> Lower<'a> {
                 } else {
                     cond
                 };
+                if let Some(guards) = self.jump_branch_guards.get(&b).cloned() {
+                    for (header, stay_target) in guards {
+                        if taken == stay_target {
+                            let ok = self.check_iteration(header, pred::IULT);
+                            cond = self.s.m.bin(self.cur, Bin::And, cond, ok);
+                        } else if not_taken == stay_target {
+                            let stop = self.check_iteration(header, pred::IUGE);
+                            cond = self.s.m.bin(self.cur, Bin::Or, cond, stop);
+                        }
+                    }
+                }
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
                 let (t, f) = (self.edge(b, taken), self.edge(b, not_taken));
@@ -13382,16 +13725,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// A back edge to header `to` (a back edge keeps its block, no
-    /// critical-edge block): the count goes up; the result compares it with
-    /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
-    fn count_iteration(&mut self, to: usize, p: u8) -> V {
-        let c = self.cur;
-        let (phi, _) = self.counters[&to];
-        let one = self.s.m.i32(1);
-        let next = self.s.m.bin(c, Bin::Add, phi, one);
-        self.s.m.tag(phi, Tag::Counter);
-        self.s.m.tag(next, Tag::Counter);
+    fn loop_limit_value(&self) -> u32 {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
@@ -13403,18 +13737,50 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
+        match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,
             named => named,
-        };
-        let limit = self.s.m.i32(limit);
+        }
+    }
+
+    /// Increments the iteration counter for header `to` along a backedge from
+    /// `self.cur` without branching out of the loop.
+    fn increment_iteration(&mut self, to: usize) -> V {
+        let c = self.cur;
+        let (phi, _) = self.counters[&to];
+        let one = self.s.m.i32(1);
+        let next = self.s.m.bin(c, Bin::Add, phi, one);
+        self.s.m.tag(phi, Tag::Counter);
+        self.s.m.tag(next, Tag::Counter);
         self.counters
             .get_mut(&to)
             .expect("header")
             .1
             .push((next, c));
+        next
+    }
+
+    /// Compares header `to`'s current iteration counter against [`LOOP_LIMIT`]
+    /// at an exiting branch inside `to`'s natural loop (without incrementing).
+    fn check_iteration(&mut self, to: usize, p: u8) -> V {
+        let c = self.cur;
+        let (phi, _) = self.counters[&to];
+        self.s.m.tag(phi, Tag::Counter);
+        let limit = self.s.m.i32(self.loop_limit_value());
+        let over = self.s.m.cmp(c, p, phi, limit);
+        self.s.m.tag(over, Tag::Counter);
+        over
+    }
+
+    /// A back edge to header `to` (a back edge keeps its block, no
+    /// critical-edge block): the count goes up; the result compares it with
+    /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
+    fn count_iteration(&mut self, to: usize, p: u8) -> V {
+        let c = self.cur;
+        let next = self.increment_iteration(to);
+        let limit = self.s.m.i32(self.loop_limit_value());
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
         over

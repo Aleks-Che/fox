@@ -412,7 +412,7 @@ impl Module {
         }
     }
 
-    fn follow(&self, mut block: usize) -> usize {
+    pub fn follow(&self, mut block: usize) -> usize {
         for _ in 0..64 {
             match self.redirect.get(&block) {
                 Some(&next) if next != block => block = next,
@@ -420,6 +420,12 @@ impl Module {
             }
         }
         block
+    }
+
+    /// Takes (and clears) the terminator of `block` (following redirects).
+    pub fn take_term(&mut self, block: usize) -> Option<Term> {
+        let block = self.follow(block);
+        self.blocks[block].term.take()
     }
 
     /// Instructions aimed at `from` after this belong in `to` (a meet closed `from`).
@@ -524,6 +530,7 @@ impl Module {
         self.insts[i as usize].op = Op::Phi(incoming);
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
+        let block = self.follow(block);
         self.blocks[block].term = Some(t);
     }
 
@@ -846,9 +853,12 @@ impl Module {
         for (n, &b) in layout.iter().enumerate() {
             pos[b] = n as u64;
         }
-        // Branch targets and phi blocks through folded latches.
+        // Branch targets and phi blocks through folded latches (and split blocks).
         let target = |t: usize| fold[t].map_or(pos[t], |(_, h)| pos[h]);
-        let from = |b: usize| fold[b].map_or(pos[b], |(p, _)| pos[p]);
+        let from = |b: usize| {
+            let b = self.follow(b);
+            fold[b].map_or(pos[b], |(p, _)| pos[p])
+        };
 
         // Instruction value ids, in layout order.
         let base = funcs + self.consts.len() as u32;

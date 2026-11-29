@@ -61,10 +61,13 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
-    /// It is left out: it animates or draws hair strands ([`hair_strands`]),
-    /// or serves rays that do not run ([`idle_without_rays`]).
+    /// It is left out: it animates or draws hair strands ([`hair_strands`]).
     #[cfg(windows)]
     hair: bool,
+    /// Tells the screen probes which rays to trace ([`is_activate_rays`]);
+    /// skipped unless `VICTORY_RAYS=1` or the BVH builder is running.
+    #[cfg(windows)]
+    activate_rays: bool,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
@@ -104,16 +107,17 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
-/// Whether a container's program only makes sense with the title's rays,
-/// which do not run (`VICTORY_RAYS` has them run, and it with them): the
-/// program that tells the screen probes which rays to trace.
-/// shortcut: left out. The AMD driver never ended its pipeline until the
-/// clean-up passes shortened it; once it ran, with no rays behind it, the
-/// whole picture lost light, shadows and reflections.
+/// Whether a container's program is `CS_ScreenProbes_ActivateRays`, which
+/// tells the screen probes which rays to trace. It only makes sense when rays
+/// actually run (`VICTORY_RAYS=1` or `VICTORY_BVH_BUILDER=1` once all builder
+/// pipelines are ready).
+/// shortcut: left out without rays. The AMD driver never ended its pipeline
+/// until the clean-up passes shortened it; once it ran, with no rays behind it,
+/// the whole picture lost light, shadows and reflections.
 #[cfg(windows)]
-fn idle_without_rays(container: &[u8]) -> bool {
+fn is_activate_rays(container: &[u8]) -> bool {
     const NAME: &[u8] = b"CS_ScreenProbes_ActivateRays";
-    !victory_shader::emit::rays() && container.windows(NAME.len()).any(|w| w == NAME)
+    container.windows(NAME.len()).any(|w| w == NAME)
 }
 
 /// Whether a container's program is one of those that animate and draw hair
@@ -176,7 +180,9 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
                 #[cfg(windows)]
-                hair: hair_strands(bytes) || idle_without_rays(bytes),
+                hair: hair_strands(bytes),
+                #[cfg(windows)]
+                activate_rays: is_activate_rays(bytes),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
@@ -409,7 +415,7 @@ pub(crate) fn builder_runs() -> bool {
     }
     let to_queue: Vec<Arc<make::Pending>> = {
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
-        if b.off == b.pipelines.len() || crate::frame::current() < b.rests {
+        if b.pipelines.is_empty() || b.off == b.pipelines.len() || crate::frame::current() < b.rests {
             return false;
         }
         if b.whole {
@@ -602,7 +608,11 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
     });
     p.shaders
         .iter()
-        .find(|shader| shader.hair || !hashes.is_empty() && hashes.contains(&shader.hash))
+        .find(|shader| {
+            shader.hair
+                || (shader.activate_rays && !victory_shader::emit::rays() && !builder_runs())
+                || (!hashes.is_empty() && hashes.contains(&shader.hash))
+        })
         .map(|shader| shader.hash.as_str())
 }
 
@@ -1038,5 +1048,13 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn activate_rays_detected_by_container_name() {
+        assert!(is_activate_rays(b"..CS_ScreenProbes_ActivateRays_d60186e6_Wrapped.."));
+        assert!(!is_activate_rays(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."));
+        assert!(!builder_runs());
     }
 }

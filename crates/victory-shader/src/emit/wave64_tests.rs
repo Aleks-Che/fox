@@ -977,3 +977,274 @@ fn a_parked_pair_another_save_or_restore_shares_stays_two_scalars() {
         assert!(!instructions(&p, "s_mov_b32").is_empty(), "{name}");
     }
 }
+
+/// A 256-thread (4 console Wave64s = 8 host Wave32s) compute shader where waves 0 and 2
+/// enter a per-wave scalar branch (`s_cbranch_scc1`) containing a 64-lane wave reduction
+/// (`exchange_halves`) while waves 1 and 3 skip it. Without per-wave half-meets, the
+/// emitted group barrier inside the scalar branch desyncs the 4 waves across the CTA.
+#[test]
+fn multi_wave_scalar_branch_uses_half_meets_and_runs_on_gpu() {
+    let mut branch_body = vec![
+        0x360C_00BF, // v_and_b32 v6, 63, v0
+        0x2C0C_0C81, // v_lshrrev_b32 v6, 1, v6
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0x340E_0B06, // v_lshlrev_b32 v7, v6, v5
+    ];
+    branch_body.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    branch_body.push(0x7E04_0207); // v_mov_b32 v2, s7
+
+    let mut words = vec![
+        0x7E04_02FF,
+        0x0000_1234, // v_mov_b32 v2, 0x1234
+        0x2C02_0086, // v_lshrrev_b32 v1, 6, v0 (wave_id = 0..3)
+        0x7E0C_0501, // v_readfirstlane_b32 s6, v1
+        0x8707_8106, // s_and_b32 s7, s6, 1 (sets SCC = wave_id & 1)
+        0xBF85_0000 | branch_body.len() as u32, // s_cbranch_scc1 past branch_body
+    ];
+    words.extend_from_slice(&branch_body);
+    words.extend_from_slice(&[
+        0x3406_0082, // v_lshlrev_b32 v3, 2, v0
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 2 << 8 | 3, // buffer_store_dword v2, v3, s[8:11], 0 offen
+    ]);
+
+    let native = native_of(&words, true, 256);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource");
+    let io = io::raise(&p, &native).expect("io");
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let low = lower::with_half_meets(|| {
+        lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+    })
+    .expect("lower 256-thread multi-wave shader");
+    lower::TEST_HOST_WAVE.set(was);
+
+    assert_eq!(low.wave_size, Some(32));
+    assert!(low.half_meets >= 2, "expected lock-free half-meets inside per-wave branch, got {}", low.half_meets);
+    let branch_block = p
+        .blocks
+        .iter()
+        .position(|b| b.insts.iter().any(|i| i.name() == "s_cbranch_scc1"))
+        .expect("scalar branch block");
+    // The taken body block must not have any group_sync barrier.
+    let body_block = branch_block + 1;
+    assert!(
+        !low.group_sync_blocks.contains(&body_block),
+        "group_sync landed inside divergent per-wave scalar branch block {body_block}"
+    );
+
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: low.dxil,
+        user_data: low.user_data,
+        samplers: low.samplers,
+        static_samplers: Vec::new(),
+        root_cbvs: low.root_cbvs,
+        root_srvs: low.root_srvs,
+        root_uavs: low.root_uavs,
+        root_indexed_views: res.root_indexed_views,
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let (_root, _pso) = host.compute_pipeline(&shader).expect("create PSO");
+}
+
+/// Reproduces `CS_DepthProcessing`'s exact pattern on RTX 5090:
+/// a divergent loop with a rotated unconditional backedge (`LaneExit::Jump(header)`)
+/// followed by `waveActiveBit` + `waveActiveBallot` + `v_readlane_b32(..., 32)` sharing `@lds`.
+#[test]
+fn divergent_jump_backedge_loop_before_wave64_exchange_on_gpu() {
+    // s0 = split_lane, s1 = iters_a (for lane < s0), s2 = iters_b (for lane >= s0), s3 = iters_w1 (for lane >= 32)
+    // s20 = TGID_X (copied from s5 before s5 is zeroed for s_load_dwordx4 s[8:11], s[4:5], 0).
+    let mut words = vec![
+        0xBE94_0305, // s_mov_b32 s20, s5 (save TGID_X)
+        0xBE95_0300, // s_mov_b32 s21, s0 (save split_lane because Loop 1 clobbers s[0:1]!)
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+        125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
+        // v3 = s1, v4 = s2, v1 = (v0 < s0) ? v3 : v4
+        0x7E06_0201, // v_mov_b32 v3, s1
+        0x7E08_0202, // v_mov_b32 v4, s2
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0  (s0 > v0 => v0 < s0)
+        0x0202_0704, // v_cndmask_b32 v1, v4, v3, vcc  (vcc ? v3 : v4)
+        // If v0 >= 32, override v1 = s3
+        0x7E06_0203, // v_mov_b32 v3, s3
+        0x7D86_00A0, // v_cmp_le_u32 vcc, 32, v0  (32 <= v0 => v0 >= 32)
+        0x0202_0701, // v_cndmask_b32 v1, v1, v3, vcc  (vcc ? v3 : v1)
+        0x7E04_0280, // v_mov_b32 v2, 0   (iter counter)
+        0x7E0A_02FF, 0x42F6_0000, // v_mov_b32 v5, 123.0f (0x42f60000)
+        0xBE90_047E, // s_mov_b64 s[16:17], exec
+        0xBE92_047E, // s_mov_b64 s[18:19], exec
+        0xBF82_0005, // s_branch header (+5 dwords: skips latch)
+        // latch (5 dwords, falls through unconditionally to header -> LaneExit::Jump(header)):
+        0x87FE_1200, // s_and_b64 exec, s[0:1], s[18:19]
+        0x4A04_0481, // v_add_nc_u32 v2, 1, v2
+        // Data-dependent UAV load so NVIDIA cannot eliminate Loop 1:
+        // buffer_load_dword v8, v2, s[8:11], 0 offen -> v8
+        0xE030_1000, 0x8002_0802, // buffer_load_dword v8, v2, s[8:11], 0 offen
+        0x3A0A_1105, // v_xor_b32 v5, v5, v8
+        // header:
+        0x7D82_0302, // v_cmp_lt_u32 vcc, v2, v1   (v2 < v1 -> stay in loop)
+        0x8980_C16A, // s_xor_b64 s[0:1], vcc, -1  (done lanes)
+        0xBE80_2400, // s_and_saveexec_b64 s[0:1], s[0:1] (exec = done; s[0:1] = prev exec)
+        0x8A92_7E12, // s_andn2_b64 s[18:19], s[18:19], exec (remaining &= ~done)
+        0xBF85_FFF6, // s_cbranch_scc1 latch (-10 dwords)
+        // exit of Loop 1:
+        0xBEFE_0410, // s_mov_b64 exec, s[16:17]
+        // Divergent if + inner loop (mirrors CS_DepthProcessing %288 -> %563 / %291 -> %348 -> %555 -> %562 -> %564):
+        // if (v0 >= s21) { for (v3 = 0; v3 < v1; ++v3) { v5 = (v5 ^ v3) + 1; } }
+        0x7D86_0015, // v_cmp_le_u32 vcc, s21, v0   (s21 <= v0 => v0 >= s21)
+        0xBE8E_246A, // s_and_saveexec_b64 s[14:15], vcc
+        0xBF88_0007, // s_cbranch_execz after_if (+7 dwords)
+        // inner_entry (1 dw):
+        0x7E06_0280, // v_mov_b32 v3, 0
+        // inner_loop (6 dwords):
+        0x4A06_0681, // v_add_nc_u32 v3, 1, v3
+        0x3A0A_0705, // v_xor_b32 v5, v5, v3
+        0x4A0A_0A81, // v_add_nc_u32 v5, 1, v5
+        0x7D82_0303, // v_cmp_lt_u32 vcc, v3, v1
+        0x87FE_6A7E, // s_and_b64 exec, exec, vcc
+        0xBF89_FFFA, // s_cbranch_execnz inner_loop (-6 dwords)
+        // after_if:
+        0xBEFE_040E, // s_mov_b64 exec, s[14:15]
+        // Keep v5 live in v9 for output, and compute v5 = 0x42f60000 + v0 for readlane 32!
+        0x7E12_0305, // v_mov_b32 v9, v5
+        0x4A0A_00FF, 0x42F6_0000, // v_add_nc_u32 v5, 0x42f60000, v0
+        // 1) WaveActiveBit OR of (1 << (v0 & 15)) -> s7 (expect 0xffff)
+        0x360C_008F, // v_and_b32 v6, 15, v0
+        0x7E0E_0281, // v_mov_b32 v7, 1
+        0x340E_0F06, // v_lshlrev_b32 v7, v6, v7
+    ];
+    words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    words.extend_from_slice(&[
+        // 2) Ballot: all lanes except 24 -> low word 0xfeffffff, popcount 63
+        0xD4C5_0000, 0x0002_0098, // v_cmp_ne_u32 s[0:1], 24, v0
+        0xBE8C_1000, // s_bcnt1_i32_b64 s12, s[0:1]
+        // 3) Readlane 32 of v5 (0x42f60020) -> s13
+        0xD760_000D, 0x0001_4105, // v_readlane_b32 s13, v5, 32
+        // Lane 0 writes [s7, s12, s13, v9] at byte offset TGID_X * 16 (s20 << 4)
+        0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0
+        0x7E06_0207, // v_mov_b32 v3, s7
+        0x7E08_020C, // v_mov_b32 v4, s12
+        0x7E0A_020D, // v_mov_b32 v5, s13
+        0x7E0C_0309, // v_mov_b32 v6, v9
+        0x8F14_8414, // s_lshl_b32 s20, s20, 4
+        0x7E0E_0214, // v_mov_b32 v7, s20
+        // buffer_store_dwordx4 v[3:6], v7, s[8:11], 0 offen
+        0xE078_1000, 0x8002_0307,
+        S_ENDPGM,
+    ]);
+    let nat = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: (5 << 1) | (1 << 7), // 5 user SGPRs (s0..s4) + TGID_X_EN (s5)
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&nat.code, nat.wave64, nat.vgprs).expect("ir::build");
+    let shader = lowered(&nat, &p, &HashSet::new()).expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let (root, pso) = host.compute_pipeline(&shader).expect("create PSO");
+    let groups = 2048u32;
+    let cases = [
+        ("w0_split_1_50_w1_50", [16u32, 1, 50, 50]),
+        ("w0_split_1_50_w1_1", [16, 1, 50, 1]),
+        ("w0_50_w1_1", [32, 50, 50, 1]),
+        ("w0_1_w1_50", [32, 1, 1, 50]),
+        ("w0_split_0_200_w1_0", [16, 0, 200, 0]),
+        ("w0_split_0_200_w1_200", [16, 0, 200, 200]),
+        ("w0_no_loop1_div_only_if", [16, 10, 10, 10]),
+        ("w0_only_loop1_div_no_if", [0, 1, 50, 50]),
+        ("w0_split_over_loop_limit", [16, 1, 5000, 5000]),
+    ];
+    let mut total_bad = 0u32;
+    for (name, params) in cases {
+        let mut ud = vec![0u32; shader.user_data_dwords().max(4) as usize];
+        ud[0..4].copy_from_slice(&params);
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(groups * 4)],
+                    samplers: &[],
+                    groups: [groups, 1, 1],
+                },
+            )
+            .expect("dispatch");
+        let mut bad = 0u32;
+        for g in 0..groups as usize {
+            let (or_v, bcnt, rl32) = (out[0][g * 4], out[0][g * 4 + 1], out[0][g * 4 + 2]);
+            if or_v != 0xffff || bcnt != 63 || rl32 != 0x42f6_0020 {
+                if bad < 5 {
+                    eprintln!(
+                        "CASE {name} grp {g}: MISMATCH! or={or_v:#010x} (exp 0xffff), bcnt={bcnt} (exp 63), rl32={rl32:#010x} (exp 0x42f60020)"
+                    );
+                }
+                bad += 1;
+            }
+        }
+        eprintln!("CASE {name}: bad={bad}/{groups}");
+        total_bad += bad;
+    }
+    assert_eq!(total_bad, 0, "LDS/barrier desync: {total_bad} corrupted groups!");
+}

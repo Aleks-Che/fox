@@ -3977,8 +3977,11 @@ impl State {
                         host.slot_tabled(title + k);
                     }
                 }
-                let read_view = |handle, kind, view: &View| {
-                    readable(list, kind, view);
+                let mut aliased = false;
+                let mut read_view = |handle, kind, view: &View| {
+                    if readable(list, kind, view) {
+                        aliased = true;
+                    }
                     // Another stage may be the first reader of this texture
                     // in the shared snapshot. Mirror its title slot just as
                     // when this stage makes a snapshot of its own.
@@ -4009,7 +4012,7 @@ impl State {
                 }
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
-                if once && let Some(known) = self.fresh_tables.get_mut(&key) {
+                if once && !aliased && let Some(known) = self.fresh_tables.get_mut(&key) {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
                     let epoch = list.epoch();
@@ -4077,10 +4080,10 @@ impl State {
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             let _ = crate::residency::take_staging_deferred();
                             TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
+                            let aliased = readable(list, kind, &view);
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                            if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
+                            if kind == ResourceType::Srv && !aliased && !crate::residency::take_staging_deferred() {
                                 listed.ready = (list.epoch(), tested.0, depth);
                             }
                         }
@@ -4897,7 +4900,7 @@ impl RecordHash {
     }
 }
 
-fn readable(list: &HostList, kind: ResourceType, view: &View) {
+fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -4967,6 +4970,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                     );
                 }
             }
+            aliased
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
@@ -4977,8 +4981,13 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
             }
+            // A texture already in UNORDERED_ACCESS (for instance restored there
+            // after `texture::alias`) does not change state here, yet a later
+            // aliased SRV read in this list must copy its fresh texels.
+            list.changed_something();
+            false
         }
-        _ => {}
+        _ => false,
     }
 }
 
