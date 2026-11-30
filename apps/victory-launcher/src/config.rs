@@ -662,6 +662,17 @@ impl LauncherConfig {
         env.insert("VICTORY_QUEUE_BATCH".into(), "1".into());
         env.insert("VICTORY_DSTORAGE_PRIORITY".into(), "-1".into());
 
+        // Package K (recording & submit CPU walls): canonical placed views
+        // (stops ViewShapes lock contention & memory leak), persistent buffer
+        // descriptor cache across command lists, thread-local non-fresh table
+        // & thin-list state coalescing, and parallel upload/snapshot overlap.
+        env.insert("VICTORY_PLACED_NORMAL".into(), "1".into());
+        env.insert("VICTORY_LIST_VIEWS_KEEP".into(), "1".into());
+        env.insert("VICTORY_TABLE_SAME".into(), "1".into());
+        env.insert("VICTORY_THIN_COALESCE".into(), "1".into());
+        env.insert("VICTORY_SEND_BESIDE".into(), "1".into());
+        env.insert("VICTORY_SNAP_BESIDE".into(), "1".into());
+
         // Toggleable Package F switches
         env.insert(
             "VICTORY_WC_NO_BACK".into(),
@@ -1122,6 +1133,12 @@ mod tests {
         assert_eq!(def_env.get("VICTORY_TEXTURE_GUARD").map(String::as_str), Some("1"));
         assert_eq!(def_env.get("VICTORY_QUEUE_BATCH").map(String::as_str), Some("1"));
         assert_eq!(def_env.get("VICTORY_DSTORAGE_PRIORITY").map(String::as_str), Some("-1"));
+        assert_eq!(def_env.get("VICTORY_PLACED_NORMAL").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_LIST_VIEWS_KEEP").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_TABLE_SAME").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_THIN_COALESCE").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_SEND_BESIDE").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_SNAP_BESIDE").map(String::as_str), Some("1"));
         assert_eq!(def_env.get("VICTORY_UPLOAD_QUEUE").map(String::as_str), Some("0"));
         assert_eq!(def_env.get("VICTORY_CARD_AWAKE").map(String::as_str), Some("0"));
         assert_eq!(def_env.get("VICTORY_FRONT_SIFT").map(String::as_str), Some("1"));

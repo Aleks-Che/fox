@@ -579,7 +579,7 @@ impl AppState {
                     defaults.streamline_dir = cur_sl;
                 }
                 self.apply_config(&defaults);
-                self.refresh_status(Some("Настройки сброшены к оптимальным параметрам Пакетов F–J."));
+                self.refresh_status(Some("Настройки сброшены к оптимальным параметрам Пакетов F–K."));
             }
             ID_BTN_CHECK_DLSS => {
                 let cfg = self.read_config();
@@ -865,8 +865,8 @@ pub fn run() {
     let air_labels: Vec<&str> = AMBIENT_AIR_PRESETS.iter().map(|(_, l)| *l).collect();
     combo_add(combo_ambient_air, &air_labels);
 
-    // Group 4: Package F–J optimizations & diagnostics
-    create_ctrl(hwnd, inst, "BUTTON", "Оптимизации (Пакеты F–J) и логирование", 0, BS_GROUPBOX as u32, 12, 454, 740, 210, 0, font_bold, dpi);
+    // Group 4: Package F–K optimizations & diagnostics
+    create_ctrl(hwnd, inst, "BUTTON", "Оптимизации (Пакеты F–K) и логирование", 0, BS_GROUPBOX as u32, 12, 454, 740, 210, 0, font_bold, dpi);
     let check_wcnoback = create_ctrl(hwnd, inst, "BUTTON", "WC No-Back (>=1 МБ на GPU)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 24, 478, 208, 22, ID_WCNOBACK_CHECK, font_normal, dpi);
     let check_earlydepth = create_ctrl(hwnd, inst, "BUTTON", "Early Depth-Stencil", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 240, 478, 154, 22, ID_EARLYDEPTH_CHECK, font_normal, dpi);
     let check_thin = create_ctrl(hwnd, inst, "BUTTON", "Асинхр. списки (THIN=1)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 402, 478, 180, 22, ID_THIN_CHECK, font_normal, dpi);

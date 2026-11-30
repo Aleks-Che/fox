@@ -3613,25 +3613,47 @@ impl HostHeap {
                 *views = Some(ListViews::new()?);
             }
             let views = views.as_mut()?;
+            let keep_buffers = list_views_keep();
+            let epoch = BUFFER_VIEW_EPOCH.load(std::sync::atomic::Ordering::Acquire);
             if views.recording != recording {
                 views.recording = recording;
                 views.made.clear();
+                if !keep_buffers
+                    || (batch.srcs.is_empty()
+                        && 2 * views.buf_made.len() as u32 >= ListViews::BUFFER_SLOTS * 3 / 4)
+                {
+                    views.buf_made.clear();
+                    views.buf_epoch = epoch;
+                }
+            }
+            let buf_stale = keep_buffers && views.buf_epoch != epoch;
+            if buf_stale {
+                if batch.srcs.is_empty() {
+                    views.buf_made.clear();
+                    views.buf_epoch = epoch;
+                } else {
+                    // Earlier slots of this same table already reference `views.slot(...)` in `batch.srcs`;
+                    // fall back to `make_at_into` for remaining slots until `flush_table_batch` drains `batch`.
+                    return None;
+                }
             }
             let twins = self.twins.get(index as usize).is_some();
-            let emit = |made: &ListView, views: &ListViews| -> (Listed, Option<View>) {
+            let emit = |made: &ListView, slot_at: u32, step: usize, start: usize| -> (Listed, Option<View>) {
                 #[cfg(feature = "diagnostics")]
                 if let Some(written) = self.written.get(index as usize) {
                     written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
                 }
                 batch.dsts.push(self.cpu(index));
-                batch.srcs.push(views.slot(made.at));
+                batch.srcs.push(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + slot_at as usize * step });
                 if made.twin && twins {
                     #[cfg(feature = "diagnostics")]
                     if let Some(written) = self.written.get((self.raw + index) as usize) {
                         written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
                     }
                     batch.dsts.push(self.cpu(self.raw + index));
-                    batch.srcs.push(views.slot(made.at + 1));
+                    batch.srcs.push(D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: start + (slot_at + 1) as usize * step,
+                    });
                     self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
                 } else {
                     self.clear_twin(index);
@@ -3644,15 +3666,39 @@ impl HostHeap {
                 let view = need_view(made.listed).then(|| made.view.clone());
                 (made.listed, view)
             };
+            let (step, start) = (views.step, views.start);
+            if keep_buffers
+                && let Some(made) = views.buf_made.get_mut(&words)
+            {
+                if made.listed_recording != recording {
+                    made.listed.ready = (0, 0, false);
+                    made.listed.tabled = None;
+                    made.listed_recording = recording;
+                }
+                return Some(emit(made, made.at, step, start));
+            }
             if let Some(made) = views.made.get(&words) {
-                return Some(emit(made, views));
+                return Some(emit(made, made.at, step, start));
             }
             let view = super::view_at(words[1], words[2])?;
-            let at = 2 * views.made.len() as u32;
             // (A constant buffer's bytes are copied for each draw.)
-            if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+            if matches!(view, View::Constant(..)) {
                 return None;
             }
+            let persist = keep_buffers && is_buffer_view(&view);
+            let at = if persist {
+                let at = 2 * views.buf_made.len() as u32;
+                if at >= ListViews::BUFFER_SLOTS {
+                    return None;
+                }
+                at
+            } else {
+                let off = 2 * views.made.len() as u32;
+                if off >= ListViews::SLOTS - ListViews::BUFFER_SLOTS {
+                    return None;
+                }
+                ListViews::BUFFER_SLOTS + off
+            };
             let twin = twinned(&view);
             let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
             let stride_word = view_stride_word(&view);
@@ -3671,9 +3717,14 @@ impl HostHeap {
                 address,
                 kept,
                 listed,
+                listed_recording: recording,
             };
-            let result = emit(&entry, views);
-            views.made.insert(words, entry);
+            let result = emit(&entry, at, step, start);
+            if persist {
+                views.buf_made.insert(words, entry);
+            } else {
+                views.made.insert(words, entry);
+            }
             Some(result)
         })
     }
@@ -7097,28 +7148,58 @@ struct ListView {
     address: u64,
     kept: Kept,
     listed: Listed,
+    /// Recording in which `listed.ready` and `listed.tabled` were last noted.
+    listed_recording: u64,
 }
 
-/// The descriptors a thread made for one recording of a list, by the record
-/// they were made from, in a heap the card does not see.
+/// Bumped whenever buffer shadows or descriptor table entries may be created,
+/// replaced, or freed, invalidating cross-recording cached buffer descriptors
+/// in [`ListViews::buf_made`].
+static BUFFER_VIEW_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn bump_buffer_view_epoch() {
+    BUFFER_VIEW_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+fn is_buffer_view(view: &View) -> bool {
+    match view {
+        View::Placed(_, resource, _) => resource[0] == 1,
+        View::Shader(r, _) | View::Unordered(r, _, _) => {
+            crate::resource::buffer_bytes(*r as crate::object::This).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Whether compiled CPU buffer descriptors in [`ListViews`] persist across
+/// recordings on the same worker thread until [`BUFFER_VIEW_EPOCH`] advances
+/// (`VICTORY_LIST_VIEWS_KEEP=0` clears on every recording, as before).
+fn list_views_keep() -> bool {
+    crate::toggled!("VICTORY_LIST_VIEWS_KEEP")
+}
+
+/// The descriptors a thread made for recording lists, by the record
+/// they were made from, in a CPU-only heap the card does not see.
 ///
-/// The title's culling and lighting dispatches each bind a table of their own
-/// that differs in one constant buffer, and the same thirty views beside it:
-/// each was found, checked, made and brought up to date anew for every
-/// dispatch, some 2,500 indirect dispatches in the one recording job the
-/// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
-/// view once, as it makes a table once (`crate::draw::State::tables`), and
-/// copies its descriptor.
+/// Slots `[0..BUFFER_SLOTS)` hold persistent buffer-view + raw-twin pairs kept
+/// across recordings until [`BUFFER_VIEW_EPOCH`] bumps (eliminating ~25,000
+/// redundant `CreateShaderResourceView` + raw-twin creations per frame across
+/// ~208 command lists). Slots `[BUFFER_SLOTS..SLOTS)` hold texture and other
+/// views cleared on every recording change so texture mip upgrades and
+/// evictions are always observed immediately.
 struct ListViews {
     recording: u64,
+    buf_epoch: u64,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
+    buf_made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl ListViews {
-    const SLOTS: u32 = 8192;
+    const BUFFER_SLOTS: u32 = 12288;
+    const SLOTS: u32 = 16384;
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -7134,7 +7215,15 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews {
+                recording: 0,
+                buf_epoch: BUFFER_VIEW_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+                heap,
+                step,
+                start,
+                buf_made: Default::default(),
+                made: Default::default(),
+            })
         }
     }
 
@@ -7154,17 +7243,28 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.view.clone())
+        views
+            .buf_made
+            .get(&words)
+            .filter(|m| m.listed_recording == recording)
+            .or_else(|| views.made.get(&words))
+            .map(|m| m.view.clone())
     })
 }
 
 /// Notes what is known of the record `words` in `recording`.
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     LIST_VIEWS.with(|views| {
-        if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
-            && let Some(made) = views.made.get_mut(&words)
-        {
-            made.listed = listed;
+        if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording) {
+            if let Some(made) = views
+                .buf_made
+                .get_mut(&words)
+                .filter(|m| m.listed_recording == recording)
+            {
+                made.listed = listed;
+            } else if let Some(made) = views.made.get_mut(&words) {
+                made.listed = listed;
+            }
         }
     });
 }

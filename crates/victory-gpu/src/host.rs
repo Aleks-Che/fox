@@ -477,6 +477,9 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
+    // Release any stale COM references cached across recordings in worker
+    // threads' `ListViews` buffer caches before idle shadow reclamation runs.
+    crate::descriptor::host::bump_buffer_view_epoch();
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();

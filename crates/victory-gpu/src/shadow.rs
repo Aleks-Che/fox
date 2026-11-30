@@ -1658,7 +1658,7 @@ fn spin(there: impl Fn() -> bool) {
 }
 
 /// How many threads are kept for [`wide`]: three eighths of logical processors,
-/// clamped to 2..=8 (`VICTORY_WIDE_THREADS=<n>`, 1..=32 overrides).
+/// clamped to 2..=12 (`VICTORY_WIDE_THREADS=<n>`, 1..=32 overrides).
 fn wide_threads() -> usize {
     static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
@@ -1666,7 +1666,7 @@ fn wide_threads() -> usize {
         tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
         Some(n)
     });
-    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 12))
 }
 
 fn workers() -> &'static Workers {
@@ -3417,6 +3417,7 @@ pub(crate) fn let_go_idle() {
         idle.into_iter().filter_map(|key| map.remove(&key)).collect()
     };
     if !gone.is_empty() {
+        crate::descriptor::host::bump_buffer_view_epoch();
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
         crate::host::trail(|| {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
@@ -5620,6 +5621,7 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
             shadow: None,
         },
     );
+    crate::descriptor::host::bump_buffer_view_epoch();
     // A buffer made again at the same place and address: its old copy may
     // still be named by lists and descriptors, as one the title released.
     if let Some(shadow) = before.and_then(|e| e.shadow) {
@@ -5629,7 +5631,9 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    if buffers().remove(&(start, resource)).is_some() {
+        crate::descriptor::host::bump_buffer_view_epoch();
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -5670,6 +5674,9 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         }
     }
     let n = gone.len() as u64;
+    if n > 0 {
+        crate::descriptor::host::bump_buffer_view_epoch();
+    }
     for shadow in gone {
         crate::host::retire(shadow);
     }
@@ -6212,11 +6219,15 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         return Some(shadow.clone());
     }
     if map.len() >= MANY {
+        let before = map.len();
         // Held by the map alone (no list), its buffer by the copy alone (no
         // slot shows it), and not asked for lately.
         map.retain(|_, (shadow, used)| {
             Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1 || *used + LATELY > now
         });
+        if map.len() < before {
+            crate::descriptor::host::bump_buffer_view_epoch();
+        }
     }
     // A view's alignment copy is read and written just as a title buffer
     // is. Keeping it in shared memory bypassed the card policy even when

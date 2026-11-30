@@ -4370,7 +4370,9 @@ impl State {
             TESTED_DEPTH.set((depth_before.0, false));
         }
         if let Some(view) = host.mirror(index, handle, true) {
+            let _ = crate::residency::take_staging_deferred();
             readable(list, u.kind, &view);
+            let deferred = crate::residency::take_staging_deferred();
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -4382,16 +4384,18 @@ impl State {
                 if depth_before.1 {
                     TESTED_DEPTH.set((depth_before.0, true));
                 }
-                let epoch = list.epoch();
-                SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
-                    if *at != epoch {
-                        *at = epoch;
-                        seen.clear();
-                    }
-                    if seen.len() < 256 {
-                        seen.push((key, depth));
-                    }
-                });
+                if !deferred {
+                    let epoch = list.epoch();
+                    SAME_ENTRIES.with_borrow_mut(|(at, seen)| {
+                        if *at != epoch {
+                            *at = epoch;
+                            seen.clear();
+                        }
+                        if seen.len() < 256 {
+                            seen.push((key, depth));
+                        }
+                    });
+                }
             }
         } else if key.is_some() {
             TESTED_DEPTH.set(depth_before);
@@ -5754,10 +5758,9 @@ thread_local! {
 
 /// Whether an entry of a table not made afresh, read again in a list for the
 /// same reader with nothing changed in the list since, is left as it is
-/// (`VICTORY_TABLE_SAME=1`).
+/// (`VICTORY_TABLE_SAME=0`: off; on by default).
 fn table_same() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_TABLE_SAME"))
+    crate::toggled!("VICTORY_TABLE_SAME")
 }
 
 /// A hash of records' words: 64 bits, two multiplications a record. (The

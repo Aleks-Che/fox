@@ -132,6 +132,15 @@ rem DirectStorage worker priority, batched descriptor copies/COM retirement, and
 rem O(1) watch/card_steps lookups.
 if not defined VICTORY_QUEUE_BATCH set "VICTORY_QUEUE_BATCH=1"
 if not defined VICTORY_DSTORAGE_PRIORITY set "VICTORY_DSTORAGE_PRIORITY=-1"
+rem Package K (recording & submit CPU walls): canonical placed views, persistent
+rem cross-list buffer view cache, non-fresh table & thin-list coalescing, scaled
+rem thin/wide worker pools, and parallel upload/snapshot overlap.
+if not defined VICTORY_PLACED_NORMAL set "VICTORY_PLACED_NORMAL=1"
+if not defined VICTORY_LIST_VIEWS_KEEP set "VICTORY_LIST_VIEWS_KEEP=1"
+if not defined VICTORY_TABLE_SAME set "VICTORY_TABLE_SAME=1"
+if not defined VICTORY_THIN_COALESCE set "VICTORY_THIN_COALESCE=1"
+if not defined VICTORY_SEND_BESIDE set "VICTORY_SEND_BESIDE=1"
+if not defined VICTORY_SNAP_BESIDE set "VICTORY_SNAP_BESIDE=1"
 rem Keep GTA VI's 30 s hang watchdog alive during cold pipeline compilation.
 if not defined VICTORY_POKE set "VICTORY_POKE=b99f876b74d4a77f@71b6330:1"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
