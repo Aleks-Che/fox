@@ -34,6 +34,9 @@ pub(crate) struct Shadow {
     landing: std::sync::atomic::AtomicBool,
     /// The bytes of `buffer`, once asked.
     width: std::sync::OnceLock<u64>,
+    /// Whether `buffer` allows unordered access (`D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`):
+    /// 0 unknown, 1 no, 2 yes.
+    uav_allowed: AtomicU8,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
@@ -3548,6 +3551,31 @@ impl Shadow {
         *self.width.get_or_init(|| unsafe { self.buffer.GetDesc() }.Width)
     }
 
+    /// The GPU virtual address of the host buffer's first byte
+    /// (`buffer.GetGPUVirtualAddress()`), without a COM call.
+    #[inline]
+    pub(crate) fn base_gpu(&self) -> u64 {
+        self.gpu.saturating_sub(self.place.as_ref().map_or(0, |p| p.1))
+    }
+
+    /// Whether the host buffer was created with
+    /// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`, cached after first check.
+    #[inline]
+    pub(crate) fn uav_allowed(&self) -> bool {
+        match self.uav_allowed.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                // SAFETY: a live buffer.
+                let allowed = unsafe { self.buffer.GetDesc() }.Flags.0
+                    & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0
+                    != 0;
+                self.uav_allowed.store(if allowed { 2 } else { 1 }, Ordering::Relaxed);
+                allowed
+            }
+        }
+    }
+
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -3556,6 +3584,7 @@ impl Shadow {
             landings: Mutex::default(),
             landing: Default::default(),
             width: Default::default(),
+            uav_allowed: AtomicU8::new(0),
             buffer,
             data,
             gpu,
@@ -4631,8 +4660,8 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 1 << 20;
-        const PART: usize = 256 << 10;
+        const LONG: usize = 512 << 10;
+        const PART: usize = 128 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {
@@ -4755,6 +4784,8 @@ impl Shadow {
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
+            let mut local_runs: Vec<(usize, usize)> = Vec::new();
+            let (mut s_cmp, mut s_same, mut s_up, mut s_runs) = (0u64, 0u64, 0u64, 0u64);
             let mut at = from;
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
@@ -4767,22 +4798,42 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let runs = if whole { vec![(0, n)] } else { word_runs(at, held, title) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
+                    let r_from = at - start + a;
+                    let r_to = r_from + len;
+                    match local_runs.last_mut() {
+                        Some((_, prev_to)) if *prev_to == r_from => *prev_to = r_to,
+                        _ => local_runs.push((r_from, r_to)),
+                    }
+                    s_up += len as u64;
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
-                SEND[0].fetch_add(n as u64, Ordering::Relaxed);
+                s_cmp += n as u64;
                 if runs.is_empty() {
-                    SEND[1].fetch_add(n as u64, Ordering::Relaxed);
+                    s_same += n as u64;
                 }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                s_runs += runs.len() as u64;
                 at += n;
+            }
+            if !local_runs.is_empty() {
+                self.card_changed_runs(local_runs.into_iter());
+            }
+            if s_cmp != 0 {
+                SEND[0].fetch_add(s_cmp, Ordering::Relaxed);
+            }
+            if s_same != 0 {
+                SEND[1].fetch_add(s_same, Ordering::Relaxed);
+            }
+            if s_up != 0 {
+                SEND[2].fetch_add(s_up, Ordering::Relaxed);
+            }
+            if s_runs != 0 {
+                SEND[3].fetch_add(s_runs, Ordering::Relaxed);
             }
         });
         to - from
@@ -5551,7 +5602,7 @@ static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::Rw
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     // What threads remember of it ([`FOUND`]) is of before.
-    BUFFERS_CHANGED.fetch_add(1, Ordering::SeqCst);
+    BUFFERS_CHANGED.fetch_add(1, Ordering::AcqRel);
     map
 }
 
@@ -5585,16 +5636,16 @@ fn found_at(address: u64, len: u64) -> usize {
 
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let changed = BUFFERS_CHANGED.load(Ordering::Acquire);
     let shadow = FOUND.with(|f| {
         let f = f.borrow();
         let (a, n, at, shadow) = f.get(found_at(address, len))?;
         ((*a, *n, *at) == (address, len, changed)).then(|| shadow.upgrade()).flatten()
     })?;
-    // Whoever takes the map to let a copy go that nobody holds finds it held
-    // now, or had counted before: then it is not handed out.
-    std::sync::atomic::fence(Ordering::SeqCst);
-    (BUFFERS_CHANGED.load(Ordering::SeqCst) == changed).then_some(shadow)
+    // `Weak::upgrade()` above performs an atomic RMW (`lock cmpxchg` on x86-64),
+    // ordering the upgrade ahead of this second `Acquire` check without an
+    // explicit `mfence` on every lookup.
+    (BUFFERS_CHANGED.load(Ordering::Acquire) == changed).then_some(shadow)
 }
 
 /// Remembers an answer given while `changed` was the count.
@@ -5744,7 +5795,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some((_, Entry { shadow: Some(shadow), .. })) => {
                 if quick {
                     // (Nobody changes the map while this lock is held.)
-                    remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
+                    remember(address, len, BUFFERS_CHANGED.load(Ordering::Acquire), shadow);
                 }
                 return Some(shadow.clone());
             }

@@ -318,7 +318,7 @@ pub(crate) const BAKE_PIXEL_SHADERS: [&str; 7] = [
 /// permutation (`vertex 089d6271be6650ef` fullscreen-triangle ped baker and
 /// `mesh d4111a6e6ea49d91` decoration projection mesh), catching pixel-shader
 /// permutations beyond `BAKE_PIXEL_SHADERS`.
-const BAKE_GEOMETRY_SHADERS: [&str; 2] = ["089d6271be6650ef", "d4111a6e6ea49d91"];
+pub(crate) const BAKE_GEOMETRY_SHADERS: [&str; 2] = ["089d6271be6650ef", "d4111a6e6ea49d91"];
 
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
@@ -594,6 +594,10 @@ pub(crate) struct State {
     host_vb_epoch: u64,
     /// Epoch at which `self.index` was bound on the host list (0: unbound/dirty).
     host_ib_epoch: u64,
+    /// List epoch and depth target state at which `self.targets` and `self.depth`
+    /// were last verified in `RENDER_TARGET` / depth state by `prepare_for_pipeline`.
+    host_targets_ready_epoch: u64,
+    host_depth_ready_state: u32,
     /// Root descriptors / descriptor tables currently bound per bind point
     /// (0 = graphics, 1 = compute), indexed by root parameter `< 32`:
     /// `host_root_kind` is 0 = unset, 1 = CBV, 2 = SRV, 3 = UAV, 4 = Table.
@@ -1515,6 +1519,8 @@ impl State {
             return;
         }
         self.host_targets = Some(now);
+        self.host_targets_ready_epoch = 0;
+        self.host_depth_ready_state = 0;
         let mut rtvs = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
         for (dst, (texture, desc)) in rtvs[..view_len].iter_mut().zip(&views[..view_len]) {
             *dst = host.rtv(*texture, desc.as_ref());
@@ -1616,6 +1622,8 @@ impl State {
         self.host_vb_mask = 0;
         self.host_vb_epoch = 0;
         self.host_ib_epoch = 0;
+        self.host_targets_ready_epoch = 0;
+        self.host_depth_ready_state = 0;
         self.root_views.clear();
         self.root_view_epoch = 0;
         if self.topology_set {
@@ -1705,11 +1713,8 @@ impl State {
             // (`root_uav`, `root_srv_table`).
             // shortcut: found again here, not taken from the list's slot.
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    ((s.gpu(address) - base) & 15) as u32
-                }),
+                Some(&Root::View(address)) => crate::shadow::find(address, 1)
+                    .map_or(0, |s| ((s.gpu(address) - s.base_gpu()) & 15) as u32),
                 _ => 0,
             };
         }
@@ -1969,18 +1974,8 @@ impl State {
             self.host_ib_epoch = epoch;
         }
         const RENDER_TARGET: u32 = 0x4;
-        for &t in &self.targets {
-            crate::list::ensure_state(list, t as This, RENDER_TARGET);
-        }
-        if self.depth != 0 {
-            // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
-            // A view that writes neither plane keeps the texture readable:
-            // the depth read state, together with the shader read states
-            // if this draw's shaders read the same texture (the write state
-            // put it out of the state those views need, and a move to it
-            // and back for every such draw).
-            let state = if self.depth_state == DEPTH_READ {
+        let depth_state = if self.depth != 0 {
+            if self.depth_state == DEPTH_READ {
                 let (tested, read) = TESTED_DEPTH.get();
                 if read && tested == self.depth {
                     DEPTH_READ | SHADER_RESOURCE
@@ -1989,8 +1984,25 @@ impl State {
                 }
             } else {
                 DEPTH_WRITE
-            };
-            crate::list::ensure_state(list, self.depth as This, state);
+            }
+        } else {
+            0
+        };
+        let target_epoch = list.epoch();
+        if !cache
+            || self.host_targets_ready_epoch != target_epoch
+            || self.host_depth_ready_state != depth_state
+        {
+            for &t in &self.targets {
+                crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            }
+            if self.depth != 0 {
+                // A depth texture shaders also write: what they wrote, first.
+                list.twin_use(self.depth as This, false, true);
+                crate::list::ensure_state(list, self.depth as This, depth_state);
+            }
+            self.host_targets_ready_epoch = list.epoch();
+            self.host_depth_ready_state = depth_state;
         }
         true
     }
@@ -2304,7 +2316,6 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> bool {
-        const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let limit = *LIMIT.get_or_init(|| {
             std::env::var("VICTORY_ROOT_UAV_MB")
@@ -2314,9 +2325,7 @@ impl State {
         });
         let find = |a: u64| {
             let s = crate::shadow::find(a, 1)?;
-            // SAFETY: a live buffer.
-            let flags = unsafe { s.buffer.GetDesc() }.Flags;
-            if flags.0 & UNORDERED == 0 {
+            if !s.uav_allowed() {
                 once!("a root UAV of a buffer whose host copy shaders cannot write");
                 return None;
             }
@@ -2337,8 +2346,7 @@ impl State {
             };
             ready(a, &s);
             // From the 16 bytes below: the shader adds the rest.
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+            let base = s.base_gpu();
             let gpu = base + ((s.gpu(a) - base) & !15);
             self.set_root_uav(&list.list, compute, param, gpu);
             return true;
@@ -2364,8 +2372,7 @@ impl State {
                 };
                 self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                    let base = s.base_gpu();
                     let offset = s.gpu(*a) - base;
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
@@ -2434,8 +2441,7 @@ impl State {
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
                     Some((a, s)) => {
-                        // SAFETY: a live buffer.
-                        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                        let base = s.base_gpu();
                         let offset = s.gpu(*a) - base;
                         if biased {
                             // From the 16 bytes below; the shader adds the
@@ -2699,10 +2705,7 @@ impl State {
     /// (`>= 512x512`) so unseen NPC/head/clothing shader permutations never
     /// bake `neutral()` or `null` stand-ins into permanent ped textures.
     fn is_bake_draw(&self, p: &HostPipeline) -> bool {
-        if p.stages.iter().any(|s| {
-            let h = s.shader.hash.as_str();
-            BAKE_PIXEL_SHADERS.contains(&h) || BAKE_GEOMETRY_SHADERS.contains(&h)
-        }) {
+        if p.is_bake_shader {
             return true;
         }
         self.depth == 0

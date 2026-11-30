@@ -2152,9 +2152,103 @@ impl HostHeap {
     /// A plain point sampler at slot `index`, for sampler slots without a
     /// view.
     fn null_sampler(&self, index: u32) {
+        if let (Some(nulls), Some(host)) = (null_descriptors(), host()) {
+            #[cfg(feature = "diagnostics")]
+            if let Some(written) = self.written.get(index as usize) {
+                written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+            // SAFETY: destination is a live sampler-heap slot; source is our static CPU-only null sampler.
+            unsafe {
+                host.device.CopyDescriptorsSimple(
+                    1,
+                    self.cpu(index),
+                    nulls.sampler,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                );
+            }
+            return;
+        }
         null_sampler(self.at(index));
         self.put(index);
     }
+}
+
+/// Pre-created CPU-only null descriptors copied directly into shader-visible
+/// heaps with a single `CopyDescriptorsSimple` (or batched `CopyDescriptors`)
+/// instead of calling `CreateShaderResourceView(None, ...)` + copy every time.
+struct NullDescriptors {
+    view: D3D12_CPU_DESCRIPTOR_HANDLE,
+    buffer: D3D12_CPU_DESCRIPTOR_HANDLE,
+    sampler: D3D12_CPU_DESCRIPTOR_HANDLE,
+    _view_heap: ID3D12DescriptorHeap,
+    _sampler_heap: ID3D12DescriptorHeap,
+}
+
+// SAFETY: CPU-only heaps written once during `OnceLock` initialization and
+// read concurrently via `CopyDescriptors*` thereafter.
+unsafe impl Send for NullDescriptors {}
+// SAFETY: as above.
+unsafe impl Sync for NullDescriptors {}
+
+fn null_descriptors() -> Option<&'static NullDescriptors> {
+    static NULLS: std::sync::OnceLock<Option<NullDescriptors>> = std::sync::OnceLock::new();
+    NULLS
+        .get_or_init(|| {
+            let host = host()?;
+            // SAFETY: plain CPU-only descriptor heap creation and one-time initialization.
+            unsafe {
+                let view_heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 2,
+                        ..Default::default()
+                    })
+                    .ok()?;
+                let sampler_heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                        NumDescriptors: 1,
+                        ..Default::default()
+                    })
+                    .ok()?;
+                let step = host
+                    .device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                    as usize;
+                let view = view_heap.GetCPUDescriptorHandleForHeapStart();
+                let buffer = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: view.ptr + step };
+                let sampler = sampler_heap.GetCPUDescriptorHandleForHeapStart();
+                null_view(view);
+                null_buffer_view(buffer);
+                null_sampler(sampler);
+                Some(NullDescriptors {
+                    view,
+                    buffer,
+                    sampler,
+                    _view_heap: view_heap,
+                    _sampler_heap: sampler_heap,
+                })
+            }
+        })
+        .as_ref()
+}
+
+fn copy_null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    if let (Some(nulls), Some(host)) = (null_descriptors(), host()) {
+        // SAFETY: destination is a live view-heap slot; source is our static CPU-only null buffer view.
+        unsafe {
+            host.device.CopyDescriptorsSimple(
+                1,
+                at,
+                nulls.buffer,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+        return;
+    }
+    null_buffer_view(at);
 }
 
 /// A plain point sampler at `at`.
@@ -3555,12 +3649,16 @@ impl HostHeap {
     }
 
     fn make_at_inner(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
-        let kept = make_twinned(view, self.at(index), self.twin(index));
+        let can_reuse = staged(self.sampler, 0).is_some();
+        let (kept, twin_same) = match make_twinned_ex(view, self.at(index), self.twin(index), can_reuse) {
+            Some((k, s)) => (Some(k), s),
+            None => (None, false),
+        };
         if kept.is_none() {
             null_for(view, self.at(index));
         }
         self.put(index);
-        self.twin_made(index, kept.is_some() && twinned(view));
+        self.twin_made_from(index, kept.is_some() && twinned(view), twin_same);
         self.write_stride(
             index,
             if kept.is_some() {
@@ -3650,13 +3748,14 @@ impl HostHeap {
                     if let Some(written) = self.written.get((self.raw + index) as usize) {
                         written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
                     }
+                    let twin_slot = if made.twin_same { slot_at } else { slot_at + 1 };
                     batch.dsts.push(self.cpu(self.raw + index));
                     batch.srcs.push(D3D12_CPU_DESCRIPTOR_HANDLE {
-                        ptr: start + (slot_at + 1) as usize * step,
+                        ptr: start + twin_slot as usize * step,
                     });
                     self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
                 } else {
-                    self.clear_twin(index);
+                    self.clear_twin_into(index, batch);
                 }
                 self.write_stride(index, made.stride_word);
                 self.write_address(index, made.address);
@@ -3700,7 +3799,8 @@ impl HostHeap {
                 ListViews::BUFFER_SLOTS + off
             };
             let twin = twinned(&view);
-            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+            let (kept, twin_same) =
+                make_twinned_ex(&view, views.slot(at), twin.then(|| views.slot(at + 1)), true)?;
             let stride_word = view_stride_word(&view);
             let address = view_address(&view).unwrap_or(0);
             let listed = Listed {
@@ -3713,6 +3813,7 @@ impl HostHeap {
                 view,
                 at,
                 twin,
+                twin_same,
                 stride_word,
                 address,
                 kept,
@@ -3775,9 +3876,26 @@ impl HostHeap {
         }
     }
 
-    /// As [`HostHeap::make_null`], deferring any replaced COM resource
-    /// retirement into `batch`.
+    /// As [`HostHeap::make_null`], batching descriptor copies and COM resource
+    /// retirements into `batch`.
     pub(crate) fn make_null_into(&self, index: u32, batch: &mut TableBatch) {
+        if !self.sampler
+            && let Some(nulls) = null_descriptors()
+        {
+            #[cfg(feature = "diagnostics")]
+            if let Some(written) = self.written.get(index as usize) {
+                written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+            }
+            batch.dsts.push(self.cpu(index));
+            batch.srcs.push(nulls.view);
+            self.write_stride(index, 0);
+            self.write_address(index, 0);
+            self.clear_twin_into(index, batch);
+            if let Some(old) = self.replace_kept(index, None) {
+                batch.retired.push(old);
+            }
+            return;
+        }
         if let Some(old) = self.make_null_inner(index) {
             batch.retired.push(old);
         }
@@ -3787,8 +3905,24 @@ impl HostHeap {
         if self.sampler {
             self.null_sampler(index);
         } else {
-            null_view(self.at(index));
-            self.put(index);
+            if let (Some(nulls), Some(host)) = (null_descriptors(), host()) {
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get(index as usize) {
+                    written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+                // SAFETY: destination is a live view-heap slot; source is our static CPU-only null view.
+                unsafe {
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        self.cpu(index),
+                        nulls.view,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            } else {
+                null_view(self.at(index));
+                self.put(index);
+            }
             self.write_stride(index, 0);
             self.write_address(index, 0);
         }
@@ -3801,14 +3935,22 @@ impl HostHeap {
         (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
     }
 
-    /// The raw twin of slot `index` was made by this thread ([`make_twinned`]),
+    /// The raw twin of slot `index` was made by this thread ([`make_twinned_ex`]),
     /// or is a null view if it was not.
     fn twin_made(&self, index: u32, made: bool) {
+        self.twin_made_from(index, made, false);
+    }
+
+    /// As [`HostHeap::twin_made`]; when `same` is true, copies the twin from
+    /// staging slot 0 (identical to the main descriptor) instead of slot 1.
+    fn twin_made_from(&self, index: u32, made: bool, same: bool) {
         if !made {
             return self.clear_twin(index);
         }
         if let Some(shown) = self.twins.get(index as usize) {
-            self.put_twin(index);
+            if self.twin(index).is_some() {
+                self.copy_to(self.raw + index, u32::from(!same));
+            }
             shown.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -3818,8 +3960,43 @@ impl HostHeap {
         if let Some(made) = self.twins.get(index as usize)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
-            null_buffer_view(self.at(self.raw + index));
-            self.put(self.raw + index);
+            if let (Some(nulls), Some(host)) = (null_descriptors(), host()) {
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get((self.raw + index) as usize) {
+                    written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+                // SAFETY: destination is a live view-heap slot; source is our static CPU-only null buffer view.
+                unsafe {
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        self.cpu(self.raw + index),
+                        nulls.buffer,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            } else {
+                null_buffer_view(self.at(self.raw + index));
+                self.put(self.raw + index);
+            }
+        }
+    }
+
+    /// As [`HostHeap::clear_twin`], appending the copy into `batch` when possible.
+    fn clear_twin_into(&self, index: u32, batch: &mut TableBatch) {
+        if let Some(made) = self.twins.get(index as usize)
+            && made.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            if let Some(nulls) = null_descriptors() {
+                #[cfg(feature = "diagnostics")]
+                if let Some(written) = self.written.get((self.raw + index) as usize) {
+                    written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+                }
+                batch.dsts.push(self.cpu(self.raw + index));
+                batch.srcs.push(nulls.buffer);
+            } else {
+                null_buffer_view(self.at(self.raw + index));
+                self.put(self.raw + index);
+            }
         }
     }
 
@@ -4157,13 +4334,6 @@ impl HostHeap {
         self.copy_to(index, 0);
     }
 
-    /// The raw twin this thread made last goes to that of slot `index`.
-    fn put_twin(&self, index: u32) {
-        if self.twin(index).is_some() {
-            self.copy_to(self.raw + index, 1);
-        }
-    }
-
     fn copy_to(&self, to: u32, which: u32) {
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
@@ -4395,10 +4565,14 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
-                None
+            let can_reuse = staged(self.sampler, 0).is_some();
+            let (kept, twin_same) = if later {
+                (None, false)
             } else {
-                make_twinned(&view, self.at(index), self.twin(index))
+                match make_twinned_ex(&view, self.at(index), self.twin(index), can_reuse) {
+                    Some((k, s)) => (Some(k), s),
+                    None => (None, false),
+                }
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
@@ -4406,7 +4580,7 @@ impl HostHeap {
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
-            self.twin_made(index, kept.is_some() && twinned(&view));
+            self.twin_made_from(index, kept.is_some() && twinned(&view), twin_same);
             self.keep(index, kept.flatten());
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
@@ -4861,7 +5035,8 @@ fn buffer_srv(
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-) -> Option<Kept> {
+    can_reuse_at: bool,
+) -> Option<(Kept, bool)> {
     let mut shadow = crate::shadow::find(address, len)?;
     let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
@@ -4930,31 +5105,43 @@ fn buffer_srv(
         host.device
             .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
     };
+    let mut twin_same = false;
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
-        if let Some((first, count, by)) = window {
-            desc.Format = DXGI_FORMAT_R32_TYPELESS;
-            desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
-                FirstElement: first,
-                NumElements: count,
-                StructureByteStride: 0,
-                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-            };
-            // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
-                host.device
-                    .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
-            };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
+        if let Some((t_first, t_count, by)) = window {
+            if can_reuse_at
+                && by == 0
+                && raw
+                && desc.Format == DXGI_FORMAT_R32_TYPELESS
+                && t_first == first
+                && t_count == count
+            {
+                // `at` already holds the identical raw SRV descriptor.
+                twin_same = true;
+            } else {
+                desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
+                    FirstElement: t_first,
+                    NumElements: t_count,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                };
+                // SAFETY: a live buffer and a slot of our heap.
+                unsafe {
+                    host.device
+                        .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
+                };
+                let start = shadow.base_gpu() + t_first * 4;
+                if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, t_count.saturating_mul(4), by)) {
+                    TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    copy_null_buffer_view(twin);
+                }
             }
         } else {
-            null_buffer_view(twin);
+            copy_null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    Some((Some(shadow.buffer.clone()), twin_same))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -4968,7 +5155,8 @@ fn buffer_uav(
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-) -> Option<Kept> {
+    can_reuse_at: bool,
+) -> Option<(Kept, bool)> {
     let mut shadow = crate::shadow::find(address, len)?;
     let unit = {
         // SAFETY: a buffer view's union member.
@@ -4992,9 +5180,7 @@ fn buffer_uav(
         (shadow, address) = (home, start);
         own.FirstElement = 0;
     }
-    // SAFETY: a live buffer.
-    let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
-    if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+    if !shadow.uav_allowed() {
         once!("unordered access to a buffer whose host copy shaders cannot write");
         return None;
     }
@@ -5032,8 +5218,7 @@ fn buffer_uav(
         // refused by `buffer_view_ok` and left null, runs 15 and 16.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
-    // SAFETY: a live buffer.
-    let width = unsafe { shadow.buffer.GetDesc() }.Width;
+    let width = shadow.width();
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -5053,32 +5238,44 @@ fn buffer_uav(
         host.device
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
     };
+    let mut twin_same = false;
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
-        if let Some((first, count, by)) = window {
-            desc.Format = DXGI_FORMAT_R32_TYPELESS;
-            desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
-                FirstElement: first,
-                NumElements: count,
-                StructureByteStride: 0,
-                CounterOffsetInBytes: 0,
-                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-            };
-            // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
-                host.device
-                    .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
-            };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
+        if let Some((t_first, t_count, by)) = window {
+            if can_reuse_at
+                && by == 0
+                && raw
+                && desc.Format == DXGI_FORMAT_R32_TYPELESS
+                && t_first == first
+                && t_count == count
+            {
+                // `at` already holds the identical raw UAV descriptor.
+                twin_same = true;
+            } else {
+                desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
+                    FirstElement: t_first,
+                    NumElements: t_count,
+                    StructureByteStride: 0,
+                    CounterOffsetInBytes: 0,
+                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                };
+                // SAFETY: a live buffer and a slot of our heap.
+                unsafe {
+                    host.device
+                        .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
+                };
+                let start = shadow.base_gpu() + t_first * 4;
+                if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, t_count.saturating_mul(4), by)) {
+                    TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    copy_null_buffer_view(twin);
+                }
             }
         } else {
-            null_buffer_view(twin);
+            copy_null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    Some((Some(shadow.buffer.clone()), twin_same))
 }
 
 /// Whether the host can make a shader (or unordered access) view of
@@ -5316,17 +5513,20 @@ fn constant_twinned(
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
-    make_twinned(view, at, None)
+    make_twinned_ex(view, at, None, false).map(|(kept, _)| kept)
 }
 
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is the same view again, other views
-/// have none).
-fn make_twinned(
+/// have none). When `can_reuse_at` is true (`at` lies in a CPU-only heap) and
+/// the raw twin would be bit-for-bit identical to `at`, skips creating the
+/// duplicate descriptor at `twin` and returns `twin_same = true`.
+fn make_twinned_ex(
     view: &View,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-) -> Option<Kept> {
+    can_reuse_at: bool,
+) -> Option<(Kept, bool)> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -5337,7 +5537,8 @@ fn make_twinned(
                 // Renderer port 5: shaders read constant buffers as raw bytes
                 // through the twin; a constant buffer view there would be read
                 // raw, with no end on AMD.
-                return constant_twinned(&shadow.buffer, gpu, size, at, twin).then(|| Some(shadow.buffer.clone()));
+                return constant_twinned(&shadow.buffer, gpu, size, at, twin)
+                    .then(|| (Some(shadow.buffer.clone()), false));
             }
             if gpu % 256 != 0 {
                 once!(
@@ -5353,11 +5554,13 @@ fn make_twinned(
             // SAFETY: slots of our heap; the range lies in the host copy.
             unsafe {
                 device.CreateConstantBufferView(Some(&desc), at);
-                if let Some(twin) = twin {
+                if let Some(twin) = twin
+                    && !can_reuse_at
+                {
                     device.CreateConstantBufferView(Some(&desc), twin);
                 }
             }
-            Some(Some(shadow.buffer.clone()))
+            Some((Some(shadow.buffer.clone()), can_reuse_at && twin.is_some()))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -5430,11 +5633,11 @@ fn make_twinned(
                         at,
                     )
                 };
-                Some(Some(texture.clone()))
+                Some((Some(texture.clone()), false))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at, twin)
+                buffer_srv(data as u64, len, srv_desc(desc), at, twin, can_reuse_at)
             } else {
                 None
             }
@@ -5444,7 +5647,7 @@ fn make_twinned(
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, twin)
+                        buffer_uav(data as u64, len, uav_desc(desc), at, twin, can_reuse_at)
                     }
                     _ => None,
                 };
@@ -5492,7 +5695,7 @@ fn make_twinned(
                     at,
                 )
             };
-            Some(Some(texture.clone()))
+            Some((Some(texture.clone()), false))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -5503,17 +5706,17 @@ fn make_twinned(
             };
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some(None)
+            Some((None, false))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some(None)
+            Some((None, false))
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make(&view, at);
+                return make(&view, at).map(|kept| (kept, false));
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
@@ -5551,9 +5754,9 @@ fn make_twinned(
                 return None;
             }
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, twin)
+                buffer_uav(address, len, uav_desc(words), at, twin, can_reuse_at)
             } else {
-                buffer_srv(address, len, srv_desc(words), at, twin)
+                buffer_srv(address, len, srv_desc(words), at, twin, can_reuse_at)
             }
         }
     }
@@ -7141,9 +7344,11 @@ pub(crate) struct Listed {
 
 struct ListView {
     view: View,
-    /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
+    /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next
+    /// unless `twin_same` is true (identical to `at`).
     at: u32,
     twin: bool,
+    twin_same: bool,
     stride_word: u32,
     address: u64,
     kept: Kept,

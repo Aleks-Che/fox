@@ -1310,18 +1310,43 @@ impl ViewShapes {
         self.shape_index.insert(shape, at);
         Some(at)
     }
+}
 
-    /// The view of placed memory [`placed_words`] named.
-    fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
-        let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
-    }
+thread_local! {
+    /// Lock-free append-only mirror of `VIEW_SHAPES.shapes` per thread.
+    /// `ViewShapes::shapes` only ever appends, so indices never change or invalidate.
+    static LOCAL_SHAPES: std::cell::RefCell<Vec<Shape>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn placed_of_shape(shape: Shape, address: u64) -> View {
+    let (unordered, resource, rest) = shape;
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    View::Placed(unordered, resource, desc)
+}
+
+/// The view of placed memory [`placed_words`] named, served lock-free from
+/// [`LOCAL_SHAPES`] on hit and synced from [`VIEW_SHAPES`] only when a new
+/// shape index is first observed on this thread.
+fn placed_of_local(i: u32, generation: u32) -> Option<View> {
+    let payload = payload(i, generation);
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let idx = (payload >> PLACED_ADDRESS_BITS) as usize;
+    LOCAL_SHAPES.with(|local| {
+        let mut local = local.borrow_mut();
+        if let Some(&shape) = local.get(idx) {
+            return Some(placed_of_shape(shape, address));
+        }
+        let shapes = shapes_read();
+        if idx >= shapes.shapes.len() {
+            return None;
+        }
+        let have = local.len();
+        local.extend_from_slice(&shapes.shapes[have..]);
+        Some(placed_of_shape(local[idx], address))
+    })
 }
 
 impl Views {
@@ -1597,7 +1622,15 @@ fn record(handle: u64, view: View) {
 }
 
 /// The title released `resource`: the views naming it go stale.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn forget(resource: usize) {
+    forget_resource(resource, true);
+}
+
+/// As [`forget`], bumping the persistent buffer-view cache epoch only when
+/// `is_buffer` is true so routine texture/RT releases never wipe
+/// `ListViews::buf_made`.
+pub(crate) fn forget_resource(resource: usize, is_buffer: bool) {
     #[cfg(windows)]
     WAITING
         .lock()
@@ -1626,7 +1659,11 @@ pub(crate) fn forget(resource: usize) {
     }
     drop(views);
     #[cfg(windows)]
-    host::bump_buffer_view_epoch();
+    if is_buffer {
+        host::bump_buffer_view_epoch();
+    }
+    #[cfg(not(windows))]
+    let _ = is_buffer;
 }
 
 /// The view the record words `i` and `generation` name: the one they hold
@@ -1639,7 +1676,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => shapes_read().placed_of(i, generation),
+        PLACED => placed_of_local(i, generation),
         _ => None,
     }
 }

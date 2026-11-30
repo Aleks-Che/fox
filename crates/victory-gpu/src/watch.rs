@@ -174,6 +174,7 @@ impl Notes {
     }
 
     /// See [`Shard::parts_since`].
+    #[cfg(test)]
     fn parts_since(&self, page: usize, taken: u64) -> u16 {
         self.read(shard_of(page)).parts_since(page, taken)
     }
@@ -323,10 +324,25 @@ impl Held<'_> {
 
 /// Of the pages of a copy that were written after it took them (page number,
 /// the asking it took the page at): the parts to take again, a bit for each
-/// 4 KiB, in the same order.
+/// 4 KiB, in the same order. Batches consecutive pages sharing a shard under
+/// one `RwLockReadGuard`.
 pub(crate) fn parts_written(pages: &[(usize, u64)]) -> Vec<u16> {
+    if pages.is_empty() {
+        return Vec::new();
+    }
     let j = journal();
-    pages.iter().map(|&(page, taken)| j.notes.parts_since(page, taken)).collect()
+    let mut out = Vec::with_capacity(pages.len());
+    let mut i = 0;
+    while i < pages.len() {
+        let shard = shard_of(pages[i].0);
+        let s = j.notes.read(shard);
+        while i < pages.len() && shard_of(pages[i].0) == shard {
+            let (page, taken) = pages[i];
+            out.push(s.parts_since(page, taken));
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Numbers the askings; 0 is "never". Counted up with the journal held
@@ -856,28 +872,36 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
-    ask_ahead_held(ranges, false);
+    let mut pieces = filter_ask_pieces(ranges);
+    if pieces.len() < 2 {
+        return;
+    }
+    pieces.sort_unstable();
+    ask_ahead_pieces(&pieces, false);
 }
 
-/// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
-fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
-    let mut pieces: Vec<(usize, usize)> = ranges
+fn filter_ask_pieces(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
         // asking (and, asked together with others, theirs).
         .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-        .collect();
+        .collect()
+}
+
+/// [`ask_ahead`] on already-filtered, start-sorted page intervals `pieces`;
+/// `held`: the caller already holds `Askings::of(...)`.
+fn ask_ahead_pieces(pieces: &[(usize, usize)], held: bool) {
     if pieces.len() < 2 {
         return;
     }
-    pieces.sort_unstable();
     // The submission's one asking stands ([`ask_once`]): what it does not
     // hold is left to `writes`.
     if journal().kept {
         return;
     }
-    let _all = (!held).then(|| Askings::of(merged_pages(pieces.clone())));
+    let _all = (!held).then(|| Askings::of(merged_pages(pieces.to_vec())));
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -1139,34 +1163,31 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     let mut spent = crate::timeline::span("asking: ahead");
     ask_once_end();
+    // Filter `published` / `refused_as_view` ONCE and sort by `(first, Reverse(last))`
+    // so `merged_pages`, `ask_ahead_pieces`, and `ask_rest_pieces` all reuse it.
+    let mut pieces = filter_ask_pieces(ranges);
+    pieces.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
     // Hold only the merged page ranges this submission asks about (`hold_pages`),
     // letting descriptor-heap sync and texture threads ask about other pages in parallel.
-    let pages = merged_pages(
-        ranges
-            .iter()
-            .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
-            .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-            .collect(),
-    );
-    let _all = Askings::of(pages);
-    ask_ahead_held(ranges, true);
+    let _all = Askings::of(merged_pages(pieces.clone()));
+    ask_ahead_pieces(&pieces, true);
     spent.next("asking: the rest");
-    ask_rest(ranges, true);
+    ask_rest_pieces(&pieces);
     spent.end();
 }
 
-/// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
-/// asking stands.
+/// Test entry point for [`ask_rest_pieces`], matching the pre-filter behavior of [`ask_once`].
+#[cfg(test)]
 fn ask_rest(ranges: &[(usize, usize)], held: bool) {
-    let _all = (!held).then(|| {
-        Askings::of(merged_pages(
-            ranges
-                .iter()
-                .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
-                .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
-                .collect(),
-        ))
-    });
+    let mut pieces = filter_ask_pieces(ranges);
+    pieces.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let _all = (!held).then(|| Askings::of(merged_pages(pieces.clone())));
+    ask_rest_pieces(&pieces);
+}
+
+/// [`ask_once`] after its [`ask_ahead_pieces`]: what that left to `writes`, and the
+/// asking stands. `pieces` is already filtered and sorted by `(first, Reverse(last))`.
+fn ask_rest_pieces(pieces: &[(usize, usize)]) {
     let mut ahead = {
         let mut j = journal_mut();
         j.ahead.take()
@@ -1177,17 +1198,20 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
     let mut written = Vec::new();
-    // Those not held by an asking ahead, each once.
+    // Those not held by an asking ahead, each once. Because `pieces` is sorted
+    // by `(first, Reverse(last))`, any piece contained in an earlier alone range
+    // is contained in the highest-end one seen so far (`max_alone_end`).
     let mut alone_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut max_alone_end = 0usize;
     let mut held_ahead = Ahead::new();
     held_ahead.set(std::mem::take(&mut ahead));
-    for &(start, end) in ranges {
-        if start >= end || published(start, end) || refused_as_view(start, end) {
+    for &(first, last) in pieces {
+        if last <= max_alone_end {
             continue;
         }
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !held_ahead.holds(first, last) && !alone_ranges.iter().any(|&(a, b)| a <= first && last <= b) {
+        if !held_ahead.holds(first, last) {
             alone_ranges.push((first, last));
+            max_alone_end = last;
         }
     }
     let mut ahead = held_ahead.take();

@@ -3404,9 +3404,12 @@ struct Deferred {
     kept: Vec<windows::core::IUnknown>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
-    /// Buffer ranges refreshed since the last title copy (host copy,
-    /// address, bytes): refreshing them again would find the same bytes.
-    refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// Per host copy, the index in `copies` of the latest mergeable
+    /// `Step::Refresh` since the last title copy, `Step::GpuWrite` on that
+    /// copy, or `take_coming` splice: widens the bounding span in-place
+    /// instead of appending tens of thousands of duplicate `Step::Refresh`
+    /// entries per frame.
+    refresh_idx: ByCopy<usize>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -3463,7 +3466,7 @@ impl Deferred {
     /// The steps recorded last write title memory: what was brought up to
     /// date before them is not any more.
     fn title_written(&mut self) {
-        self.refreshed.clear();
+        self.refresh_idx.clear();
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -8079,6 +8082,8 @@ impl HostList {
         deferred
             .copies
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
+        // `splice` shifts indices at `>= at`, so drop cached indices into `copies`.
+        deferred.refresh_idx.clear();
     }
 
     /// The list recorded upscaling `id` (`crate::streamline`).
@@ -9063,8 +9068,9 @@ impl HostList {
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
-    /// when the list is submitted (once per range until a title copy
-    /// intervenes), keeping the copy alive until the list is reset.
+    /// when the list is submitted (merged per copy into its bounding span until
+    /// a title copy or shader write on that copy intervenes), keeping the copy
+    /// alive until the list is reset.
     pub(crate) fn defer_refresh(
         &self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
@@ -9072,12 +9078,22 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len));
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let end = address.saturating_add(len);
+        if let Some(&idx) = deferred.refresh_idx.get(&key)
+            && let Some(Step::Refresh(_, r_addr, r_len)) = deferred.copies.get_mut(idx)
+        {
+            let lo = (*r_addr).min(address);
+            let hi = r_addr.saturating_add(*r_len).max(end);
+            *r_addr = lo;
+            *r_len = hi - lo;
+            return;
         }
+        let idx = deferred.copies.len();
+        deferred
+            .copies
+            .push(Step::Refresh(shadow.clone(), address, len));
+        deferred.refresh_idx.insert(key, idx);
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
@@ -9092,7 +9108,10 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        let shadow_key = std::sync::Arc::as_ptr(shadow) as usize;
+        // Later refreshes of this copy must remain ordered after `Step::GpuWrite`.
+        deferred.refresh_idx.remove(&shadow_key);
+        let key = (shadow_key, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
         }
@@ -10537,6 +10556,11 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        // Dispatch largest spans first (e.g. 174 MiB GPU heap) at t=0 so no
+        // huge buffer becomes a late straggler tail in `wide_each`.
+        if spans.len() > 1 {
+            spans.sort_unstable_by(|a, b| (b.2 - b.1).cmp(&(a.2 - a.1)));
+        }
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
@@ -13845,6 +13869,40 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             pool.0.clear();
             pool.1 = 0;
         }
+    }
+
+    #[test]
+    fn defer_refresh_merges_per_shadow_and_splits_on_writes() {
+        let Some(host) = super::host() else { return };
+        let list = host.new_list().expect("list");
+        let mut backing = vec![0u8; 4096];
+        let a = crate::shadow::Shadow::unbacked(0x10_0000, backing.as_mut_ptr(), 4096, false);
+        let b = crate::shadow::Shadow::unbacked(0x20_0000, backing.as_mut_ptr(), 4096, false);
+        // Same shadow merges in-place into its bounding span without extra steps.
+        list.defer_refresh(&a, 0x10_0100, 64);
+        list.defer_refresh(&b, 0x20_0000, 32);
+        list.defer_refresh(&a, 0x10_0080, 16);
+        list.defer_refresh(&a, 0x10_0200, 128);
+        assert_eq!(list.deferred().copies.len(), 2);
+        match &list.deferred().copies[0] {
+            super::Step::Refresh(s, addr, len) => {
+                assert!(std::sync::Arc::ptr_eq(s, &a));
+                assert_eq!((*addr, *len), (0x10_0080, 0x280 - 0x80));
+            }
+            _ => panic!("expected merged Refresh for shadow a"),
+        }
+        // `defer_gpu_write` on `a` splits subsequent refreshes of `a` after the write,
+        // while `b` can still merge into its pre-write Refresh.
+        list.defer_gpu_write(&a, 0x10_0000, 1024);
+        list.defer_refresh(&b, 0x20_0040, 32);
+        list.defer_refresh(&a, 0x10_0300, 64);
+        assert_eq!(list.deferred().copies.len(), 4);
+        // `defer_copy` (`title_written`) clears all merge indices so later refreshes come after it.
+        list.defer_copy(0x30_0000 as *mut u8, 0x40_0000 as *const u8, 16);
+        list.defer_refresh(&a, 0x10_0000, 64);
+        list.defer_refresh(&b, 0x20_0000, 64);
+        assert_eq!(list.deferred().copies.len(), 7);
+        list.close();
     }
 }
 

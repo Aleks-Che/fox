@@ -449,8 +449,10 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
+    // Cap default worker count at 12 (instead of 16) to curb cross-CCD L3
+    // cache-line bouncing on dual-CCD CPUs while still saturating parallel lists.
     let default_threads = std::thread::available_parallelism()
-        .map_or(8, |n| n.get().clamp(8, 16));
+        .map_or(8, |n| n.get().clamp(8, 12));
     let threads = std::env::var("VICTORY_THIN_THREADS")
         .ok()
         .and_then(|v| v.trim().parse().ok())

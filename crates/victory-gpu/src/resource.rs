@@ -2934,7 +2934,10 @@ impl Drop for Resource {
             }
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::descriptor::forget_resource(
+            std::ptr::from_ref::<Resource>(self) as usize,
+            self.desc.dimension == BUFFER,
+        );
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
