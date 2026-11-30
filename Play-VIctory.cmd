@@ -36,7 +36,7 @@ if not defined VICTORY_RELAY_COPY set "VICTORY_RELAY_COPY=1"
 if not defined VICTORY_CARD_STEPS set "VICTORY_CARD_STEPS=2"
 if not defined VICTORY_INDIRECT_BATCH set "VICTORY_INDIRECT_BATCH=2"
 if not defined VICTORY_MAP_THREADS set "VICTORY_MAP_THREADS=1"
-if not defined VICTORY_CARD_AWAKE set "VICTORY_CARD_AWAKE=1"
+if not defined VICTORY_CARD_AWAKE set "VICTORY_CARD_AWAKE=0"
 if not defined VICTORY_SHOW_AFTER set "VICTORY_SHOW_AFTER=1"
 rem A constant, not the frame estimate: walking into a bright doorway raised
 rem the estimate and washed the whole frame out. constant:1.0 is even light.
@@ -92,6 +92,30 @@ if not defined VICTORY_TEXTURE_STAGE_MS set "VICTORY_TEXTURE_STAGE_MS=16"
 if not defined VICTORY_CARD_BUFFERS_MIN_KB set "VICTORY_CARD_BUFFERS_MIN_KB=64"
 if not defined VICTORY_LAND_THREADS set "VICTORY_LAND_THREADS=8"
 if not defined VICTORY_UNDER_THREADS set "VICTORY_UNDER_THREADS=8"
+rem Package G (proven zero-stutter defaults): lock-free LDS spin-wait
+rem (lds_order_v2), GPU batched rehash/compare, fresh-open & prelude-pool
+rem reuse, and early descriptor heap sync. Experimental switches
+rem (UPLOAD_QUEUE, SEND_BESIDE, SNAP_BESIDE, RYZEN_PREP, SUBMIT_CORE,
+rem INDIRECT_MERGE, TABLE_SAME, THIN_COALESCE) stay opt-in (0) to avoid
+rem Windows 10 WDDM cross-queue/scheduler stutters.
+if not defined VICTORY_CARD_BATCH set "VICTORY_CARD_BATCH=1"
+if not defined VICTORY_FRESH_OPEN set "VICTORY_FRESH_OPEN=1"
+if not defined VICTORY_PRELUDE_POOL set "VICTORY_PRELUDE_POOL=1"
+if not defined VICTORY_HEAP_SYNC_FIRST set "VICTORY_HEAP_SYNC_FIRST=1"
+if not defined VICTORY_UPLOAD_QUEUE set "VICTORY_UPLOAD_QUEUE=0"
+rem Package H (CPU & texture-pass optimizations): early clean-buffer sifting
+rem before write-watch, zero-copy AVX2 in-place descriptor sync with fine
+rem 2-page chunks, lock-free TextureQueue marks, skip host-rendered textures in
+rem CPU pass, re-clear tabled slots, and per-frame texture pass time cap.
+if not defined VICTORY_FRONT_SIFT set "VICTORY_FRONT_SIFT=1"
+if not defined VICTORY_FLUSH_SIFT set "VICTORY_FLUSH_SIFT=1"
+if not defined VICTORY_SYNC_IN_PLACE set "VICTORY_SYNC_IN_PLACE=1"
+if not defined VICTORY_SYNC_FINE set "VICTORY_SYNC_FINE=1"
+if not defined VICTORY_QUEUE_MARKS set "VICTORY_QUEUE_MARKS=1"
+if not defined VICTORY_QUEUE_HOST_TEXTURES set "VICTORY_QUEUE_HOST_TEXTURES=0"
+if not defined VICTORY_TABLED_REREAD set "VICTORY_TABLED_REREAD=1"
+if not defined VICTORY_TEXSPK_PASS_MS set "VICTORY_TEXSPK_PASS_MS=8"
+if not defined VICTORY_SKIP_PIPELINES set "VICTORY_SKIP_PIPELINES=02384a60fda6f2d0,731a39171b568298"
 rem Keep GTA VI's 30 s hang watchdog alive during cold pipeline compilation.
 if not defined VICTORY_POKE set "VICTORY_POKE=b99f876b74d4a77f@71b6330:1"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"

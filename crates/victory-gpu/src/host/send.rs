@@ -214,6 +214,18 @@ struct Copy {
 pub(super) struct Own {
     memory: Memory,
     copies: Vec<Copy>,
+    used: u64,
+    /// Long runs copied in parallel on worker threads while the submitting
+    /// thread records the upload command list (`VICTORY_SEND_BESIDE=1`).
+    copying: std::sync::Mutex<Option<crate::shadow::Beside>>,
+}
+
+/// Whether a submission's long runs are copied into upload memory on worker
+/// threads while the submitting thread records the list that sends them
+/// (`VICTORY_SEND_BESIDE=1`).
+fn beside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SEND_BESIDE"))
 }
 
 /// Runs whose pairs are one piece of work.
@@ -397,8 +409,12 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     };
+    let move_count = moves.len() as u64;
     let stream = writeback() && !on_card();
-    let parallelize_copies = !moves.is_empty() && (!work.is_empty() || total_run_bytes >= PARALLEL_COPY_MIN_BYTES);
+    let beside_on = beside() && !stream;
+    let parallelize_copies =
+        !beside_on && !moves.is_empty() && (!work.is_empty() || total_run_bytes >= PARALLEL_COPY_MIN_BYTES);
+    let mut copying = None;
     if parallelize_copies {
         let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves);
         let n_scatter = work.len();
@@ -432,23 +448,48 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
                 run_scatter(0);
             }
         }
-        let mut streamed = false;
-        for &(from, to, len) in &moves {
-            // SAFETY: inside the CPU-side mapping and `memory.data`.
-            streamed |= unsafe { copy_upload(from as *const u8, to as *mut u8, len, stream) };
-        }
-        if streamed {
-            stream_fence();
+        if beside_on && !moves.is_empty() {
+            copying = Some(crate::shadow::copy_beside(moves));
+        } else {
+            let mut streamed = false;
+            for &(from, to, len) in &moves {
+                // SAFETY: inside the CPU-side mapping and `memory.data`.
+                streamed |= unsafe { copy_upload(from as *const u8, to as *mut u8, len, stream) };
+            }
+            if streamed {
+                stream_fence();
+            }
         }
     }
     STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    STATS[1].fetch_add(move_count, Ordering::Relaxed);
     STATS[2].fetch_add(total_pair_words, Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+    Some(Own {
+        memory,
+        copies,
+        used: at,
+        copying: std::sync::Mutex::new(copying),
+    })
 }
 
 impl Own {
+    /// Waits for long runs still being copied into upload memory
+    /// (`VICTORY_SEND_BESIDE=1`), counting wait time with upload staging.
+    pub(super) fn copied(&self) {
+        let copying = self.copying.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(copying) = copying {
+            let began = std::time::Instant::now();
+            copying.join();
+            STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Used extent of the staging buffer, after any parallel copies complete.
+    pub(super) fn source(&self) -> (&ID3D12Resource, u64) {
+        self.copied();
+        (&self.memory.buffer, self.used)
+    }
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
     /// left readable by compute shaders.
@@ -461,7 +502,9 @@ impl Own {
         list: &ID3D12GraphicsCommandList,
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
+        from: Option<&ID3D12Resource>,
     ) {
+        let source = from.unwrap_or(&self.memory.buffer);
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dest = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -469,7 +512,7 @@ impl Own {
         for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
             for &(a, from, n) in &copy.runs {
                 // SAFETY: the caller's; live buffers, ranges inside them.
-                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, &self.memory.buffer, from, n as u64) };
+                unsafe { list.CopyBufferRegion(&shadow.buffer, a as u64, source, from, n as u64) };
             }
             let mut state = (looked(shadow) || !copy.runs.is_empty()).then_some(dest);
             if copy.pairs.1 > 0 {
@@ -496,7 +539,11 @@ impl Own {
             {
                 list.SetComputeRootSignature(&pass.root);
                 list.SetPipelineState(&pass.pso);
-                list.SetComputeRootShaderResourceView(1, self.memory.gpu);
+                let source_gpu = match from {
+                    Some(buf) => buf.GetGPUVirtualAddress(),
+                    None => self.memory.gpu,
+                };
+                list.SetComputeRootShaderResourceView(1, source_gpu);
                 for ((shadow, _), copy) in dirty.iter().zip(&self.copies).filter(|(_, c)| c.pairs.1 > 0) {
                     list.SetComputeRootUnorderedAccessView(2, shadow.buffer_gpu());
                     const MOST: u32 = 64 * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
@@ -519,6 +566,7 @@ impl Own {
 
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
+        self.copied();
         self.memory
     }
 }

@@ -85,6 +85,8 @@ pub(crate) fn wanted() -> bool {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    /// Start index in `words` of the last plain op written, for `VICTORY_THIN_COALESCE`.
+    last: Option<usize>,
     closed: bool,
     submitted: bool,
     /// Calls are translated inline on the calling thread ([`in_order`]).
@@ -170,6 +172,11 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        if coalesce() && repeats(&self.words, self.last, op, args) {
+            REPEATS.fetch_add(1, Relaxed);
+            return;
+        }
+        self.last = Some(self.words.len());
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.here {
@@ -185,6 +192,7 @@ impl Front {
             return;
         }
         let at = self.words.len();
+        self.last = None;
         self.words.push(0);
         self.words.extend_from_slice(args);
         for blob in blobs {
@@ -206,6 +214,7 @@ impl Front {
 
     fn hand_over(&mut self) {
         let Some(recording) = &self.recording else { return };
+        self.last = None;
         if self.words.is_empty() {
             return;
         }
@@ -533,6 +542,27 @@ impl Word for f32 {
     fn unword(w: u64) -> Self {
         f32::from_bits(w as u32)
     }
+}
+
+/// Whether a state call written again right after itself is left out of the
+/// stream (`VICTORY_THIN_COALESCE=1`, off by default).
+fn coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_COALESCE").is_some_and(|v| v == "1"))
+}
+
+/// Calls left out as repeats since the last line of the log.
+static REPEATS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether `op` with `args` repeats the plain state-setting call at `last`
+/// in `words` with nothing written since (safe for ops up to `SET_PIPELINE`).
+fn repeats(words: &[u64], last: Option<usize>, op: u64, args: &[u64]) -> bool {
+    op <= Plain::SET_PIPELINE as u64
+        && last.is_some_and(|at| {
+            words.len() == at + 1 + args.len()
+                && words[at] == op | (args.len() as u64) << 16
+                && words[at + 1..] == *args
+        })
 }
 
 /// The methods whose arguments are all plain values: the one the title calls,

@@ -29,9 +29,10 @@ fn apply_clean_env(cmd: &mut Command, vars: &BTreeMap<String, String>) {
     }
 }
 
-/// Launches the game through `victory.exe`. If the shader cache is empty,
-/// runs `victory.exe shaders` first (with `VICTORY_EARLY_DEPTH` applied) in a
-/// visible console window and waits for it to finish.
+/// Launches the game through `victory.exe`, always running shader pre-warming
+/// (`victory.exe shaders`) automatically beforehand with the active translation
+/// switches (`VICTORY_EARLY_DEPTH`, `VICTORY_CACHE_DIR`) so gameplay never
+/// stalls on cold shader translation.
 pub fn launch_game(cfg: &LauncherConfig, launcher_dir: &Path) -> Result<String, String> {
     let victory_exe = find_victory_exe(launcher_dir).ok_or_else(|| {
         format!(
@@ -50,7 +51,7 @@ pub fn launch_game(cfg: &LauncherConfig, launcher_dir: &Path) -> Result<String, 
     let env = cfg.build_env(launcher_dir);
     let work_dir = victory_exe.parent().unwrap_or(launcher_dir);
 
-    if cfg.needs_shader_prewarm() {
+    {
         let mut warm = Command::new(&victory_exe);
         warm.current_dir(work_dir)
             .arg("shaders")
@@ -133,36 +134,4 @@ pub fn run_upscaler_check(cfg: &LauncherConfig, launcher_dir: &Path) -> Result<S
     cmd.spawn()
         .map_err(|e| format!("Не удалось запустить проверку DLSS: {e}"))?;
     Ok("Открыто окно проверки NVIDIA Streamline / DLSS / FrameGen.".to_owned())
-}
-
-/// Runs `victory.exe shaders "<game_dir>"` in a console window with the current
-/// `VICTORY_EARLY_DEPTH` and `VICTORY_CACHE_DIR` settings.
-pub fn run_shader_prewarm(cfg: &LauncherConfig, launcher_dir: &Path) -> Result<String, String> {
-    let victory_exe = find_victory_exe(launcher_dir).ok_or_else(|| {
-        "Не найден victory-3d-rtx-pareto-residency.exe или victory.exe.".to_owned()
-    })?;
-    let game_dir = PathBuf::from(cfg.game_dir.trim());
-    let game_exe = find_game_exe(&game_dir).ok_or_else(|| {
-        format!(
-            "В папке \"{}\" не найден исполняемый файл игры.",
-            game_dir.display()
-        )
-    })?;
-    let scan_dir = game_exe.parent().unwrap_or(&game_dir);
-    let work_dir = victory_exe.parent().unwrap_or(launcher_dir);
-    let env = cfg.build_env(launcher_dir);
-
-    let command_line = format!(
-        "title VIctory - Прогрев кеша шейдеров && \"{}\" shaders \"{}\" && echo. && pause",
-        victory_exe.display(),
-        scan_dir.display()
-    );
-    let mut cmd = Command::new("cmd.exe");
-    cmd.current_dir(work_dir).args(["/C", &command_line]);
-    apply_clean_env(&mut cmd, &env);
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NEW_CONSOLE);
-    cmd.spawn()
-        .map_err(|e| format!("Не удалось запустить прогрев шейдеров: {e}"))?;
-    Ok("Запущен прогрев шейдеров в отдельном окне.".to_owned())
 }

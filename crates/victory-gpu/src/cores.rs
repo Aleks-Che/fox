@@ -83,14 +83,100 @@ fn helper_priority() -> Option<i32> {
     })
 }
 
+/// Dedicated physical core selection for `victory-submit` (`VICTORY_SUBMIT_CORE=1`).
+/// Avoids cross-CCD L3 cache thrashing on dual-CCD Ryzen CPUs (such as Ryzen 9 9950X/9950X3D)
+/// and avoids core 0 interrupts by picking the last physical core of the first cache group.
+fn submit_core_id() -> Option<u32> {
+    static ID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| {
+        if !crate::switch::on("VICTORY_SUBMIT_CORE") {
+            return None;
+        }
+        use windows_sys::Win32::System::SystemInformation::{
+            GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut bytes = 0u32;
+        // SAFETY: size query followed by fill into aligned buffer.
+        unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut bytes, GetCurrentProcess(), 0) };
+        let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+        let ok = unsafe {
+            GetSystemCpuSetInformation(buffer.as_mut_ptr().cast(), bytes, &mut bytes, GetCurrentProcess(), 0)
+        };
+        if ok == 0 {
+            return None;
+        }
+        // Collect (id, efficiency_class, core_index, llc_index).
+        let mut entries: Vec<(u32, u8, u8, u8)> = Vec::new();
+        let mut at = 0usize;
+        while at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+            // SAFETY: record within buffer bounds.
+            let info = unsafe { &*(buffer.as_ptr().cast::<u8>().add(at).cast::<SYSTEM_CPU_SET_INFORMATION>()) };
+            if info.Size == 0 {
+                break;
+            }
+            // SAFETY: CpuSet union member.
+            let set = unsafe { &info.Anonymous.CpuSet };
+            if set.Group == 0 {
+                entries.push((set.Id, set.EfficiencyClass, set.CoreIndex, set.LastLevelCacheIndex));
+            }
+            at += info.Size as usize;
+        }
+        let best_eff = entries.iter().map(|e| e.1).max()?;
+        let fast: Vec<(u32, u8, u8)> = entries
+            .into_iter()
+            .filter(|e| e.1 == best_eff)
+            .map(|e| (e.0, e.2, e.3))
+            .collect();
+        // Keep only the first LLC / CCD (e.g. CCD0 on Ryzen 9950X) and pick its
+        // last distinct physical core (its primary SMT thread), skipping core 0.
+        let first_llc = fast.first()?.2;
+        let mut primary_cores: Vec<u32> = Vec::new();
+        let mut seen_core: Vec<u8> = Vec::new();
+        for (id, core, llc) in fast {
+            if llc == first_llc && !seen_core.contains(&core) {
+                seen_core.push(core);
+                primary_cores.push(id);
+            }
+        }
+        primary_cores.last().copied()
+    })
+}
+
+/// Optional explicit priority for `victory-submit` (`VICTORY_SUBMIT_PRIORITY`, -2..=2).
+fn submit_priority() -> Option<i32> {
+    static PRIORITY: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        std::env::var("VICTORY_SUBMIT_PRIORITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map(|p| p.clamp(-2, 2))
+    })
+}
+
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets,
     };
-    if let Some(priority) = helper_priority() {
+    let prio = if what == "victory-submit" {
+        submit_priority().or_else(helper_priority)
+    } else {
+        helper_priority()
+    };
+    if let Some(priority) = prio {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
-        tracing::debug!(what, priority, set, "the thread's priority (VICTORY_HELPER_PRIORITY)");
+        tracing::info!(what, priority, set, "thread priority configured");
+    }
+    if what == "victory-submit"
+        && let Some(core_id) = submit_core_id()
+    {
+        // SAFETY: our own thread and a valid system CPU set id from GetSystemCpuSetInformation.
+        let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), &core_id, 1) };
+        if ok != 0 {
+            tracing::info!(what, cpu_set = core_id, "submitting thread pinned to dedicated CCD0 physical core (VICTORY_SUBMIT_CORE=1)");
+            return;
+        }
     }
     if stage() < from {
         return;

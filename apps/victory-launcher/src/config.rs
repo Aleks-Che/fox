@@ -334,6 +334,19 @@ pub const CARD_WINDOWS_PRESETS: [(u32, &str); 5] = [
     (4096, "4096 МБ"),
 ];
 
+pub const UPLOAD_QUEUE_PRESETS: [(u32, &str); 4] = [
+    (0, "Выкл (реком. для Win10, без фризов)"),
+    (4, "От 4 МБ (Copy Queue DMA, эксп.)"),
+    (2, "От 2 МБ (Copy Queue DMA, эксп.)"),
+    (1, "Все буферы (Copy Queue DMA, эксп.)"),
+];
+
+pub const LAZY_COMPARE_PRESETS: [(u32, &str); 3] = [
+    (0, "Выкл (точное сравнение, реком.)"),
+    (64, "64 МБ (+ Narrow, макс. ускорение)"),
+    (128, "128 МБ (+ Narrow, только крупные)"),
+];
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherConfig {
@@ -356,7 +369,10 @@ pub struct LauncherConfig {
     pub early_depth: bool,
     pub thin_lists: bool,
     pub card_windows_mb: u32,
+    pub upload_queue_mb: u32,
+    pub lazy_compare_mb: u32,
     pub all_mips: bool,
+    pub skip_defrag_haze: bool,
     pub profile_log: bool,
     pub extra_env: String,
 }
@@ -373,7 +389,7 @@ impl Default for LauncherConfig {
             dlss_mode: DlssMode::Off,
             dlss_preset: DlssPreset::Default,
             framegen: FrameGenMode::Off,
-            fps_cap: FpsCap::Fps30,
+            fps_cap: FpsCap::Fps60,
             full_rt: true,
             ambient: "constant:0.55".to_owned(),
             ambient_air: "0.4".to_owned(),
@@ -383,8 +399,11 @@ impl Default for LauncherConfig {
             early_depth: true,
             thin_lists: true,
             card_windows_mb: 1024,
+            upload_queue_mb: 0,
+            lazy_compare_mb: 0,
             all_mips: true,
-            profile_log: true,
+            skip_defrag_haze: true,
+            profile_log: false,
             extra_env: String::new(),
         }
     }
@@ -546,31 +565,92 @@ impl LauncherConfig {
             self.cache_dir.trim().to_owned()
         };
         env.insert("VICTORY_CACHE_DIR".into(), cache.clone());
-        env.insert("VICTORY_UNIFIED_SHADER_CACHE".into(), "1".into());
-        env.insert("VICTORY_HOST_WAVE".into(), "32".into());
 
-        // Package F proven performance baseline (RTX 5090 / Windows 10 Full RT)
-        env.insert("VICTORY_CARDRING".into(), "1".into());
-        env.insert("VICTORY_UNIFIED_RT".into(), "1".into());
-        env.insert("VICTORY_HEAP_RING".into(), "0".into());
-        env.insert("VICTORY_CARD_STEPS_JOIN".into(), "4096".into());
-        env.insert("VICTORY_PLACED_READS".into(), "1".into());
-        env.insert("VICTORY_SCRATCH_WB".into(), "1".into());
-        env.insert("VICTORY_SEND_WB".into(), "1".into());
-        env.insert("VICTORY_BURY_ASIDE".into(), "1".into());
+        // Proven Play-VIctory.cmd + Package F performance baseline (RTX 5090 / Win10 Full RT)
+        env.insert("VICTORY_TEXTURE_NO_WAIT".into(), "1".into());
+        env.insert("VICTORY_RELAY".into(), "2".into());
+        env.insert("VICTORY_WIDE_BACK".into(), "1".into());
+        env.insert("VICTORY_CARD_REHASH_RUNS".into(), "1".into());
+        env.insert("VICTORY_JOIN_COPIES".into(), "1".into());
+        env.insert("VICTORY_INDIRECT_WINDOW".into(), "1".into());
+        env.insert("VICTORY_RELAY_COPY".into(), "1".into());
+        env.insert("VICTORY_CARD_STEPS".into(), "2".into());
+        env.insert("VICTORY_INDIRECT_BATCH".into(), "2".into());
+        env.insert("VICTORY_MAP_THREADS".into(), "1".into());
+        env.insert("VICTORY_CARD_AWAKE".into(), "0".into());
+        env.insert("VICTORY_SHOW_AFTER".into(), "1".into());
+        env.insert("VICTORY_ASYNC_SUBMIT".into(), "1".into());
+        env.insert("VICTORY_PORT_GUARD".into(), "1".into());
+        env.insert("VICTORY_PORT_JOURNAL".into(), "1".into());
+        env.insert("VICTORY_PORT_RT".into(), "1".into());
+        env.insert("VICTORY_ASK_SPREAD".into(), "1".into());
+        env.insert("VICTORY_WIDE_SPIN".into(), "150".into());
+        env.insert("VICTORY_LAND_SKIP".into(), "1".into());
+        env.insert("VICTORY_D3D12_BACKGROUND".into(), "0".into());
+        env.insert("VICTORY_JOIN_PARTS".into(), "8".into());
+        env.insert("VICTORY_PORT_CONSTANTS".into(), "0".into());
+        env.insert("VICTORY_PORT_CBV".into(), "0".into());
+        env.insert("VICTORY_LIBRARY_STORE_LATER".into(), "1".into());
+        env.insert("VICTORY_PIPELINE_WAIT_MS".into(), "0".into());
+        env.insert("VICTORY_UPLOAD_AHEAD".into(), "1".into());
+        env.insert("VICTORY_STORE_BESIDE".into(), "1".into());
+        env.insert("VICTORY_GUARD_HOT".into(), "50".into());
+        env.insert("VICTORY_HELPER_PRIORITY".into(), "1".into());
         env.insert("VICTORY_PASSES_HOT".into(), "1".into());
+        env.insert("VICTORY_PLACED_READS".into(), "1".into());
+        env.insert("VICTORY_CARD_STEPS_JOIN".into(), "4096".into());
+        env.insert("VICTORY_SCRATCH_WB".into(), "1".into());
+        env.insert("VICTORY_BURY_ASIDE".into(), "1".into());
         env.insert("VICTORY_ASK_HOLD_ALL".into(), "0".into());
         env.insert("VICTORY_EXACT_NO_WAIT".into(), "1".into());
         env.insert("VICTORY_PLANE_SAME".into(), "1".into());
-        env.insert("VICTORY_HELPER_PRIORITY".into(), "0".into());
-        env.insert("VICTORY_DXR_TRACE".into(), "1".into());
-        env.insert("VICTORY_DXR_INLINE".into(), "1".into());
+        env.insert("VICTORY_CARD_BUFFERS_MIN_KB".into(), "64".into());
+        env.insert("VICTORY_LAND_THREADS".into(), "8".into());
+        env.insert("VICTORY_UNDER_THREADS".into(), "8".into());
+        env.insert("VICTORY_AMBIENT_MARCH".into(), "1.5".into());
+
+        // Package G proven zero-stutter defaults (experimental WDDM/threading
+        // switches stay off unless enabled explicitly via dropdown or extra_env).
+        env.insert("VICTORY_CARD_BATCH".into(), "1".into());
+        env.insert("VICTORY_FRESH_OPEN".into(), "1".into());
+        env.insert("VICTORY_PRELUDE_POOL".into(), "1".into());
+        env.insert("VICTORY_HEAP_SYNC_FIRST".into(), "1".into());
+        env.insert(
+            "VICTORY_UPLOAD_QUEUE".into(),
+            self.upload_queue_mb.to_string(),
+        );
+        if self.lazy_compare_mb > 0 {
+            env.insert(
+                "VICTORY_LAZY_COMPARE_MB".into(),
+                self.lazy_compare_mb.to_string(),
+            );
+            env.insert("VICTORY_LAZY_NARROW".into(), "1".into());
+        }
+
+        // Package H CPU & texture-pass optimizations (zero-stutter defaults)
+        env.insert("VICTORY_FRONT_SIFT".into(), "1".into());
+        env.insert("VICTORY_FLUSH_SIFT".into(), "1".into());
+        env.insert("VICTORY_SYNC_IN_PLACE".into(), "1".into());
+        env.insert("VICTORY_SYNC_FINE".into(), "1".into());
+        env.insert("VICTORY_QUEUE_MARKS".into(), "1".into());
+        env.insert("VICTORY_QUEUE_HOST_TEXTURES".into(), "0".into());
+        env.insert("VICTORY_TABLED_REREAD".into(), "1".into());
+        env.insert("VICTORY_TEXSPK_PASS_MS".into(), "8".into());
+        if self.skip_defrag_haze {
+            env.insert(
+                "VICTORY_SKIP_PIPELINES".into(),
+                "02384a60fda6f2d0,731a39171b568298".into(),
+            );
+        }
 
         // Toggleable Package F switches
         env.insert(
             "VICTORY_WC_NO_BACK".into(),
             if self.wc_no_back { "1" } else { "0" }.into(),
         );
+        if self.wc_no_back {
+            env.insert("VICTORY_WC_NO_BACK_MIN_KB".into(), "1024".into());
+        }
         env.insert(
             "VICTORY_EARLY_DEPTH".into(),
             if self.early_depth { "1" } else { "0" }.into(),
@@ -581,8 +661,6 @@ impl LauncherConfig {
         );
         if self.thin_lists {
             env.insert("VICTORY_THIN_BAKE".into(), "2".into());
-        } else {
-            env.insert("VICTORY_ASYNC_SUBMIT".into(), "1".into());
         }
         if self.card_windows_mb > 0 {
             env.insert(
@@ -591,7 +669,12 @@ impl LauncherConfig {
             );
         }
         if self.all_mips {
-            env.insert("VICTORY_TEXTURES_ALL_MIPS".into(), "1".into());
+            env.insert("VICTORY_LEVELS_ON_DEMAND".into(), "0".into());
+            env.insert("VICTORY_RIPE_BLOCKS".into(), "0".into());
+            env.insert("VICTORY_TEXTURE_CATCHUP".into(), "0".into());
+            env.insert("VICTORY_TEXTURE_STAGE_MS".into(), "16".into());
+        } else {
+            env.insert("VICTORY_LEVELS_ON_DEMAND".into(), "1".into());
         }
 
         // Ray tracing & visual quality
@@ -674,15 +757,21 @@ impl LauncherConfig {
         }
 
         // Logging
-        env.insert(
-            "RUST_LOG".into(),
-            if self.profile_log { "info" } else { "warn" }.into(),
-        );
+        let log_level = if self.profile_log { "info" } else { "warn" };
+        env.insert("RUST_LOG".into(), log_level.into());
+        env.insert("VICTORY_LOG".into(), log_level.into());
+        if self.profile_log {
+            env.insert("VICTORY_CARD_ACCOUNTING".into(), "1".into());
+        }
 
-        // Cold pipeline library watchdog protection (same as Play-VIctory.cmd)
-        let pipeline_bin = Path::new(&cache).join("host-pipelines.bin");
-        if !pipeline_bin.is_file() {
-            env.insert("VICTORY_POKE".into(), "b99f876b74d4a77f@71b6330:1".into());
+        // Keep GTA VI's 30 s hang watchdog alive during cold pipeline compilation
+        // (same as Play-VIctory.cmd + Start.bat).
+        env.insert("VICTORY_POKE".into(), "b99f876b74d4a77f@71b6330:1".into());
+        let pipeline_bin = Path::new(&cache).join("pipelines").join("host-pipelines.bin");
+        let warm_pipelines = std::fs::metadata(&pipeline_bin).is_ok_and(|m| m.len() >= 70_000_000);
+        if !warm_pipelines {
+            env.insert("VICTORY_PIPELINE_COMPUTE_WAIT".into(), "0".into());
+            env.insert("VICTORY_SCREEN_WAIT_MS".into(), "2000".into());
         }
 
         // User overrides (`KEY=VAL` separated by `;` or newline; prefixes `VICTORY_` if no `_`?)
@@ -709,19 +798,67 @@ impl LauncherConfig {
 
         env
     }
+}
 
-    pub fn needs_shader_prewarm(&self) -> bool {
-        let cache = if self.cache_dir.trim().is_empty() {
-            default_cache_dir()
-        } else {
-            self.cache_dir.trim().to_owned()
-        };
-        let shaders_dir = Path::new(&cache).join("shaders");
-        let Ok(entries) = std::fs::read_dir(shaders_dir) else {
-            return true;
-        };
-        entries.take(50).count() < 50
+/// Returns `Some(true)` if Windows Hardware-Accelerated GPU Scheduling (HAGS)
+/// is enabled (`HwSchMode == 2`), `Some(false)` if disabled, or `None` if
+/// unavailable. Required for NVIDIA DLSS Frame Generation on Windows 10/11.
+#[cfg(windows)]
+pub fn hags_enabled() -> Option<bool> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, RegCloseKey, RegOpenKeyExW,
+        RegQueryValueExW,
+    };
+
+    let subkey: Vec<u16> = OsStr::new(r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let value: Vec<u16> = OsStr::new("HwSchMode")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: valid null-terminated UTF-16 key name and out-pointer.
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            KEY_READ,
+            &mut key,
+        )
+    };
+    if status != 0 {
+        return None;
     }
+    let mut data: u32 = 0;
+    let mut size: u32 = size_of::<u32>() as u32;
+    let mut kind: u32 = 0;
+    // SAFETY: open registry key and properly sized u32 output buffer.
+    let q = unsafe {
+        RegQueryValueExW(
+            key,
+            value.as_ptr(),
+            std::ptr::null_mut(),
+            &mut kind,
+            std::ptr::from_mut(&mut data).cast(),
+            &mut size,
+        )
+    };
+    unsafe { RegCloseKey(key) };
+    if q == 0 && kind == REG_DWORD {
+        Some(data == 2)
+    } else {
+        Some(false)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hags_enabled() -> Option<bool> {
+    None
 }
 
 /// Finds `game_scarlett_master.exe` (or a single `game*.exe`) in `dir`,
@@ -853,7 +990,10 @@ mod tests {
             early_depth: true,
             thin_lists: true,
             card_windows_mb: 2048,
+            upload_queue_mb: 2,
+            lazy_compare_mb: 64,
             all_mips: false,
+            skip_defrag_haze: false,
             profile_log: false,
             extra_env: "FOO=bar; RUST_LOG=debug".into(),
         };
@@ -879,6 +1019,8 @@ mod tests {
             early_depth: true,
             thin_lists: true,
             card_windows_mb: 1024,
+            upload_queue_mb: 4,
+            lazy_compare_mb: 64,
             all_mips: true,
             profile_log: true,
             extra_env: "AMBIENT=constant:0.7; VICTORY_CUSTOM=42".into(),
@@ -934,11 +1076,46 @@ mod tests {
         );
         assert_eq!(env.get("VICTORY_THIN").map(String::as_str), Some("1"));
         assert_eq!(env.get("VICTORY_THIN_BAKE").map(String::as_str), Some("2"));
+        assert_eq!(env.get("VICTORY_RELAY").map(String::as_str), Some("2"));
+        assert_eq!(env.get("VICTORY_CARD_AWAKE").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_CARD_BATCH").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_HEAP_SYNC_FIRST").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_UPLOAD_QUEUE").map(String::as_str), Some("4"));
+        assert_eq!(env.get("VICTORY_LAZY_COMPARE_MB").map(String::as_str), Some("64"));
+        assert_eq!(env.get("VICTORY_LAZY_NARROW").map(String::as_str), Some("1"));
         assert_eq!(
             env.get("VICTORY_AMBIENT").map(String::as_str),
             Some("constant:0.7")
         );
         assert_eq!(env.get("VICTORY_CUSTOM").map(String::as_str), Some("42"));
+
+        // Default config keeps profile logging and experimental upload queue off,
+        // and enables Package H CPU/GPU optimizations by default.
+        let def = LauncherConfig::default();
+        assert!(!def.profile_log);
+        assert_eq!(def.upload_queue_mb, 0);
+        assert!(def.skip_defrag_haze);
+        let def_env = def.build_env(Path::new("."));
+        assert_eq!(def_env.get("RUST_LOG").map(String::as_str), Some("warn"));
+        assert_eq!(def_env.get("VICTORY_LOG").map(String::as_str), Some("warn"));
+        assert_eq!(def_env.get("VICTORY_UPLOAD_QUEUE").map(String::as_str), Some("0"));
+        assert_eq!(def_env.get("VICTORY_CARD_AWAKE").map(String::as_str), Some("0"));
+        assert_eq!(def_env.get("VICTORY_FRONT_SIFT").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_FLUSH_SIFT").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_SYNC_IN_PLACE").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_SYNC_FINE").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_QUEUE_MARKS").map(String::as_str), Some("1"));
+        assert_eq!(
+            def_env.get("VICTORY_QUEUE_HOST_TEXTURES").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(def_env.get("VICTORY_TABLED_REREAD").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_TEXSPK_PASS_MS").map(String::as_str), Some("8"));
+        assert_eq!(
+            def_env.get("VICTORY_SKIP_PIPELINES").map(String::as_str),
+            Some("02384a60fda6f2d0,731a39171b568298")
+        );
+        assert!(!def_env.contains_key("VICTORY_CARD_ACCOUNTING"));
     }
 
     #[test]

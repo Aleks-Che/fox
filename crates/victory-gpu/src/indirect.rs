@@ -41,6 +41,7 @@ use windows::core::s;
 use crate::host::{HostList, host, transition};
 
 pub(crate) mod batch;
+pub(crate) mod merge;
 
 const SOURCE: &str = r#"
 cbuffer Record : register(b0) {
