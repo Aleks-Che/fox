@@ -575,7 +575,7 @@ impl LauncherConfig {
         env.insert("VICTORY_INDIRECT_WINDOW".into(), "1".into());
         env.insert("VICTORY_RELAY_COPY".into(), "1".into());
         env.insert("VICTORY_CARD_STEPS".into(), "2".into());
-        env.insert("VICTORY_INDIRECT_BATCH".into(), "2".into());
+        env.insert("VICTORY_INDIRECT_BATCH".into(), "3".into());
         env.insert("VICTORY_MAP_THREADS".into(), "1".into());
         env.insert("VICTORY_CARD_AWAKE".into(), "0".into());
         env.insert("VICTORY_SHOW_AFTER".into(), "1".into());
@@ -680,6 +680,15 @@ impl LauncherConfig {
         // contiguous buffer-slot partitioning + AVX streaming snapshots.
         env.insert("VICTORY_SUBMIT_CORE".into(), "1".into());
         env.insert("VICTORY_RYZEN_PREP".into(), "1".into());
+
+        // Package Q (GPU execution & barrier elimination): direct texture-to-texture
+        // alias copies (R32_UINT/SINT <-> R9G9B9E5_SHAREDEXP), Enhanced Barriers
+        // narrowing for title barrier groups/legacy buffer barriers/sync/place copies,
+        // quiet-wait elimination of redundant full UAV drains, and range-tracked
+        // indirect clamp batching (`VICTORY_INDIRECT_BATCH=3` above).
+        env.insert("VICTORY_ALIAS_DIRECT".into(), "1".into());
+        env.insert("VICTORY_NARROW_BARRIERS".into(), "1".into());
+        env.insert("VICTORY_QUIET_WAITS".into(), "1".into());
 
         // Toggleable Package F switches
         env.insert(

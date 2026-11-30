@@ -743,12 +743,13 @@ impl WriterIndex {
 
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write. When `fills` is
-/// `Some`, records each `Step::Fill`'s destination in lock-step with `does`
-/// so `take_steps` never re-locks every list's deferred queue per fill.
+/// `Some`, records each `Step::Fill`'s destination sparsely as `(does_index, FillTo)`
+/// in ascending `does_index` order so `take_steps` never re-locks every list's
+/// deferred queue and avoids pushing tens of thousands of `None`s for refreshes.
 fn does_of(
     written: &[(usize, usize)],
     runs: &[&HostList],
-    mut fills: Option<&mut Vec<Option<FillTo>>>,
+    mut fills: Option<&mut Vec<(usize, FillTo)>>,
 ) -> (Vec<Does>, Vec<(usize, usize)>) {
     let mut does = Vec::new();
     // Which step each is. One list's lock at a time: a submission may
@@ -757,7 +758,7 @@ fn does_of(
     for list in runs {
         let addr = std::ptr::from_ref::<HostList>(list) as usize;
         for (i, step) in list.deferred().copies.iter().enumerate() {
-            let mut fill_dest = None;
+            let does_idx = does.len();
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
                     dst,
@@ -766,8 +767,8 @@ fn does_of(
                     asked: copy_blocked(written, dst, src, len).is_some(),
                 },
                 Step::Fill(_, src, len, to) => {
-                    if fills.is_some() {
-                        fill_dest = to.clone();
+                    if let (Some(out), Some(dest)) = (fills.as_deref_mut(), to) {
+                        out.push((does_idx, dest.clone()));
                     }
                     Does::Fill {
                         src: *src,
@@ -800,9 +801,6 @@ fn does_of(
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
             steps.push((addr, i));
-            if let Some(out) = fills.as_deref_mut() {
-                out.push(fill_dest);
-            }
         }
     }
     (does, steps)
@@ -846,33 +844,49 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     apart.then_some(cut)
 }
 
+/// Per-submission cache of mapped title-memory spans/pages so thousands of CBV
+/// fills inside the same view heap validate in O(1) without per-page HashMap
+/// insertions or repeated `inplace::views()` lock acquisitions.
+#[derive(Default)]
+struct MappedCache {
+    last_span: (usize, usize),
+    spans: Vec<(usize, usize)>,
+    pages: HashMap<usize, ()>,
+}
+
 /// Whether every page of `[from, to)` can be read (through the kernel:
 /// asking Windows walks the page tables, milliseconds in the title's heap).
-/// `known`: pages that could be, of the same submission: its fills' places
-/// lie eight to a page, and each was read whole to find out.
-fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
+fn mapped(from: usize, to: usize, known: &mut MappedCache) -> bool {
     const PAGE: usize = 4096;
     if from >= to {
         return true;
     }
+    if from >= known.last_span.0 && to <= known.last_span.1 {
+        return true;
+    }
+    for &(lo, hi) in &known.spans {
+        if from >= lo && to <= hi {
+            known.last_span = (lo, hi);
+            return true;
+        }
+    }
     let first = from / PAGE;
     let last = to.div_ceil(PAGE);
-    if (first..last).all(|page| known.contains_key(&page)) {
+    if !known.pages.is_empty() && (first..last).all(|page| known.pages.contains_key(&page)) {
         return true;
     }
     if crate::texture::mapped_by_views()
-        && crate::inplace::shown_bytes(from, to - from) == Some((to - from) as u64)
+        && let Some((lo, hi)) = crate::inplace::shown_span_containing(from, to - from)
     {
-        for page in first..last {
-            known.insert(page, ());
-        }
+        known.last_span = (lo, hi);
+        known.spans.push((lo, hi));
         return true;
     }
     (first..last).all(|page| {
-        known.contains_key(&page) || {
+        known.pages.contains_key(&page) || {
             let there = read_into((page * PAGE).max(from) as *const u8, &mut [0]);
             if there {
-                known.insert(page, ());
+                known.pages.insert(page, ());
             }
             there
         }
@@ -998,13 +1012,21 @@ impl Taken {
         &self.own.list
     }
 
-    /// Whether step `i` of `list` is done by this.
-    pub(super) fn takes(&self, list: &HostList, i: usize) -> bool {
+    /// Returns the dense taken-step bitmap for `list`, hoisted once per list in
+    /// `Host::submit` instead of searching `self.steps` on every deferred step.
+    #[inline]
+    pub(super) fn for_list(&self, list: &HostList) -> Option<&[bool]> {
         let addr = std::ptr::from_ref(list) as usize;
         self.steps
             .iter()
             .find(|(a, _)| *a == addr)
-            .is_some_and(|(_, flags)| flags.get(i).copied().unwrap_or(false))
+            .map(|(_, flags)| flags.as_slice())
+    }
+
+    /// Whether step `i` of `list` is done by this.
+    pub(super) fn takes(&self, list: &HostList, i: usize) -> bool {
+        self.for_list(list)
+            .is_some_and(|flags| flags.get(i).copied().unwrap_or(false))
     }
 
     fn copied(&self) -> impl Iterator<Item = Writer> {
@@ -1042,7 +1064,7 @@ impl Host {
             (line.blocking().clone(), copies(&line))
         };
         blocked_by(&written, runs, false)?;
-        let taken = if copied_read(&copies, runs) {
+        let taken = if !copies.is_empty() && copied_read(&copies, runs) {
             Err("a copy done on the card is read through another host copy")
         } else {
             self.take_steps(&written, runs)
@@ -1061,7 +1083,7 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
-        let mut fills: Vec<Option<FillTo>> = Vec::new();
+        let mut fills: Vec<(usize, FillTo)> = Vec::new();
         let (mut does, steps) = does_of(written, runs, Some(&mut fills));
         let by_source = placed_reads() && read_behind_placed(&mut does, written) > 0;
         if by_source && placed_read_on_cpu(&does, written) {
@@ -1118,7 +1140,8 @@ impl Host {
             HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
         let mut read_at: Vec<Place> = Vec::with_capacity(chosen.len());
         let mut read_from: Vec<u32> = Vec::with_capacity(chosen.len());
-        let mut room = HashMap::default();
+        let mut room = MappedCache::default();
+        let mut fill_cursor = 0usize;
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
@@ -1177,11 +1200,29 @@ impl Host {
                     });
                     To::Copy(to, dst)
                 }
-                _ => match fills[i].take() {
-                    Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
-                    Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
-                    None => continue,
-                },
+                _ => {
+                    // `fills` and `chosen` are both ordered by ascending `does` index `i`;
+                    // fall back to binary search only if an earlier pass reordered `chosen`.
+                    let found = if fill_cursor < fills.len() && fills[fill_cursor].0 <= i {
+                        while fill_cursor < fills.len() && fills[fill_cursor].0 < i {
+                            fill_cursor += 1;
+                        }
+                        if fill_cursor < fills.len() && fills[fill_cursor].0 == i {
+                            let idx = fill_cursor;
+                            fill_cursor += 1;
+                            Some(idx)
+                        } else {
+                            None
+                        }
+                    } else {
+                        fills.binary_search_by_key(&i, |&(idx, _)| idx).ok()
+                    };
+                    match found.map(|idx| &fills[idx].1) {
+                        Some(&FillTo::Slot(heap, index)) => To::Slot(heap, index),
+                        Some(FillTo::Buffer(buffer)) => To::Buffer(buffer.clone()),
+                        None => continue,
+                    }
+                }
             };
             ops.push(Op {
                 from: (from_idx, src),

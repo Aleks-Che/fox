@@ -477,6 +477,53 @@ pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
     any.then_some(there)
 }
 
+/// If `[at, at + len)` is wholly covered by contiguous physical-page views,
+/// returns the full contiguous mapped span `(span_start, span_end)` containing
+/// it so callers checking thousands of addresses in the same heap cache the
+/// whole region with a single lock acquisition.
+pub(crate) fn shown_span_containing(at: usize, len: usize) -> Option<(usize, usize)> {
+    let end = at.saturating_add(len);
+    if at >= end {
+        return Some((at, end));
+    }
+    let v = views();
+    let (&first_base, first_view) = v.views.range(..=at).next_back()?;
+    let mut span_start = first_base;
+    let mut span_end = first_base.saturating_add(first_view.0);
+    if span_end <= at {
+        return None;
+    }
+    if span_end < end {
+        for (&base, view) in v.views.range(at.saturating_add(1)..) {
+            if base > span_end {
+                break;
+            }
+            span_end = span_end.max(base.saturating_add(view.0));
+            if span_end >= end {
+                break;
+            }
+        }
+        if span_end < end {
+            return None;
+        }
+    }
+    // Extend forward across touching views while already holding `views()`.
+    for (&base, view) in v.views.range(span_end..) {
+        if base > span_end {
+            break;
+        }
+        span_end = span_end.max(base.saturating_add(view.0));
+    }
+    // Extend backward across touching views.
+    for (&base, view) in v.views.range(..span_start).rev() {
+        if base.saturating_add(view.0) < span_start {
+            break;
+        }
+        span_start = span_start.min(base);
+    }
+    Some((span_start, span_end))
+}
+
 /// What of `[at, at + len)` views of physical pages show, in order, pieces
 /// that touch as one: (address, bytes). Empty: nothing, or memory of another
 /// kind.
