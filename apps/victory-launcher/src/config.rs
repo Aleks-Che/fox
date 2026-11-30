@@ -675,6 +675,12 @@ impl LauncherConfig {
         env.insert("VICTORY_SEND_BESIDE".into(), "1".into());
         env.insert("VICTORY_SNAP_BESIDE".into(), "1".into());
 
+        // Package N: dedicated CCD0 physical core pinning for `victory-submit`
+        // (avoids cross-CCD L3 misses on dual-CCD Ryzen CPUs) and Ryzen-aware
+        // contiguous buffer-slot partitioning + AVX streaming snapshots.
+        env.insert("VICTORY_SUBMIT_CORE".into(), "1".into());
+        env.insert("VICTORY_RYZEN_PREP".into(), "1".into());
+
         // Toggleable Package F switches
         env.insert(
             "VICTORY_WC_NO_BACK".into(),
@@ -1141,6 +1147,8 @@ mod tests {
         assert_eq!(def_env.get("VICTORY_THIN_COALESCE").map(String::as_str), Some("1"));
         assert_eq!(def_env.get("VICTORY_SEND_BESIDE").map(String::as_str), Some("1"));
         assert_eq!(def_env.get("VICTORY_SNAP_BESIDE").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_SUBMIT_CORE").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_RYZEN_PREP").map(String::as_str), Some("1"));
         assert_eq!(def_env.get("VICTORY_UPLOAD_QUEUE").map(String::as_str), Some("0"));
         assert_eq!(def_env.get("VICTORY_CARD_AWAKE").map(String::as_str), Some("0"));
         assert_eq!(def_env.get("VICTORY_FRONT_SIFT").map(String::as_str), Some("1"));

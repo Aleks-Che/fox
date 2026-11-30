@@ -2036,12 +2036,36 @@ pub(crate) fn is_staged(resource: This) -> bool {
 /// The bytes of a title texture's memory, and whether all of it is mapped,
 /// if the texture has been staged for upload.
 /// (Whether it is mapped is asked only if `ask`; else it counts as mapped.)
+///
+/// Only textures backed by a title address can be unmapped while alive; for
+/// those, the runtime's view table (`all_there`) answers in under a microsecond
+/// before falling back to kernel queries. Set `VICTORY_STAGED_ASK_ALL=1` to
+/// query Windows for every texture as before.
 pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
+    static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let s = {
         let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
-    Some((s.read as u64, !ask || committed(s.memory, s.read)))
+    let whole = !ask
+        || if *ALL.get_or_init(|| std::env::var_os("VICTORY_STAGED_ASK_ALL").is_some_and(|v| v == "1")) {
+            committed(s.memory, s.read)
+        } else {
+            !crate::resource::at_title_address(resource) || all_there(s.memory, s.read)
+        };
+    Some((s.read as u64, whole))
+}
+
+/// Whether all of `[at, at + len)` is mapped: by the runtime's views of
+/// physical pages where any lies there, else by asking Windows ([`committed`]).
+fn all_there(at: *const u8, len: usize) -> bool {
+    match mapped_by_views()
+        .then(|| crate::inplace::shown_bytes(at as usize, len))
+        .flatten()
+    {
+        Some(there) => there >= len as u64,
+        None => committed(at, len),
+    }
 }
 
 /// Whether mapped-page queries (`committed`, `mapped_bytes`) consult the

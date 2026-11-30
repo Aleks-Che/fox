@@ -43,9 +43,10 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-// Plain release builds use mimalloc directly; diagnostics builds wrap mimalloc
-// inside `victory_gpu::copystat::Counting` as the single global allocator.
-#[cfg(not(all(windows, feature = "diagnostics")))]
+// On Windows, `victory-gpu` installs the single global allocator (`heap::Heap`,
+// mimalloc with `VICTORY_ALLOCATOR=system` fallback; wrapped by `copystat` in
+// diagnostics builds). Non-Windows targets keep mimalloc here.
+#[cfg(not(windows))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

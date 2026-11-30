@@ -2393,7 +2393,6 @@ fn send_changed() -> bool {
 static SEND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// [`SEND`], taken.
-#[cfg(feature = "diagnostics")]
 pub(crate) fn send_stats() -> [u64; 4] {
     [0, 1, 2, 3].map(|i| SEND[i].swap(0, Ordering::Relaxed))
 }
@@ -4680,8 +4679,12 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
-        let bytes = self.take_all(runs);
+        let bytes = if runs.is_empty() {
+            0
+        } else {
+            let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+            self.take_all(runs)
+        };
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
@@ -4773,6 +4776,8 @@ impl Shadow {
             }
         }
         TITLE.with_borrow_mut(|title| {
+            let mut local_runs: Vec<(usize, usize)> = Vec::new();
+            let (mut echo_same, mut echo_diff) = (0u64, 0u64);
             for (from, to, noted) in runs {
                 if !noted {
                     self.copy(from, to);
@@ -4790,15 +4795,28 @@ impl Shadow {
                     // holds it, and the parts of a refresh lie apart.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
                     if title == held {
-                        ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        echo_same += (next - at) as u64;
                     } else {
-                        ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        echo_diff += (next - at) as u64;
                         held.copy_from_slice(title);
                         self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                        let (r_from, r_to) = (at - start, next - start);
+                        match local_runs.last_mut() {
+                            Some((_, prev_to)) if *prev_to == r_from => *prev_to = r_to,
+                            _ => local_runs.push((r_from, r_to)),
+                        }
                     }
                     at = next;
                 }
+            }
+            if !local_runs.is_empty() {
+                self.card_changed_runs(local_runs.into_iter());
+            }
+            if echo_same != 0 {
+                ECHO[0].fetch_add(echo_same, Ordering::Relaxed);
+            }
+            if echo_diff != 0 {
+                ECHO[1].fetch_add(echo_diff, Ordering::Relaxed);
             }
         });
         to - from
