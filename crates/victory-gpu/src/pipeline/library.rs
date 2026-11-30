@@ -264,6 +264,39 @@ static CALLS: Mutex<Vec<(u32, &'static str, String, u64)>> = Mutex::new(Vec::new
 thread_local! {
     /// The pipeline this thread is making (its shaders), for [`CALLS`].
     static LABEL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Whether the pipeline this thread makes has static samplers
+    /// ([`with_static_samplers`]).
+    static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The pipelines this thread makes while the guard lives have static samplers
+/// (`samplers`): they are compiled directly and never loaded from or stored in
+/// the library unless `VICTORY_LIBRARY_STATIC_SAMPLERS=1`.
+///
+/// NVIDIA drivers embed static-sampler table indices into cached PSOs; across
+/// runs with different root-signature creation orders, a loaded PSO can read
+/// through the wrong sampler (e.g. unfiltered 3D color-grading LUTs in
+/// `PS_CompositeNMB`).
+pub(crate) fn with_static_samplers(samplers: bool) -> StaticSamplers {
+    StaticSamplers(STATIC_SAMPLERS.replace(samplers && !static_samplers_kept()))
+}
+
+/// Guard restoring [`STATIC_SAMPLERS`] on drop.
+pub(crate) struct StaticSamplers(bool);
+
+impl Drop for StaticSamplers {
+    fn drop(&mut self) {
+        STATIC_SAMPLERS.set(self.0);
+    }
+}
+
+/// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`: pipelines with static samplers are
+/// loaded from and stored in the library too.
+fn static_samplers_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_some_and(|v| v == "1")
+    })
 }
 
 /// Names the pipeline this thread makes next.
@@ -539,7 +572,7 @@ pub(crate) fn pipeline(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
-    let Some(library) = library() else {
+    let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
@@ -658,6 +691,37 @@ fn store_later(library: &Library) {
     };
     let stored = |Later(wide, pso)| store(library, &wide, &pso);
     drain(&LATER, locks, stored);
+}
+
+/// As [`save`], from a worker while more pipelines are still queued.
+///
+/// Every save serialises the whole library (over a gigabyte once warm); in the
+/// middle of a burst of new pipelines that competes with compilation and
+/// texture streaming. Throttled to one save every `VICTORY_LIBRARY_SAVE_BUSY_S`
+/// seconds (default 180); saves when the queue drains and at exit still run
+/// through [`save`].
+pub(crate) fn save_while_busy() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static EVERY: OnceLock<std::time::Duration> = OnceLock::new();
+    let every = *EVERY.get_or_init(|| {
+        let secs = std::env::var("VICTORY_LIBRARY_SAVE_BUSY_S")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(180);
+        std::time::Duration::from_secs(secs)
+    });
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        match *last {
+            None => {
+                *last = Some(std::time::Instant::now());
+                return;
+            }
+            Some(t) if t.elapsed() < every => return,
+            _ => *last = Some(std::time::Instant::now()),
+        }
+    }
+    save(false);
 }
 
 /// How often a save may come: `VICTORY_LIBRARY_SAVE_S` seconds, 20 by

@@ -601,6 +601,9 @@ impl HostPipeline {
                 return None;
             }
         };
+        // Skip the pipeline library when the root signature uses static samplers
+        // (their NVIDIA driver table indices can differ across processes).
+        let _samplers = super::library::with_static_samplers(!samplers.is_empty());
         let code_slice = |i: usize| -> &[u8] {
             stages
                 .get(i)

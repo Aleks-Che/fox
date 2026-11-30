@@ -60,10 +60,9 @@ if not defined VICTORY_WIDE_SPIN set "VICTORY_WIDE_SPIN=150"
 if not defined VICTORY_LAND_SKIP set "VICTORY_LAND_SKIP=1"
 rem Disable driver background shader recompilation threads (~20% frame drag).
 if not defined VICTORY_D3D12_BACKGROUND set "VICTORY_D3D12_BACKGROUND=0"
-rem Asynchronous list translation (THIN) stays off on NVIDIA while face/skin
-rem baking races remain under investigation; JOIN_PARTS joins up to 8 parts
-rem per submission within a frame (never across Present or video planes).
-if not defined VICTORY_THIN set "VICTORY_THIN=0"
+rem Asynchronous list translation (THIN=1) with inline decoration bake
+rem ordering (VICTORY_THIN_BAKE=2 default) prevents face/skin baking races.
+if not defined VICTORY_THIN set "VICTORY_THIN=1"
 if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=8"
 rem Renderer ports 1 & 5 stay opt-in: on 8 GB NVIDIA cards PORT_CBV=1 can drop
 rem road surfaces and PORT_CONSTANTS+PORT_CBV can raise a C++ exception (#15).
@@ -72,8 +71,24 @@ if not defined VICTORY_PORT_CBV set "VICTORY_PORT_CBV=0"
 if not defined VICTORY_LIBRARY_STORE_LATER set "VICTORY_LIBRARY_STORE_LATER=1"
 if not defined VICTORY_PIPELINE_WAIT_MS set "VICTORY_PIPELINE_WAIT_MS=0"
 if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
-if not defined VICTORY_LEVELS_ON_DEMAND set "VICTORY_LEVELS_ON_DEMAND=1"
-if not defined VICTORY_LEVELS_MIN_KB set "VICTORY_LEVELS_MIN_KB=4096"
+rem Package F: keep shader writes to >=1 MiB write-combined buffers on the card,
+rem enable early depth-stencil, move window buffers to VRAM, coalesce card steps,
+rem cut guard fault overhead, keep helpers hot and prioritized, and avoid tiled
+rem mip overhead on high-VRAM GPUs.
+if not defined VICTORY_WC_NO_BACK set "VICTORY_WC_NO_BACK=1"
+if not defined VICTORY_WC_NO_BACK_MIN_KB set "VICTORY_WC_NO_BACK_MIN_KB=1024"
+if not defined VICTORY_EARLY_DEPTH set "VICTORY_EARLY_DEPTH=1"
+if not defined VICTORY_CARD_WINDOWS_MB set "VICTORY_CARD_WINDOWS_MB=1024"
+if not defined VICTORY_STORE_BESIDE set "VICTORY_STORE_BESIDE=1"
+if not defined VICTORY_GUARD_HOT set "VICTORY_GUARD_HOT=50"
+if not defined VICTORY_HELPER_PRIORITY set "VICTORY_HELPER_PRIORITY=1"
+if not defined VICTORY_PASSES_HOT set "VICTORY_PASSES_HOT=1"
+if not defined VICTORY_PLACED_READS set "VICTORY_PLACED_READS=1"
+if not defined VICTORY_CARD_STEPS_JOIN set "VICTORY_CARD_STEPS_JOIN=4096"
+if not defined VICTORY_LEVELS_ON_DEMAND set "VICTORY_LEVELS_ON_DEMAND=0"
+if not defined VICTORY_RIPE_BLOCKS set "VICTORY_RIPE_BLOCKS=0"
+if not defined VICTORY_TEXTURE_CATCHUP set "VICTORY_TEXTURE_CATCHUP=0"
+if not defined VICTORY_TEXTURE_STAGE_MS set "VICTORY_TEXTURE_STAGE_MS=16"
 if not defined VICTORY_CARD_BUFFERS_MIN_KB set "VICTORY_CARD_BUFFERS_MIN_KB=64"
 if not defined VICTORY_LAND_THREADS set "VICTORY_LAND_THREADS=8"
 if not defined VICTORY_UNDER_THREADS set "VICTORY_UNDER_THREADS=8"

@@ -240,12 +240,88 @@ fn hook(hwnd: HWND) {
     }
 }
 
+/// `VICTORY_DISPLAY` (the launcher's "Display"): `fullscreen`, a window
+/// without a frame that fills its monitor; `borderless`, without a frame at
+/// the picture's size (smaller where the monitor is), centred; anything else,
+/// the window as the title made it. Applied to the title's first top-level
+/// window it activates, 3 s after that and again at 10 s: the title gives it
+/// its size in its first seconds.
+fn display_later(hwnd: HWND) {
+    static FIRST: AtomicBool = AtomicBool::new(true);
+    let Ok(mode) = std::env::var("VICTORY_DISPLAY") else { return };
+    if !matches!(mode.as_str(), "fullscreen" | "borderless")
+        || !FIRST.swap(false, Ordering::Relaxed)
+    {
+        return;
+    }
+    let at = hwnd as usize;
+    let _ = std::thread::Builder::new()
+        .name("victory-display".into())
+        .spawn(move || {
+            for (wait, front) in [(3, true), (7, false)] {
+                std::thread::sleep(Duration::from_secs(wait));
+                // SAFETY: plain calls on the title's window; one that is gone
+                // is left alone.
+                unsafe { apply_display(at as HWND, mode == "fullscreen", front) };
+            }
+        });
+}
+
+unsafe fn apply_display(hwnd: HWND, fill: bool, front: bool) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    // SAFETY: (the caller's) a window handle, checked first; out structures of
+    // the sizes the calls take.
+    unsafe {
+        if wm::IsWindow(hwnd) == 0 {
+            return;
+        }
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
+            return;
+        }
+        let m = info.rcMonitor;
+        let (aw, ah) = (m.right - m.left, m.bottom - m.top);
+        let (w, h) = if fill {
+            (aw, ah)
+        } else {
+            let mut c: RECT = std::mem::zeroed();
+            wm::GetClientRect(hwnd, &mut c);
+            let (cw, ch) = (f64::from(c.right.max(320)), f64::from(c.bottom.max(180)));
+            let fit = (f64::from(aw) / cw).min(f64::from(ah) / ch).min(1.0);
+            ((cw * fit) as i32, (ch * fit) as i32)
+        };
+        wm::SetWindowLongPtrW(
+            hwnd,
+            wm::GWL_STYLE,
+            (wm::WS_POPUP | wm::WS_VISIBLE | wm::WS_CLIPSIBLINGS) as isize,
+        );
+        wm::SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            m.left + (aw - w) / 2,
+            m.top + (ah - h) / 2,
+            w,
+            h,
+            wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW,
+        );
+        if front {
+            wm::SetForegroundWindow(hwnd);
+        }
+    }
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == wm::WM_ACTIVATE && (wparam & 0xFFFF) != 0 {
+        display_later(hwnd);
+    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {

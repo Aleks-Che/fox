@@ -176,6 +176,59 @@ fn is_software_device(device: &ID3D12Device) -> Result<bool, String> {
     Ok(false)
 }
 
+/// Picks the discrete/hardware DXGI adapter with the most dedicated VRAM, or
+/// the first hardware adapter matching `VICTORY_ADAPTER` if set. The warm-up,
+/// the host device, and DLSS/Streamline query the same card.
+pub fn hardware_adapter() -> Option<(IDXGIAdapter1, String, u64)> {
+    // SAFETY: plain DXGI queries.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut all = Vec::new();
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            let len = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            all.push((
+                adapter,
+                String::from_utf16_lossy(&desc.Description[..len]),
+                desc.DedicatedVideoMemory as u64,
+            ));
+        }
+        pick_adapter(all, std::env::var("VICTORY_ADAPTER").ok().as_deref())
+    }
+}
+
+/// The adapter [`hardware_adapter`] takes from `(adapter, name, dedicated_vram)`.
+fn pick_adapter<A>(all: Vec<(A, String, u64)>, named: Option<&str>) -> Option<(A, String, u64)> {
+    let named = named
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_lowercase);
+    let mut best: Option<(A, String, u64)> = None;
+    for a in all {
+        if let Some(n) = &named
+            && a.1.to_lowercase().contains(n.as_str())
+        {
+            return Some(a);
+        }
+        if best.as_ref().is_none_or(|b| a.2 > b.2) {
+            best = Some(a);
+        }
+    }
+    best
+}
+
 impl Host {
     /// The default adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {

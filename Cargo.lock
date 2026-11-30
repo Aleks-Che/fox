@@ -656,6 +656,7 @@ dependencies = [
  "memchr",
  "mimalloc",
  "victory-core",
+ "victory-formats",
  "victory-game",
  "victory-hle",
  "victory-loader",
@@ -720,6 +721,16 @@ dependencies = [
  "windows-core",
  "windows-sys",
  "zlib-rs",
+]
+
+[[package]]
+name = "victory-launcher"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml",
+ "windows",
+ "windows-sys",
 ]
 
 [[package]]

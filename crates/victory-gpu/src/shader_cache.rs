@@ -79,12 +79,26 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
             "VICTORY_WATER_TILE_SLOTS",
+            "VICTORY_LDS_LOOP_ATOMICS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
             if let Some(value) = std::env::var_os(name) {
                 bytes.extend_from_slice(value.as_encoded_bytes());
             }
+            bytes.push(0);
+        }
+        // Invalidate stale cached translations predating lock-free half-meet polling & `LdsOrder`.
+        bytes.extend_from_slice(b"lds_order_v2");
+        bytes.push(0);
+        // Whether pixel programs keep the console's early depth test
+        // (`VICTORY_EARLY_DEPTH=1`): keyed only while on so translations
+        // cached without it remain usable when off.
+        if victory_shader::emit::early_depth() {
+            tracing::info!(
+                "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
+            );
+            bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
         // And which clean-up passes ran over the translated code.

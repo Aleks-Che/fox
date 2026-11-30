@@ -601,11 +601,6 @@ impl Asking {
         held.push((first, last));
         Asking(first, last)
     }
-
-    /// Everything: an asking for a whole submission.
-    fn hold_all() -> Asking {
-        Asking::hold(0, usize::MAX)
-    }
 }
 
 impl Drop for Asking {
@@ -617,6 +612,77 @@ impl Drop for Asking {
         drop(held);
         ASKING.1.notify_all();
     }
+}
+
+/// Whether a submission's askings (`ask_once`, `ask_ahead`, `ask_rest`) hold
+/// only the pages they actually ask about (`Askings`) instead of all memory.
+/// On by default; `VICTORY_ASK_HOLD_ALL=1` holds all memory as before.
+fn hold_pages() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_HOLD_ALL").is_none_or(|v| v != "1"))
+}
+
+/// Page ranges held in [`ASKING`] together until dropped: all of them or none,
+/// avoiding deadlock cycles while letting non-overlapping askings run in parallel.
+struct Askings(Vec<(usize, usize)>);
+
+impl Askings {
+    fn hold(ranges: Vec<(usize, usize)>) -> Askings {
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        if held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
+            held = waited(0, || {
+                let mut held = held;
+                while held.iter().any(|&(a, b)| overlaps(&ranges, a, b)) {
+                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+                }
+                held
+            });
+        }
+        held.extend_from_slice(&ranges);
+        Askings(ranges)
+    }
+
+    fn of(ranges: Vec<(usize, usize)>) -> Askings {
+        if hold_pages() {
+            Askings::hold(ranges)
+        } else {
+            Askings::hold(vec![(0, usize::MAX)])
+        }
+    }
+}
+
+impl Drop for Askings {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        for &range in &self.0 {
+            if let Some(i) = held.iter().position(|&r| r == range) {
+                held.swap_remove(i);
+            }
+        }
+        drop(held);
+        ASKING.1.notify_all();
+    }
+}
+
+fn overlaps(ranges: &[(usize, usize)], a: usize, b: usize) -> bool {
+    let i = ranges.partition_point(|&(_, end)| end <= a);
+    ranges.get(i).is_some_and(|&(start, _)| start < b)
+}
+
+fn merged_pages(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.retain(|r| r.0 < r.1);
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
 }
 
 thread_local! {
@@ -779,7 +845,7 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     if journal().kept {
         return;
     }
-    let _all = (!held).then(Asking::hold_all);
+    let _all = (!held).then(|| Askings::of(merged_pages(pieces.clone())));
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut runs = Vec::new();
     let mut i = 0;
@@ -1041,10 +1107,16 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     }
     let mut spent = crate::timeline::span("asking: ahead");
     ask_once_end();
-    // Both parts under one hold of everything: a second hold waited for the
-    // other threads' askings again (0.5 ms a time, run fills-ab3), and no
-    // other asking comes between the two parts.
-    let _all = Asking::hold_all();
+    // Hold only the merged page ranges this submission asks about (`hold_pages`),
+    // letting descriptor-heap sync and texture threads ask about other pages in parallel.
+    let pages = merged_pages(
+        ranges
+            .iter()
+            .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
+            .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+            .collect(),
+    );
+    let _all = Askings::of(pages);
     ask_ahead_held(ranges, true);
     spent.next("asking: the rest");
     ask_rest(ranges, true);
@@ -1054,7 +1126,15 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
 fn ask_rest(ranges: &[(usize, usize)], held: bool) {
-    let _all = (!held).then(Asking::hold_all);
+    let _all = (!held).then(|| {
+        Askings::of(merged_pages(
+            ranges
+                .iter()
+                .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !refused_as_view(r.0, r.1))
+                .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+                .collect(),
+        ))
+    });
     let mut ahead = {
         let mut j = journal_mut();
         j.ahead.take()
@@ -3711,6 +3791,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
         0
     };
     crate::shadow::gpu_readonly_freed(at, ro_len);
+    crate::shadow::write_combined_freed(at, len);
     placeholders_freed(at, len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));

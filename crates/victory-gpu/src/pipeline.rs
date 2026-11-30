@@ -391,6 +391,11 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// Whether any shader of `this` matches `f` by its 16-hex-char container hash.
+pub(crate) fn shaders_any(this: This, mut f: impl FnMut(&str) -> bool) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| f(&s.hash))
+}
+
 /// A stage of the builder was dropped after all: none runs for the rest of
 /// this frame and the next (what it fed is not there).
 #[cfg(windows)]

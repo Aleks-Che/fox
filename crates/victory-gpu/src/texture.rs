@@ -110,6 +110,36 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// Linear planes the CPU writes ([`Staging::movie_plane`]): digest of
+    /// memory at last check ([`Staging::plane_unchanged`]), frame, result,
+    /// consecutive changes, and trust-until frame for active video streams.
+    plane: Option<Digest>,
+    plane_frame: u64,
+    plane_same: bool,
+    plane_changes: u32,
+    plane_trust_until: u64,
+}
+
+/// Whether a linear plane the CPU writes is uploaded again only when its
+/// memory changed (`VICTORY_PLANE_SAME=0` uploads every frame as before).
+fn plane_same() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_SAME").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: plane uploads recorded, skipped as unchanged, and bytes saved.
+static PLANES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Exact bake refreshes that found title memory remapping: read through the
+/// kernel without waiting, vs fell back to waiting ([`exact_unlocked`]).
+pub(crate) static EXACT_UNLOCKED: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether exact bake refreshes try a non-blocking kernel read before waiting
+/// on the remapping lock (`VICTORY_EXACT_NO_WAIT=0`: always wait).
+fn exact_unlocked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_NO_WAIT").is_none_or(|v| v != "0"))
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -966,6 +996,20 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let footprint = staging.footprints[0].Footprint;
         let pitch = footprint.RowPitch as usize;
         let bytes = pitch * staging.rows[0] as usize;
+        if plane_same() && staging.uploaded.load(Relaxed) && staging.plane_unchanged() {
+            let n = PLANES[1].fetch_add(1, Relaxed) + 1;
+            PLANES[2].fetch_add(bytes as u64, Relaxed);
+            if n == 1 || n.is_multiple_of(20_000) {
+                tracing::info!(
+                    left_out = n,
+                    mb = PLANES[2].load(Relaxed) >> 20,
+                    uploaded = PLANES[0].load(Relaxed),
+                    "linear planes the CPU writes: uploads skipped as unchanged (VICTORY_PLANE_SAME=0 disables)"
+                );
+            }
+            return;
+        }
+        PLANES[0].fetch_add(1, Relaxed);
         let plane = staging.clone();
         let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
             fill_plane(&plane.layout, at, len, dst, bytes, pitch);
@@ -1413,6 +1457,37 @@ impl Staging {
             && self.footprints[0].Footprint.Format == DXGI_FORMAT_R8_UNORM
     }
 
+    /// Whether a linear plane's memory matches the last check (`VICTORY_PLANE_SAME`).
+    /// Active video planes (changing 4 checks in a row) skip hashing for 30 frames.
+    fn plane_unchanged(&self) -> bool {
+        const VIDEO: u32 = 4;
+        const TRUST: u64 = 30;
+        let frame = crate::frame::current();
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if frame < last.plane_trust_until {
+            return false;
+        }
+        if last.plane.is_some() && last.plane_frame == frame {
+            return last.plane_same;
+        }
+        let (at, len) = self.memory();
+        let now = with_title(at as *const u8, len, digest);
+        let same = last.plane == Some(now);
+        last.plane = Some(now);
+        last.plane_frame = frame;
+        last.plane_same = same;
+        if same {
+            last.plane_changes = 0;
+        } else {
+            last.plane_changes += 1;
+            if last.plane_changes >= VIDEO {
+                last.plane_changes = 0;
+                last.plane_trust_until = frame + TRUST;
+            }
+        }
+        same
+    }
+
     /// Returns the bytes of title memory read.
     fn refresh_now(&self) -> usize {
         let whole = std::time::Instant::now();
@@ -1503,6 +1578,19 @@ impl Staging {
                 return self.refresh_unlocked(last, size);
             };
             mapped
+        } else if exact && exact_unlocked() {
+            match crate::watch::title_memory_reading_now() {
+                Some(mapped) => mapped,
+                None => match self.refresh_exact_unlocked(last, size) {
+                    Some(changed) => {
+                        if changed {
+                            found_blind(last);
+                        }
+                        return size;
+                    }
+                    None => waited(2, crate::watch::title_memory_reading),
+                },
+            }
         } else {
             waited(2, crate::watch::title_memory_reading)
         };
@@ -1574,6 +1662,28 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
+    }
+
+    /// Exact bake refresh while title memory is remapping ([`exact_unlocked`]):
+    /// reads whole through the kernel without blocking on the remapping lock.
+    /// Returns `None` if a page is currently unmapped so the caller waits.
+    fn refresh_exact_unlocked(&self, last: &mut Last, size: usize) -> Option<bool> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut changed = false;
+        let read = with_read(size, |read| {
+            if !crate::host::read_into(self.memory, read) {
+                return false;
+            }
+            let hash = digest(read);
+            if last.hash != Some(hash) {
+                last.hash = Some(hash);
+                self.detile(read);
+                changed = true;
+            }
+            true
+        });
+        EXACT_UNLOCKED[usize::from(!read)].fetch_add(1, Relaxed);
+        read.then_some(changed)
     }
 
     /// A refresh while the runtime is remapping title memory ([`no_wait`]):

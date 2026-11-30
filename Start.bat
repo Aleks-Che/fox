@@ -47,6 +47,8 @@ exit /b 0
 :have_dir
 :: Единый каталог кеша для прогрева и Play-VIctory.cmd
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
+:: Переключатели трансляции шейдеров должны стоять ДО прогрева кеша!
+if not defined VICTORY_EARLY_DEPTH set "VICTORY_EARLY_DEPTH=1"
 
 echo.
 echo Папка с игрой: %VICTORY_GAME_DIR%
@@ -55,10 +57,10 @@ echo.
 
 :: Проверяем, прогрет ли кеш шейдеров для текущей сборки и папки игры
 set "stamp_file=%VICTORY_CACHE_DIR%\.shaders-warmed.txt"
-set "want_stamp=%runner_sig% :: %VICTORY_GAME_DIR%"
+set "want_stamp=%runner_sig% :: %VICTORY_GAME_DIR% :: ed=%VICTORY_EARLY_DEPTH%"
 if defined VICTORY_WAVE_WIDE_ONLY (
     set "stamp_file=%VICTORY_CACHE_DIR%\.shaders-warmed-wide.txt"
-    set "want_stamp=%runner_sig% :: %VICTORY_GAME_DIR% :: %VICTORY_WAVE_WIDE_ONLY%"
+    set "want_stamp=%runner_sig% :: %VICTORY_GAME_DIR% :: ed=%VICTORY_EARLY_DEPTH% :: %VICTORY_WAVE_WIDE_ONLY%"
 )
 set "have_stamp="
 if exist "%stamp_file%" (
@@ -79,7 +81,7 @@ exit /b %rc%
 
 :save_stamp
 if not exist "%VICTORY_CACHE_DIR%" mkdir "%VICTORY_CACHE_DIR%" >nul 2>&1
->"%stamp_file%" echo "%want_stamp%"
+>"%stamp_file%" echo %want_stamp%
 echo.
 echo Прогрев шейдеров завершён.
 goto :check_pipelines
