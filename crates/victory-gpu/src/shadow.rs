@@ -4302,9 +4302,25 @@ impl Shadow {
             // changed; none for a page that is not there (left as it is, and
             // looked at again next time) or that had too many.
             type Done = Option<Vec<(usize, usize)>>;
+            struct DoneSlots(*mut Done, usize);
+            impl DoneSlots {
+                /// # Safety
+                /// Caller must guarantee exclusive access to `i < self.1`.
+                #[inline]
+                unsafe fn put(&self, i: usize, val: Done) {
+                    debug_assert!(i < self.1);
+                    // SAFETY: caller guarantees disjoint slot `i`.
+                    unsafe { *self.0.add(i) = val };
+                }
+            }
+            // SAFETY: each worker index `i < len` exclusively writes `self.0.add(i)`.
+            unsafe impl Send for DoneSlots {}
+            // SAFETY: as above.
+            unsafe impl Sync for DoneSlots {}
             let left = std::sync::atomic::AtomicI64::new(*runs_left as i64);
             let over = std::sync::atomic::AtomicBool::new(false);
-            let done: Vec<Mutex<Done>> = stale.iter().map(|_| Mutex::new(None)).collect();
+            let mut done: Vec<Done> = (0..stale.len()).map(|_| None).collect();
+            let slots = DoneSlots(done.as_mut_ptr(), done.len());
             let page_of = |i: usize| -> (usize, usize) { ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e)) };
             let one = |i: usize| {
                 let (lo, hi) = page_of(i);
@@ -4315,7 +4331,10 @@ impl Shadow {
                     // no two pages are the same.
                     let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
                     match runs {
-                        Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
+                        Ok(runs) => {
+                            // SAFETY: disjoint slot `i` owned exclusively by this task.
+                            unsafe { slots.put(i, runs) };
+                        }
                         Err(()) => over.store(true, Ordering::Relaxed),
                     }
                 }
@@ -4328,21 +4347,39 @@ impl Shadow {
                 (0..stale.len()).for_each(one);
             }
             *runs_left = left.into_inner().max(0) as usize;
-            let mut taken = Vec::new();
+            let mut taken = Vec::with_capacity(stale.len());
+            let mut total_runs = 0u64;
+            let mut total_bytes = 0u64;
+            let mut changed_runs: Vec<(usize, usize)> = Vec::new();
+            let has_card = self.card.is_some();
             for (i, runs) in done.into_iter().enumerate() {
-                let Some(runs) = runs.into_inner().unwrap_or_else(|e| e.into_inner()) else {
+                let Some(runs) = runs else {
                     continue;
                 };
                 let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
-                MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                MERGED[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                self.card_changed_runs(runs.into_iter().map(|(r, m)| (lo - start + r, lo - start + r + m)));
+                total_runs += runs.len() as u64;
+                if has_card {
+                    changed_runs.reserve(runs.len());
+                    for (r, m) in runs {
+                        total_bytes += m as u64;
+                        changed_runs.push((lo - start + r, lo - start + r + m));
+                    }
+                } else {
+                    total_bytes += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                }
                 // Taken, if the range holds all of the page that is in the
                 // copy; else the rest of it is the refresh's, which notes
                 // only whole pages, and the page is looked at again.
                 if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
                     taken.push(stale[i]);
                 }
+            }
+            if total_runs != 0 {
+                MERGED[1].fetch_add(total_runs, Ordering::Relaxed);
+                MERGED[2].fetch_add(total_bytes, Ordering::Relaxed);
+            }
+            if !changed_runs.is_empty() {
+                self.card_changed_runs(changed_runs.into_iter());
             }
             drop(before);
             drop(merging);
@@ -5241,9 +5278,9 @@ impl Shadow {
             });
         }
         let shadow = Arc::new(shadow);
-        if let Some(c) = &shadow.card {
-            let _ = c.me.set(Arc::downgrade(&shadow));
-        }
+        // Leave `card.me` unset so unbacked test shadows (which hold a dummy
+        // `ID3D12Resource` pointer) never register into global `TOUCHED` and get
+        // picked up by concurrent GPU `Host::card_before` -> `card_dirty` calls.
         std::mem::forget(shadow.clone());
         shadow
     }
@@ -5665,14 +5702,37 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
-    let before = buffers().insert(
-        (start, resource),
-        Entry {
-            end: start + len,
-            shadow: None,
-        },
-    );
-    crate::descriptor::host::bump_buffer_view_epoch();
+    let end = start.saturating_add(len);
+    let (before, overlaps_shadow) = {
+        let mut map = buffers();
+        let overlaps_below = map
+            .range(..=(start, usize::MAX))
+            .rev()
+            .take(64)
+            .any(|(_, e)| e.end > start && e.shadow.is_some());
+        let overlaps_above = !overlaps_below
+            && map
+                .range((start, 0)..(end, 0))
+                .any(|(_, e)| e.shadow.is_some());
+        let before = map.insert(
+            (start, resource),
+            Entry {
+                end,
+                shadow: None,
+            },
+        );
+        (before, overlaps_below || overlaps_above)
+    };
+    let mut bump = before.as_ref().is_some_and(|e| e.shadow.is_some()) || overlaps_shadow;
+    if !bump {
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        bump = loose
+            .range((start.saturating_sub(WINDOW), 0)..(end, 0))
+            .any(|(k, _)| k.0 + k.1 > start);
+    }
+    if bump {
+        crate::descriptor::host::bump_buffer_view_epoch();
+    }
     // A buffer made again at the same place and address: its old copy may
     // still be named by lists and descriptors, as one the title released.
     if let Some(shadow) = before.and_then(|e| e.shadow) {
@@ -5682,7 +5742,9 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    if buffers().remove(&(start, resource)).is_some() {
+    if let Some(removed) = buffers().remove(&(start, resource))
+        && removed.shadow.is_some()
+    {
         crate::descriptor::host::bump_buffer_view_epoch();
     }
 }

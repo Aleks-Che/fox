@@ -858,6 +858,15 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     })
 }
 
+/// Fast lock-free mirror of `journal().kept`, updated under `journal_mut()`.
+static ASK_ONCE_KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a submission's [`ask_once`] asking currently stands in the journal.
+#[inline]
+pub(crate) fn once_kept() -> bool {
+    ASK_ONCE_KEPT.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
 /// call that resets written pages costs 30-70 microseconds whatever the
@@ -872,6 +881,9 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    if once_kept() {
+        return;
+    }
     let mut pieces = filter_ask_pieces(ranges);
     if pieces.len() < 2 {
         return;
@@ -1116,6 +1128,12 @@ fn ask_early(every: std::time::Duration) {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
+    if once_kept() {
+        if port_journal() {
+            port7_count(P7_SKIPPED, 1);
+        }
+        return;
+    }
     // Renderer port #7: nothing to change is seen shared.
     if port_journal() {
         let j = journal();
@@ -1240,7 +1258,9 @@ fn ask_rest_pieces(pieces: &[(usize, usize)]) {
         let now = note_shared(&written);
         let mut j = journal_mut();
         j.ahead_asked = now;
-        j.kept = !ahead.is_empty();
+        let kept = !ahead.is_empty();
+        j.kept = kept;
+        ASK_ONCE_KEPT.store(kept, std::sync::atomic::Ordering::Release);
         j.ahead.set(ahead);
         return;
     }
@@ -1250,7 +1270,9 @@ fn ask_rest_pieces(pieces: &[(usize, usize)]) {
     for (page, parts) in written {
         j.notes.note(page, parts, now);
     }
-    j.kept = !ahead.is_empty();
+    let kept = !ahead.is_empty();
+    j.kept = kept;
+    ASK_ONCE_KEPT.store(kept, std::sync::atomic::Ordering::Release);
     j.ahead.set(ahead);
 }
 
@@ -1298,6 +1320,12 @@ pub(crate) fn alone_line(frames: f64) {
 /// The submission's one asking stands no longer: its refreshes are done,
 /// or title memory was written in a way the journal was not told.
 pub(crate) fn ask_once_end() {
+    if !once_kept() {
+        if port_journal() {
+            port7_count(P7_SKIPPED, 1);
+        }
+        return;
+    }
     // Renderer port #7: none standing is seen shared.
     if port_journal() && !journal().kept {
         port7_count(P7_SKIPPED, 1);
@@ -1306,6 +1334,7 @@ pub(crate) fn ask_once_end() {
     let mut j = journal_mut();
     if j.kept {
         j.kept = false;
+        ASK_ONCE_KEPT.store(false, std::sync::atomic::Ordering::Release);
         j.ahead.clear();
     }
 }
@@ -1314,14 +1343,20 @@ pub(crate) fn ask_once_end() {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    if len == 0 || !once_kept() {
+        if port_journal() {
+            port7_count(P7_SKIPPED, 1);
+        }
+        return;
+    }
     // Renderer port #7: with no asking standing there is nothing to note,
     // which is seen shared. (Standing, its number moves: alone, as before.)
-    if port_journal() && (len == 0 || !journal().kept) {
+    if port_journal() && !journal().kept {
         port7_count(P7_SKIPPED, 1);
         return;
     }
     let mut j = journal_mut();
-    if !j.kept || len == 0 {
+    if !j.kept {
         return;
     }
     let now = next_asking();
@@ -6262,5 +6297,32 @@ mod rearm_tests {
         assert_eq!(NOT_REARMED.load(Relaxed), before + 2);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn once_kept_mirrors_ask_once_lifecycle() {
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        ask_once_end();
+        assert!(!once_kept());
+        // SAFETY: fresh write-watched page owned by this test.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(at, 0);
+        ask_once(&[(at, at + PAGE)]);
+        assert!(once_kept(), "ask_once over a write-watched range sets once_kept");
+        // Calling ask_ahead / ask_ahead_done while kept leaves once_kept intact.
+        ask_ahead(&[(at, at + PAGE), (at + PAGE, at + 2 * PAGE)]);
+        ask_ahead_done();
+        assert!(once_kept());
+        ask_once_end();
+        assert!(!once_kept(), "ask_once_end clears once_kept");
+        // SAFETY: freeing our allocation.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 }

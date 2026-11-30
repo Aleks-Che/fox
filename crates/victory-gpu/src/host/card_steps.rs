@@ -715,14 +715,29 @@ impl WriterIndex {
         if shadow.in_place() || (from as u64) < start || to as u64 > start + len {
             return Err("no host copy holds all of it");
         }
-        if let Some((cov_from, cov_to)) = covering {
-            let cf = cov_from.max(start as usize);
-            let ct = cov_to.min((start + len) as usize);
-            if cf < ct && !self.has_conflict(cf, ct, &shadow) {
-                self.fast_span = Some((cf, ct, shadow.clone()));
-            }
+        let (cf, ct) = match covering {
+            Some((cov_from, cov_to)) => (cov_from.max(start as usize), cov_to.min((start + len) as usize)),
+            None => (start as usize, (start + len) as usize),
+        };
+        if cf < ct && !self.has_conflict(cf, ct, &shadow) {
+            self.fast_span = Some((cf, ct, shadow.clone()));
         }
         Ok(shadow)
+    }
+
+    /// Borrowed fast-path check for [`Self::fast_span`]: avoids `Arc::clone`
+    /// and `Arc::drop` atomic traffic across thousands of fills in the same heap.
+    #[inline]
+    fn fast_holder(&self, from: usize, to: usize) -> Option<&Arc<Shadow>> {
+        if from < to
+            && let Some((cf, ct, ref shadow)) = self.fast_span
+            && from >= cf
+            && to <= ct
+        {
+            Some(shadow)
+        } else {
+            None
+        }
     }
 }
 
@@ -869,7 +884,8 @@ type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefau
 
 /// A step done on the card.
 struct Op {
-    from: (Arc<Shadow>, usize),
+    /// Index into `take_steps`'s deduplicated `shadows` table, and source title address.
+    from: (u32, usize),
     len: usize,
     /// Its place in the buffer between.
     at: u64,
@@ -1074,15 +1090,34 @@ impl Host {
             all
         });
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
+        // Deduplicated `Arc<Shadow>` table (typically 1-3 shadows per submission)
+        // so thousands of CBV fills avoid redundant `Arc::clone`/`Arc::drop` atomics.
+        let mut shadows: Vec<Arc<Shadow>> = Vec::with_capacity(4);
+        let intern_ref = |shadows: &mut Vec<Arc<Shadow>>, s: &Arc<Shadow>| -> u32 {
+            if let Some(pos) = shadows.iter().position(|existing| Arc::ptr_eq(existing, s)) {
+                pos as u32
+            } else {
+                let idx = shadows.len() as u32;
+                shadows.push(s.clone());
+                idx
+            }
+        };
+        let intern_owned = |shadows: &mut Vec<Arc<Shadow>>, s: Arc<Shadow>| -> u32 {
+            if let Some(pos) = shadows.iter().position(|existing| Arc::ptr_eq(existing, &s)) {
+                pos as u32
+            } else {
+                let idx = shadows.len() as u32;
+                shadows.push(s);
+                idx
+            }
+        };
         // The places read (host copy, address, bytes, level) indexed into
         // `read_at`: laid out once all are known ([`lay_out`]), coalescing
         // adjacent ranges into far fewer `CopyBufferRegion` commands.
         let mut places: HashMap<(usize, usize, usize, u32), usize> =
             HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
-        let mut read_at: Vec<Place> = Vec::new();
-        let mut read_from: Vec<Arc<Shadow>> = Vec::new();
-        let mut held: HashMap<(usize, usize), Arc<Shadow>> =
-            HashMap::with_capacity_and_hasher(chosen.len(), Default::default());
+        let mut read_at: Vec<Place> = Vec::with_capacity(chosen.len());
+        let mut read_from: Vec<u32> = Vec::with_capacity(chosen.len());
         let mut room = HashMap::default();
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
@@ -1094,15 +1129,15 @@ impl Host {
             if len == 0 {
                 return Err("nothing to read");
             }
-            let from = match held.get(&(src, len)) {
-                Some(from) => from.clone(),
-                None => {
-                    let from = writers.holder(src, src + len)?;
-                    held.insert((src, len), from.clone());
-                    from
-                }
+            let (from_idx, from_ptr) = if let Some(s) = writers.fast_holder(src, src + len) {
+                let ptr = Arc::as_ptr(s) as usize;
+                (intern_ref(&mut shadows, s), ptr)
+            } else {
+                let s = writers.holder(src, src + len)?;
+                let ptr = Arc::as_ptr(&s) as usize;
+                (intern_owned(&mut shadows, s), ptr)
             };
-            let place = (Arc::as_ptr(&from) as usize, src, len, level);
+            let place = (from_ptr, src, len, level);
             let number = match places.get(&place) {
                 Some(&number) => number,
                 None => {
@@ -1110,14 +1145,14 @@ impl Host {
                         return Err("not all of what it reads is mapped");
                     }
                     read_at.push(Place {
-                        from: place.0,
+                        from: from_ptr,
                         src,
                         len,
                         level,
                         slot: false,
                         at: 0,
                     });
-                    read_from.push(from.clone());
+                    read_from.push(from_idx);
                     places.insert(place, read_at.len() - 1);
                     read_at.len() - 1
                 }
@@ -1140,7 +1175,6 @@ impl Host {
                         to: dst + len,
                         copy: true,
                     });
-                    held.retain(|&(s, l), _| !(s < dst + len && dst < s + l));
                     To::Copy(to, dst)
                 }
                 _ => match fills[i].take() {
@@ -1150,7 +1184,7 @@ impl Host {
                 },
             };
             ops.push(Op {
-                from: (from, src),
+                from: (from_idx, src),
                 len,
                 at,
                 level,
@@ -1179,18 +1213,31 @@ impl Host {
         // the title's. (One step for each host copy, over all that is read of
         // it: a flush brings a copy up to date from the first range asked for
         // to the last, whatever the steps.)
-        let mut spans: ByCopy<(Arc<Shadow>, usize, usize)> = ByCopy::default();
+        let mut src_spans: Vec<(usize, usize)> = vec![(usize::MAX, 0); shadows.len()];
+        let mut extra_spans: ByCopy<(Arc<Shadow>, usize, usize)> = ByCopy::default();
         for op in &ops {
-            let to = match &op.to {
-                To::Copy(to, dst) => Some((to, *dst)),
-                _ => None,
-            };
-            for (shadow, at) in std::iter::once((&op.from.0, op.from.1)).chain(to) {
-                let span = spans.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| (shadow.clone(), at, at + op.len));
-                (span.1, span.2) = (span.1.min(at), span.2.max(at + op.len));
+            let s = &mut src_spans[op.from.0 as usize];
+            s.0 = s.0.min(op.from.1);
+            s.1 = s.1.max(op.from.1 + op.len);
+            if let To::Copy(to, dst) = &op.to {
+                if let Some(pos) = shadows.iter().position(|existing| Arc::ptr_eq(existing, to)) {
+                    let s = &mut src_spans[pos];
+                    s.0 = s.0.min(*dst);
+                    s.1 = s.1.max(*dst + op.len);
+                } else {
+                    let span = extra_spans
+                        .entry(Arc::as_ptr(to) as usize)
+                        .or_insert_with(|| (to.clone(), *dst, *dst + op.len));
+                    (span.1, span.2) = (span.1.min(*dst), span.2.max(*dst + op.len));
+                }
             }
         }
-        for (shadow, from, to) in spans.into_values() {
+        for (shadow, (from, to)) in shadows.iter().zip(src_spans) {
+            if from < to {
+                shadow.refresh(&own.list, from as u64, (to - from) as u64);
+            }
+        }
+        for (shadow, from, to) in extra_spans.into_values() {
             shadow.refresh(&own.list, from as u64, (to - from) as u64);
         }
         let mut copied = Vec::new();
@@ -1208,7 +1255,7 @@ impl Host {
                 .iter()
                 .filter(|s| s.level == level)
                 .map(|s| {
-                    let from = &read_from[s.first];
+                    let from = &shadows[read_from[s.first] as usize];
                     (&from.buffer, from.offset(s.src as u64), s.at, s.len as u64)
                 })
                 .collect();
@@ -1257,7 +1304,7 @@ impl Host {
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
-        noted(&ops);
+        noted(&ops, &shadows);
         let mut taken_steps: Vec<(usize, Vec<bool>)> = Vec::new();
         let mut last_list: Option<usize> = None;
         for &(i, _) in &chosen {
@@ -1310,7 +1357,7 @@ type Noted = std::collections::HashMap<(usize, (u64, u64), (u64, u64)), (u64, us
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
 
 #[cfg(feature = "diagnostics")]
-fn noted(ops: &[Op]) {
+fn noted(ops: &[Op], shadows: &[Arc<Shadow>]) {
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Default::default);
     for op in ops {
@@ -1318,7 +1365,7 @@ fn noted(ops: &[Op]) {
             To::Copy(to, dst) => (to.span(), *dst),
             To::Slot(..) | To::Buffer(_) => ((0, 0), 0),
         };
-        let e = noted.entry((op.len, op.from.0.span(), to)).or_default();
+        let e = noted.entry((op.len, shadows[op.from.0 as usize].span(), to)).or_default();
         *e = (e.0 + 1, op.from.1, dst);
     }
 }

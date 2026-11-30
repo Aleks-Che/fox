@@ -603,6 +603,10 @@ pub(crate) struct State {
     /// `host_root_kind` is 0 = unset, 1 = CBV, 2 = SRV, 3 = UAV, 4 = Table.
     host_root_kind: [[u8; 32]; 2],
     host_root_gpu: [[u64; 32]; 2],
+    /// Root 32-bit constant parameters currently bound per bind point
+    /// (0 = graphics, 1 = compute); up to 4 inline stage slots, cleared on
+    /// root signature change or replay.
+    host_root_consts: [[RootConstSlot; 4]; 2],
     /// Cached `root_view(list, address, srv)` GPU addresses for `root_view_epoch`:
     /// `(address | (u64::from(srv) << 63)) -> gpu`.
     root_views: std::collections::HashMap<u64, u64, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -641,6 +645,23 @@ const ROOT_CBV: u8 = 1;
 const ROOT_SRV: u8 = 2;
 const ROOT_UAV: u8 = 3;
 const ROOT_TABLE: u8 = 4;
+
+#[derive(Clone, Copy)]
+struct RootConstSlot {
+    param: u32,
+    len: u8,
+    values: [u32; 64],
+}
+
+impl Default for RootConstSlot {
+    fn default() -> Self {
+        Self {
+            param: 0,
+            len: 0,
+            values: [0; 64],
+        }
+    }
+}
 
 fn bind_cache() -> bool {
     static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1616,7 +1637,8 @@ impl State {
     pub(crate) fn replay(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
-        self.host_root_kind = [[0; 32]; 2];
+        self.clear_root_bindings(false);
+        self.clear_root_bindings(true);
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.host_vb_mask = 0;
@@ -1807,7 +1829,64 @@ impl State {
 
     #[inline]
     fn clear_root_bindings(&mut self, compute: bool) {
-        self.host_root_kind[usize::from(compute)] = [0; 32];
+        let side = usize::from(compute);
+        self.host_root_kind[side] = [0; 32];
+        for slot in &mut self.host_root_consts[side] {
+            slot.len = 0;
+        }
+    }
+
+    #[inline]
+    fn invalidate_root_consts(&mut self, compute: bool, param: u32) {
+        for slot in &mut self.host_root_consts[usize::from(compute)] {
+            if slot.len != 0 && slot.param == param {
+                slot.len = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn root_consts_unchanged(&mut self, compute: bool, param: u32, values: &[u32]) -> bool {
+        if !bind_cache() || values.is_empty() || values.len() > 64 {
+            return false;
+        }
+        let side = usize::from(compute);
+        let slots = &mut self.host_root_consts[side];
+        let mut empty = None;
+        for (i, slot) in slots.iter_mut().enumerate() {
+            if slot.len != 0 && slot.param == param {
+                if slot.len as usize == values.len() && &slot.values[..values.len()] == values {
+                    return true;
+                }
+                slot.len = values.len() as u8;
+                slot.values[..values.len()].copy_from_slice(values);
+                return false;
+            }
+            if slot.len == 0 && empty.is_none() {
+                empty = Some(i);
+            }
+        }
+        let target = empty.unwrap_or(0);
+        let slot = &mut slots[target];
+        slot.param = param;
+        slot.len = values.len() as u8;
+        slot.values[..values.len()].copy_from_slice(values);
+        false
+    }
+
+    #[inline]
+    fn set_root_consts(&mut self, l: &ID3D12GraphicsCommandList, compute: bool, param: u32, values: &[u32]) {
+        if self.root_consts_unchanged(compute, param, values) {
+            return;
+        }
+        // SAFETY: an open list; `values` covers the parameter.
+        unsafe {
+            if compute {
+                l.SetComputeRoot32BitConstants(param, values.len() as u32, values.as_ptr().cast(), 0);
+            } else {
+                l.SetGraphicsRoot32BitConstants(param, values.len() as u32, values.as_ptr().cast(), 0);
+            }
+        }
     }
 
     #[inline]
@@ -2176,14 +2255,7 @@ impl State {
                     self.user.clear();
                     self.user.extend_from_slice(values);
                 }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    }
-                }
+                self.set_root_consts(l, compute, param, values);
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
@@ -3620,6 +3692,7 @@ impl State {
             if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_THREADS_X) {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
+                self.invalidate_root_consts(true, param);
             }
         }
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
@@ -4359,7 +4432,7 @@ impl State {
                     *at = epoch;
                     seen.clear();
                 }
-                seen.iter().find(|(k, _)| k == key).map(|&(_, depth)| depth)
+                seen.get(key).copied()
             });
             if let Some(depth) = known {
                 if depth {
@@ -4395,7 +4468,7 @@ impl State {
                             seen.clear();
                         }
                         if seen.len() < 256 {
-                            seen.push((key, depth));
+                            seen.insert(key, depth);
                         }
                     });
                 }
@@ -4550,8 +4623,9 @@ impl State {
                 TESTED_DEPTH.set((depth_before.0, false));
                 let title_first = heap.index(table).filter(|first| first + own_count <= host.count());
                 if let Some(title) = title_first {
+                    let frame = crate::frame::current();
                     for k in (0..own_count).filter(|&k| own_count <= 64 || group.entry(k).is_some()) {
-                        host.slot_tabled(title + k);
+                        host.slot_tabled_at(title + k, frame);
                     }
                 }
                 let mut aliased = false;
@@ -4616,8 +4690,9 @@ impl State {
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
             if let Some(title) = title_first {
+                let frame = crate::frame::current();
                 for k in (0..own_count).filter(|&k| own_count <= 64 || group.entry(k).is_some()) {
-                    host.slot_tabled(title + k);
+                    host.slot_tabled_at(title + k, frame);
                 }
             }
             let list_views = crate::descriptor::host::list_views();
@@ -5342,66 +5417,74 @@ impl State {
             }
         };
         // Joined to the run before it, or weighed for the frame line
-        // (`crate::indirect::merge`).
+        // (`crate::indirect::merge`). In non-diagnostics builds with merging off,
+        // skip the two per-draw `list.indirect_run()` mutex locks and global
+        // merge-verdict counters completely (~16,200 mutex locks/frame saved).
         use crate::indirect::merge;
-        #[cfg(feature = "diagnostics")]
-        let rt_stamping = kind == DISPATCH && crate::host::rtstamps::on();
-        #[cfg(not(feature = "diagnostics"))]
-        let rt_stamping = false;
-        let march_ambient = kind == DISPATCH
-            && crate::ambient::march() != 0.0
-            && crate::ambient::on()
-            && p.stages.first().is_some_and(|s| s.shader.ambient == Some(crate::ambient::Role::March));
-        let call = merge::Call {
-            calls: list.title_calls(),
-            rebinds: self.rebinds(),
-            kind,
-            pipeline: p.pso.as_raw() as usize,
-            single: max == 1 && count.is_none(),
-            alone: crate::pipeline::is_builder(self.pipeline as This)
-                || (kind == MESH && mesh_test() == 2)
-                || rt_stamping
-                || march_ambient,
-            clamped,
-            epoch: list.epoch(),
-            buffer: bounded.as_raw() as usize,
-            at,
-            step,
-        };
         let joining = merge::on();
-        let verdict;
-        let joined = {
-            let mut run = list.indirect_run();
-            verdict = merge::verdict(run.as_ref().map(|(r, _)| r), &call);
-            // One record more for the execution held back, recorded with a
-            // signature of the run's step; this one's binding would be the
-            // same as the run's.
-            let joined = verdict == merge::Verdict::Joins
-                && joining
-                && match run.as_mut() {
-                    Some((r, Some(held))) => match host_signature(kind, r.step) {
-                        Some(signature) => {
-                            if held.signature.as_raw() != signature.as_raw() {
-                                held.signature = ID3D12CommandSignature::clone(signature);
+        let track_merge = joining || cfg!(feature = "diagnostics");
+        let (call_opt, verdict, joined) = if track_merge {
+            #[cfg(feature = "diagnostics")]
+            let rt_stamping = kind == DISPATCH && crate::host::rtstamps::on();
+            #[cfg(not(feature = "diagnostics"))]
+            let rt_stamping = false;
+            let march_ambient = kind == DISPATCH
+                && crate::ambient::march() != 0.0
+                && crate::ambient::on()
+                && p.stages.first().is_some_and(|s| s.shader.ambient == Some(crate::ambient::Role::March));
+            let call = merge::Call {
+                calls: list.title_calls(),
+                rebinds: self.rebinds(),
+                kind,
+                pipeline: p.pso.as_raw() as usize,
+                single: max == 1 && count.is_none(),
+                alone: crate::pipeline::is_builder(self.pipeline as This)
+                    || (kind == MESH && mesh_test() == 2)
+                    || rt_stamping
+                    || march_ambient,
+                clamped,
+                epoch: list.epoch(),
+                buffer: bounded.as_raw() as usize,
+                at,
+                step,
+            };
+            let verdict;
+            let joined = {
+                let mut run = list.indirect_run();
+                verdict = merge::verdict(run.as_ref().map(|(r, _)| r), &call);
+                // One record more for the execution held back, recorded with a
+                // signature of the run's step; this one's binding would be the
+                // same as the run's.
+                let joined = verdict == merge::Verdict::Joins
+                    && joining
+                    && match run.as_mut() {
+                        Some((r, Some(held))) => match host_signature(kind, r.step) {
+                            Some(signature) => {
+                                if held.signature.as_raw() != signature.as_raw() {
+                                    held.signature = ID3D12CommandSignature::clone(signature);
+                                }
+                                r.join(&call, call.epoch);
+                                true
                             }
-                            r.join(&call, call.epoch);
-                            true
-                        }
-                        None => false,
-                    },
-                    _ => false,
-                };
-            if !joined {
-                // What is held back runs before this binding; a binding
-                // that fails halfway leaves the list as no run's.
-                list.record_held(&mut run);
-                if let Some((r, _)) = run.as_mut() {
-                    r.settled = false;
+                            None => false,
+                        },
+                        _ => false,
+                    };
+                if !joined {
+                    // What is held back runs before this binding; a binding
+                    // that fails halfway leaves the list as no run's.
+                    list.record_held(&mut run);
+                    if let Some((r, _)) = run.as_mut() {
+                        r.settled = false;
+                    }
                 }
-            }
-            joined
+                joined
+            };
+            merge::count(verdict, joined);
+            (Some(call), verdict, joined)
+        } else {
+            (None, merge::Verdict::First, false)
         };
-        merge::count(verdict, joined);
         if !joined {
             // (After the clamp of the arguments, which has its own pipeline.)
             self.march(list, p);
@@ -5425,8 +5508,12 @@ impl State {
             list.note_op(|| {
                 self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
             });
-            let epoch = list.epoch();
-            if joining && call.single && !call.alone {
+            if let Some(call) = call_opt
+                && joining
+                && call.single
+                && !call.alone
+            {
+                let epoch = list.epoch();
                 // Held back for the next ones to join.
                 *list.indirect_run() = Some((
                     merge::Run::of(&call, epoch),
@@ -5461,10 +5548,13 @@ impl State {
                 if stamp.is_some() {
                     crate::host::rtstamps::after(&list.list, stamp, self.stamp_kind(p), p.pso.as_raw() as usize, &p.name);
                 }
-                let mut run = list.indirect_run();
-                match run.as_mut() {
-                    Some((r, _)) if verdict == merge::Verdict::Joins => r.join(&call, epoch),
-                    _ => *run = Some((merge::Run::of(&call, epoch), None)),
+                if let Some(call) = call_opt {
+                    let epoch = list.epoch();
+                    let mut run = list.indirect_run();
+                    match run.as_mut() {
+                        Some((r, _)) if verdict == merge::Verdict::Joins => r.join(&call, epoch),
+                        _ => *run = Some((merge::Run::of(&call, epoch), None)),
+                    }
                 }
             }
         }
@@ -5508,6 +5598,9 @@ impl State {
 /// the list's run is no longer one the next execution can join without
 /// binding again ([`crate::indirect::merge`]).
 fn unsettle_indirect(list: &HostList) {
+    if !crate::indirect::merge::on() && !cfg!(feature = "diagnostics") {
+        return;
+    }
     list.flush_indirect();
     if let Some((run, _)) = list.indirect_run().as_mut() {
         run.settled = false;
@@ -5755,8 +5848,10 @@ type SameEntry = (u64, usize, ResourceType, [u64; 4], usize);
 thread_local! {
     /// Non-UAV entries of non-fresh tables that the list at this epoch
     /// ([`HostList::epoch`]) already brought up to date (`VICTORY_TABLE_SAME=1`).
-    static SAME_ENTRIES: std::cell::RefCell<(u64, Vec<(SameEntry, bool)>)> =
-        const { std::cell::RefCell::new((0, Vec::new())) };
+    static SAME_ENTRIES: std::cell::RefCell<(
+        u64,
+        std::collections::HashMap<SameEntry, bool, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    )> = std::cell::RefCell::new((0, std::collections::HashMap::default()));
 }
 
 /// Whether an entry of a table not made afresh, read again in a list for the
@@ -6357,5 +6452,26 @@ void main() { output.Store(0, a); output.Store(4, b); }
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
         state.tables_done();
+    }
+
+    #[test]
+    fn root_const_cache_skips_unchanged_and_invalidates() {
+        let mut state = State::default();
+        assert!(!state.root_consts_unchanged(false, 0, &[1, 2, 3]));
+        assert!(state.root_consts_unchanged(false, 0, &[1, 2, 3]));
+        // Different compute/graphics side is tracked independently.
+        assert!(!state.root_consts_unchanged(true, 0, &[1, 2, 3]));
+        assert!(state.root_consts_unchanged(true, 0, &[1, 2, 3]));
+        // Changed value triggers rebind and caches new value.
+        assert!(!state.root_consts_unchanged(false, 0, &[1, 2, 4]));
+        assert!(state.root_consts_unchanged(false, 0, &[1, 2, 4]));
+        // Single-param invalidation only clears that param on that side.
+        state.invalidate_root_consts(true, 0);
+        assert!(!state.root_consts_unchanged(true, 0, &[1, 2, 3]));
+        assert!(state.root_consts_unchanged(false, 0, &[1, 2, 4]));
+        // Full bind-point clear invalidates all params on that side only.
+        state.clear_root_bindings(false);
+        assert!(!state.root_consts_unchanged(false, 0, &[1, 2, 4]));
+        assert!(state.root_consts_unchanged(true, 0, &[1, 2, 3]));
     }
 }

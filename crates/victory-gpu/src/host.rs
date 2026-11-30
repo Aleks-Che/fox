@@ -477,11 +477,17 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
-    // Release any stale COM references cached across recordings in worker
-    // threads' `ListViews` buffer caches before idle shadow reclamation runs.
-    crate::descriptor::host::bump_buffer_view_epoch();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    let pressured = crate::residency::pressured();
+    // Release stale COM references in worker threads' `ListViews` buffer caches
+    // when under memory pressure or periodically (every 15 s) instead of every
+    // second so warm descriptor caches stay hot across frames.
+    static LAST_VIEW_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if pressured || now.saturating_sub(LAST_VIEW_EPOCH.load(Ordering::Relaxed)) >= 15_000 {
+        LAST_VIEW_EPOCH.store(now, Ordering::Relaxed);
+        crate::descriptor::host::bump_buffer_view_epoch();
+    }
+    if pressured {
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
@@ -1444,6 +1450,9 @@ pub(crate) struct HostList {
     /// Fast-path flag: true only when at least one `TwinUse` has `writing == true`,
     /// avoiding a `twins` mutex lock on every draw/dispatch.
     twins_writing: AtomicBool,
+    /// Set once `self.twins` becomes non-empty so `prelude` skips locking `twins`
+    /// and avoids allocating twin-copy scratch containers on lists without twins.
+    has_twins: AtomicBool,
     /// Set once `deferred.prelude_uploads` is non-empty so `prelude_uploads`
     /// skips locking `deferred` on lists with none.
     has_prelude_uploads: AtomicBool,
@@ -4224,6 +4233,27 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// may write and that the title wrote since it was last copied. The
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
 /// the title's bytes there would reach the card a submission late.
+fn filter_stale_under_flights(
+    mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    if spans.is_empty() {
+        return spans;
+    }
+    if late_exact() {
+        // The title's bytes are put in beside the flights' writes; a
+        // settle is still due where that could not be done. At most this
+        // many changed runs go up to copies in the card's memory, each a
+        // copy of its own there. With [`card_steps`] the pages of the
+        // title's ring of constants come here too, which were waited for
+        // before: hundreds of short runs each, at about 1.5 us a run.
+        let mut runs_left = if card_steps::stage() > 0 { 4096 } else { 512 };
+        spans.retain(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
+        return spans;
+    }
+    spans.retain(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from));
+    spans
+}
+
 fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
     use std::sync::Arc;
     // Per copy, the span of what is refreshed (a flush brings that much
@@ -4248,19 +4278,7 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
             }
         }
     }
-    if late_exact() {
-        // The title's bytes are put in beside the flights' writes; a
-        // settle is still due where that could not be done. At most this
-        // many changed runs go up to copies in the card's memory, each a
-        // copy of its own there. With [`card_steps`] the pages of the
-        // title's ring of constants come here too, which were waited for
-        // before: hundreds of short runs each, at about 1.5 us a run.
-        let mut runs_left = if card_steps::stage() > 0 { 4096 } else { 512 };
-        spans.retain(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
-        return spans;
-    }
-    spans.retain(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from));
-    spans
+    filter_stale_under_flights(spans)
 }
 
 /// How many parts of submissions, and lists, the line's thread gives to the
@@ -5400,6 +5418,7 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 twins_writing: AtomicBool::new(false),
+                has_twins: AtomicBool::new(false),
                 has_prelude_uploads: AtomicBool::new(false),
                 prelude,
                 pipelines,
@@ -7248,17 +7267,33 @@ impl Host {
         let mut settled = std::time::Duration::ZERO;
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
+        // Gather shadows with pending in-flight GPU writes in the exact same
+        // pass so `stale_under_flights` avoids rescanning every list's steps.
         if crate::watch::once() {
             let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+            let mut pending: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+            let mut pending_places: ByCopy<Option<usize>> = ByCopy::default();
             for list in runs {
                 for step in &list.deferred().copies {
-                    if let Step::Refresh(shadow, address, len) = step
-                        && shadow.asked_ahead()
-                    {
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*address, *address + *len));
-                        *span = (span.0.min(*address), span.1.max(*address + *len));
+                    if let Step::Refresh(shadow, address, len) = step {
+                        let key = std::sync::Arc::as_ptr(shadow) as usize;
+                        let end = *address + *len;
+                        if shadow.asked_ahead() {
+                            let span = spans.entry(key).or_insert((*address, end));
+                            *span = (span.0.min(*address), span.1.max(end));
+                        }
+                        if behind {
+                            let place = pending_places.entry(key).or_insert_with(|| {
+                                shadow.writes_pending().then(|| {
+                                    pending.push((shadow.clone(), *address, end));
+                                    pending.len() - 1
+                                })
+                            });
+                            if let Some(i) = *place {
+                                let s = &mut pending[i];
+                                (s.1, s.2) = (s.1.min(*address), s.2.max(end));
+                            }
+                        }
                     }
                 }
             }
@@ -7280,7 +7315,7 @@ impl Host {
                     upcheck::reads(runs);
                 }
             }
-            let stale = if behind { stale_under_flights(runs) } else { Vec::new() };
+            let stale = if behind { filter_stale_under_flights(pending) } else { Vec::new() };
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
                 self.settle_stale(&mut submitted, runs, stale, &ranges);
@@ -8190,6 +8225,7 @@ impl HostList {
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins_writing.store(false, Ordering::Relaxed);
+        self.has_twins.store(false, Ordering::Relaxed);
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -8385,6 +8421,7 @@ impl HostList {
         };
         let side = usize::from(colour);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        self.has_twins.store(true, Ordering::Relaxed);
         let u = twins
             .entry(std::sync::Arc::as_ptr(&twin) as usize)
             .or_insert_with(|| TwinUse {
@@ -8597,6 +8634,50 @@ impl HostList {
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        // Common fast path (~98% of lists): no depth/colour twins and no prelude
+        // texture uploads — skip locking `self.twins` and avoid allocating the
+        // `copying` HashMap and copy/aliasing vectors completely.
+        if uploads.is_empty() && !self.has_twins.load(Ordering::Relaxed) {
+            if states.is_empty() {
+                return None;
+            }
+            let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+            for (first, last, copy) in states.values() {
+                let real = copy.state.swap(*last, Ordering::Relaxed);
+                if real != *first {
+                    barriers.push(transition(&copy.texture, host_state(real), host_state(*first)));
+                }
+            }
+            drop(states);
+            if barriers.is_empty() {
+                return None;
+            }
+            let mut slot = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                let taken = if prelude_pool() {
+                    PRELUDES.lock().unwrap_or_else(|e| e.into_inner()).pop()
+                } else {
+                    None
+                };
+                *slot = taken.or_else(|| host().and_then(|h| h.make_prelude()));
+            }
+            let Some((allocator, list)) = slot.as_ref() else {
+                fail(format_args!("no host list for a state prelude"));
+            };
+            // SAFETY: the prelude is not executing (every submission is waited
+            // for); the textures are live.
+            let recorded = unsafe {
+                allocator.Reset().and_then(|()| {
+                    list.Reset(allocator, None)?;
+                    list.ResourceBarrier(&barriers);
+                    list.Close()
+                })
+            };
+            if let Err(e) = recorded {
+                fail(format_args!("a host state prelude did not record ({e})"));
+            }
+            return list.cast().ok();
+        }
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         if twins.is_empty() && uploads.is_empty() && states.is_empty() {
             return None;
@@ -10547,7 +10628,7 @@ impl Batch {
             SPLIT[6].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
             return;
         }
-        let ahead = spans.len() > 1;
+        let ahead = spans.len() > 1 && !crate::watch::once_kept();
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             if !ranges.is_empty() {
@@ -10720,7 +10801,7 @@ impl Batch {
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        let ahead = self.refreshes.len() > 1 && !crate::watch::once_kept();
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self

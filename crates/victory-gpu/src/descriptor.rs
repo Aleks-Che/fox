@@ -1643,6 +1643,7 @@ pub(crate) fn forget_resource(resource: usize, is_buffer: bool) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    let mut removed_any = false;
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
         // Entries freed through a view's other resource may hold another
@@ -1656,10 +1657,11 @@ pub(crate) fn forget_resource(resource: usize, is_buffer: bool) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
+        removed_any = true;
     }
     drop(views);
     #[cfg(windows)]
-    if is_buffer {
+    if is_buffer && removed_any {
         host::bump_buffer_view_epoch();
     }
     #[cfg(not(windows))]
