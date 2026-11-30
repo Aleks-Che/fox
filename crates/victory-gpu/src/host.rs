@@ -525,6 +525,26 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
 }
 
+/// Batched [`retire_resource`]: acquires `RETIRED` once for the whole batch.
+pub(crate) fn retire_resources(mut objects: Vec<ID3D12Resource>) {
+    if objects.is_empty() {
+        return;
+    }
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        RETIREMENTS[0].fetch_add(objects.len() as u64, Ordering::Relaxed);
+        drop(objects);
+        return;
+    }
+    RETIREMENTS[1].fetch_add(objects.len() as u64, Ordering::Relaxed);
+    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    retired.reserve(objects.len());
+    for object in objects.drain(..) {
+        retired.push_back((started, Retired::Resource(object)));
+    }
+}
+
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
 /// is reset, about two frames: the device losses of the night of 2026-11-25
@@ -1044,6 +1064,11 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// The host GPU if already created, without initializing it.
+pub(crate) fn host_made() -> Option<&'static Host> {
+    HOST.get().and_then(|o| o.as_ref())
+}
+
 fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
@@ -1119,6 +1144,9 @@ fn create() -> windows::core::Result<Host> {
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
+        // Static samplers in one deterministic order across every process so
+        // the NVIDIA driver's pipeline cache finds them on every launch.
+        crate::pipeline::samplers::prime(&device);
         // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
         // driver compiling shaders again on the "D3D Background Thread"s,
         // for minutes after pipelines were made or loaded) is switched off.
@@ -1413,6 +1441,9 @@ pub(crate) struct HostList {
     /// Fast-path flag: true only when at least one `TwinUse` has `writing == true`,
     /// avoiding a `twins` mutex lock on every draw/dispatch.
     twins_writing: AtomicBool,
+    /// Set once `deferred.prelude_uploads` is non-empty so `prelude_uploads`
+    /// skips locking `deferred` on lists with none.
+    has_prelude_uploads: AtomicBool,
     /// The list that runs those transitions just before this one, taken from
     /// [`PRELUDES`] when needed and returned at reset (`VICTORY_PRELUDE_POOL`).
     prelude: Mutex<Option<Prelude>>,
@@ -3285,6 +3316,68 @@ enum Step {
     Placed(place::Placed),
 }
 
+/// A pooled mapped buffer used by [`HostList::upload`].
+struct ListUpload {
+    buffer: ID3D12Resource,
+    data: usize,
+    size: u64,
+    shared: bool,
+}
+// SAFETY: D3D12 resources are free-threaded; the persistent mapping is
+// exclusively written by the owning list while checked out, and returned
+// only when no other reference remains (`references(&u.buffer) == 1`).
+unsafe impl Send for ListUpload {}
+
+const LIST_UPLOAD_MAX_BUCKET: u64 = 16 << 20;
+const LIST_UPLOAD_POOL_LIMIT: u64 = 64 << 20;
+const LIST_UPLOAD_POOL_PRESSURED: u64 = 16 << 20;
+
+static LIST_UPLOAD_POOL: Mutex<(Vec<ListUpload>, u64)> = Mutex::new((Vec::new(), 0));
+
+fn take_list_upload(host: &Host, size: u64, shared: bool) -> Option<ListUpload> {
+    let alloc_size = size.max(64 << 10).next_power_of_two();
+    if alloc_size <= LIST_UPLOAD_MAX_BUCKET {
+        let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = pool.0.iter().position(|u| u.shared == shared && u.size == alloc_size) {
+            let item = pool.0.swap_remove(pos);
+            pool.1 = pool.1.saturating_sub(item.size);
+            return Some(item);
+        }
+    }
+    let make_size = if alloc_size <= LIST_UPLOAD_MAX_BUCKET { alloc_size } else { size };
+    let (buffer, data) = if shared { host.shared_buffer(make_size)? } else { host.upload_buffer(make_size)? };
+    name(&buffer, || format!("list upload {make_size:#x}"));
+    Some(ListUpload { buffer, data: data as usize, size: make_size, shared })
+}
+
+fn give_list_uploads(uploads: Vec<ListUpload>) {
+    if uploads.is_empty() {
+        return;
+    }
+    let limit = if crate::residency::pressured() {
+        LIST_UPLOAD_POOL_PRESSURED
+    } else {
+        LIST_UPLOAD_POOL_LIMIT
+    };
+    let mut dropped = Vec::new();
+    {
+        let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        for u in uploads {
+            if u.size <= LIST_UPLOAD_MAX_BUCKET
+                && references(&u.buffer) == 1
+                && pool.1.saturating_add(u.size) <= limit
+            {
+                pool.1 += u.size;
+                pool.0.push(u);
+            } else {
+                dropped.push(u);
+            }
+        }
+    }
+    // Drop any excess or externally referenced buffers outside the pool mutex.
+    drop(dropped);
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -3293,8 +3386,13 @@ struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
+    /// Pooled per-copy upload buffers returned to [`LIST_UPLOAD_POOL`] when dropped.
+    pooled_uploads: Vec<ListUpload>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
+    /// Title textures whose upload the list's prelude records if the check at
+    /// submission finds it due (`crate::texture::prelude_uploads`).
+    prelude_uploads: Vec<crate::texture::PreludeUpload>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -3350,6 +3448,15 @@ impl Deferred {
         self.uploads.push(buffer);
     }
 
+    /// Holds a pooled upload buffer until the list is reset and returns it to
+    /// [`LIST_UPLOAD_POOL`] on drop.
+    fn hold_pooled_upload(&mut self, upload: ListUpload) {
+        ALIVE[6].fetch_add(1, Ordering::Relaxed);
+        ALIVE[7].fetch_add(upload.size, Ordering::Relaxed);
+        self.upload_bytes += upload.size;
+        self.pooled_uploads.push(upload);
+    }
+
     /// The steps recorded last write title memory: what was brought up to
     /// date before them is not any more.
     fn title_written(&mut self) {
@@ -3361,8 +3468,13 @@ impl Deferred {
 
 impl Drop for Deferred {
     fn drop(&mut self) {
+        // Drop `copies` first so `Step::Fill(_, _, _, Some(FillTo::Buffer(..)))`
+        // releases its local clones before `give_list_uploads` checks `references == 1`.
+        self.copies.clear();
+        let count = self.uploads.len() + self.pooled_uploads.len();
         give_chunks(std::mem::take(&mut self.plane_uploads));
-        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        give_list_uploads(std::mem::take(&mut self.pooled_uploads));
+        ALIVE[6].fetch_sub(count as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
 }
@@ -5282,6 +5394,7 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 twins_writing: AtomicBool::new(false),
+                has_prelude_uploads: AtomicBool::new(false),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -7186,7 +7299,8 @@ impl Host {
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude() {
+            let uploads = list.prelude_uploads(&mut batch);
+            if let Some(prelude) = list.prelude(&uploads) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
@@ -8068,6 +8182,7 @@ impl HostList {
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins_writing.store(false, Ordering::Relaxed);
+        self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8469,15 +8584,18 @@ impl HostList {
     /// states become those the list ends with. For depth textures with a
     /// colour twin it first copies the side the list uses as it finds it
     /// from the other, if a list submitted earlier left it behind.
-    fn prelude(&self) -> Option<ID3D12CommandList> {
+    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        if twins.is_empty() && uploads.is_empty() && states.is_empty() {
+            return None;
+        }
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
         let mut syncs = Vec::new();
-        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         for u in twins.values() {
             let real = u.twin.behind.load(Ordering::Relaxed);
             let mut behind = [real & 1 != 0, real & 2 != 0];
@@ -8524,13 +8642,39 @@ impl HostList {
                 }
             }
         }
+        let mut aliasing = Vec::new();
+        for (upload, first_upload) in uploads {
+            let copy = &upload.copy;
+            let key = std::sync::Arc::as_ptr(copy) as usize;
+            if crate::pool::on() && *first_upload && in_card_heap(&copy.texture) {
+                aliasing.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                            pResourceBefore: std::mem::ManuallyDrop::new(None),
+                            // SAFETY: a borrowed pointer the barrier never releases.
+                            pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
+                        }),
+                    },
+                });
+            }
+            let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+            if real != COPY_DEST {
+                to_copy.push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
+                if !states.contains_key(&key) {
+                    barriers.push(transition(&copy.texture, host_state(COPY_DEST), host_state(real)));
+                }
+            }
+            copying.insert(key, COPY_DEST);
+        }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
-            let real = copying.get(key).copied().unwrap_or(real);
+            let real = if copying.is_empty() { real } else { copying.get(key).copied().unwrap_or(real) };
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
         let mut slot = self.prelude.lock().unwrap_or_else(|e| e.into_inner());
@@ -8550,11 +8694,17 @@ impl HostList {
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
+                if !aliasing.is_empty() {
+                    list.ResourceBarrier(&aliasing);
+                }
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
                 for (depth, twin, colour) in &syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
+                }
+                for (upload, _) in uploads {
+                    upload.record(list);
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
@@ -8566,6 +8716,28 @@ impl HostList {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
         list.cast().ok()
+    }
+
+    pub(crate) fn defer_prelude_upload(&self, upload: crate::texture::PreludeUpload) {
+        self.has_prelude_uploads.store(true, Ordering::Relaxed);
+        let mut deferred = self.deferred();
+        deferred.copies.push(Step::Texture(upload.staging()));
+        deferred.prelude_uploads.push(upload);
+    }
+
+    fn prelude_uploads(&self, batch: &mut Batch) -> Vec<(crate::texture::PreludeUpload, bool)> {
+        if !self.has_prelude_uploads.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let waiting = self.deferred().prelude_uploads.clone();
+        if waiting.is_empty() {
+            return Vec::new();
+        }
+        batch.refresh_textures();
+        waiting
+            .into_iter()
+            .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
+            .collect()
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -8622,6 +8794,8 @@ impl HostList {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
+                && deferred.pooled_uploads.is_empty()
+                && deferred.prelude_uploads.is_empty()
                 && deferred.shared_uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.textures.is_empty()
@@ -8955,15 +9129,15 @@ impl HostList {
                 self.deferred().shared_uploads.push(lease);
                 return Some(out);
             }
-            let (buffer, data) = host.shared_buffer(size)?;
-            name(&buffer, || format!("list upload {size:#x}"));
-            self.deferred().hold_upload(buffer.clone(), size);
-            return Some((buffer, data));
+            let upload = take_list_upload(host, size, true)?;
+            let out = (upload.buffer.clone(), upload.data as *mut u8);
+            self.deferred().hold_pooled_upload(upload);
+            return Some(out);
         }
-        let (buffer, data) = host.upload_buffer(size)?;
-        name(&buffer, || format!("list upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
-        Some((buffer, data))
+        let upload = take_list_upload(host, size, false)?;
+        let out = (upload.buffer.clone(), upload.data as *mut u8);
+        self.deferred().hold_pooled_upload(upload);
+        Some(out)
     }
 
     /// `len` bytes of upload memory (256-byte aligned) until the list is
@@ -10606,7 +10780,9 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
         return;
     }
     if title_dst {
-        // The kernel writes the destination: it must not be guarded.
+        // The kernel writes the destination: it must not be guarded, and must
+        // be a mapping of the host's (`VICTORY_SOFT_VIEWS`).
+        crate::watch::materialize(dst as usize, len);
         crate::watch::writing(dst as usize, len);
     }
     #[cfg(feature = "diagnostics")]
@@ -10651,14 +10827,26 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let at = src.wrapping_add(offset);
         let to = dst.wrapping_add(offset);
         let remaining = len - offset;
+        let mut plain = remaining;
+        if let Some(soft) = crate::watch::soft() {
+            let (from_pages, n) = (soft.read)(at as usize, to, remaining);
+            if from_pages && n != 0 {
+                offset += n;
+                continue;
+            }
+            if n != 0 {
+                plain = n;
+            }
+        }
         // SAFETY: the query inspects an address and fills a local structure.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
         let n = (info.BaseAddress as usize).saturating_add(info.RegionSize)
-            .saturating_sub(at as usize).min(remaining);
+            .saturating_sub(at as usize).min(plain);
         if size != size_of_val(&info) || n == 0 {
-            read_pieces(at, to, remaining);
-            break;
+            read_pieces(at, to, plain);
+            offset += plain;
+            continue;
         }
         if info.State != MEM_COMMIT || info.Protect == PAGE_NOACCESS {
             #[cfg(feature = "diagnostics")]
@@ -10757,6 +10945,29 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    if let Some(soft) = crate::watch::soft() {
+        let mut done = 0;
+        while done < len {
+            let (at, to) = (src.wrapping_add(done), dst.wrapping_add(done));
+            let (mut from_pages, mut n) = (soft.read)(at as usize, to, len - done);
+            if !from_pages && n != 0 && !read_plain(at, to, n) {
+                (from_pages, n) = (soft.read)(at as usize, to, len - done);
+                if !from_pages {
+                    return false;
+                }
+            }
+            if n == 0 {
+                return false;
+            }
+            done += n;
+        }
+        return true;
+    }
+    crate::watch::materialize(src as usize, len);
+    read_plain(src, dst, len)
+}
+
+fn read_plain(src: *const u8, dst: *mut u8, len: usize) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     if crate::safecopy::on() {
@@ -10800,6 +11011,7 @@ fn direct_writes() -> bool {
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    crate::watch::materialize(dst as usize, len);
     let direct = direct_writes();
     let since = crate::watch::changes();
     let write = |at: usize, n: usize| {
@@ -12411,6 +12623,14 @@ fn indirects_around(history: &[D3D12_AUTO_BREADCRUMB_OP], done: usize, all: &ind
     text
 }
 
+pub(crate) fn in_card_heap(texture: &ID3D12Resource) -> bool {
+    let mut props = D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: a plain query into a struct of ours.
+    unsafe { texture.GetHeapProperties(Some(&raw mut props), None) }
+        .is_ok_and(|()| props.Type == D3D12_HEAP_TYPE_DEFAULT)
+        && crate::pool::pooled(texture)
+}
+
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
     let barrier = |op: &D3D12_AUTO_BREADCRUMB_OP| *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER;
     let from = history[..done].iter().rposition(barrier).map_or(0, |b| b + 1);
@@ -13582,6 +13802,46 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // `Step::Copy` in `next` prevents joining.
         b.defer_copy(0x2000 as *mut u8, 0x3000 as *const u8, 16);
         assert!(!super::joinable(std::iter::once(&a), &[&b]));
+    }
+
+    #[test]
+    fn list_upload_pool_recycles_sole_refs_and_respects_budget() {
+        use windows::core::Interface;
+        let Some(host) = super::host() else { return };
+        {
+            let mut pool = super::LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.0.clear();
+            pool.1 = 0;
+        }
+        let u = super::take_list_upload(host, 200 << 10, false).expect("list upload");
+        assert_eq!(u.size, 256 << 10);
+        let raw = u.buffer.as_raw();
+        super::give_list_uploads(vec![u]);
+        let recycled = super::take_list_upload(host, 200 << 10, false).expect("recycled upload");
+        assert_eq!(recycled.buffer.as_raw(), raw);
+        drop(recycled);
+
+        let held = super::take_list_upload(host, 512 << 10, true).expect("shared list upload");
+        let held_raw = held.buffer.as_raw();
+        let extra = held.buffer.clone();
+        super::give_list_uploads(vec![held]);
+        {
+            let pool = super::LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(pool.0.iter().all(|x| x.buffer.as_raw() != held_raw));
+        }
+        drop(extra);
+
+        let mut many = Vec::new();
+        for _ in 0..5 {
+            many.push(super::take_list_upload(host, 16 << 20, false).expect("16 MiB upload"));
+        }
+        super::give_list_uploads(many);
+        {
+            let mut pool = super::LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(pool.1 <= super::LIST_UPLOAD_POOL_LIMIT);
+            pool.0.clear();
+            pool.1 = 0;
+        }
     }
 }
 

@@ -579,7 +579,7 @@ impl AppState {
                     defaults.streamline_dir = cur_sl;
                 }
                 self.apply_config(&defaults);
-                self.refresh_status(Some("Настройки сброшены к оптимальным параметрам Пакетов F + G + H."));
+                self.refresh_status(Some("Настройки сброшены к оптимальным параметрам Пакетов F–J."));
             }
             ID_BTN_CHECK_DLSS => {
                 let cfg = self.read_config();
@@ -853,7 +853,7 @@ pub fn run() {
     create_ctrl(hwnd, inst, "BUTTON", "Трассировка лучей и качество картинки", 0, BS_GROUPBOX as u32, 12, 342, 740, 104, 0, font_bold, dpi);
     let check_rt = create_ctrl(hwnd, inst, "BUTTON", "Полный Ray Tracing (BVH Builder)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 24, 368, 260, 22, ID_RT_CHECK, font_normal, dpi);
     let check_hair = create_ctrl(hwnd, inst, "BUTTON", "Волосы (VICTORY_HAIR=1)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 296, 368, 190, 22, ID_HAIR_CHECK, font_normal, dpi);
-    let check_texguard = create_ctrl(hwnd, inst, "BUTTON", "Защита текстур (без артефактов кожи)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 494, 368, 246, 22, ID_TEXGUARD_CHECK, font_normal, dpi);
+    let check_texguard = create_ctrl(hwnd, inst, "BUTTON", "Перехеш текстур каждый кадр (-CPU)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 494, 368, 246, 22, ID_TEXGUARD_CHECK, font_normal, dpi);
 
     create_ctrl(hwnd, inst, "STATIC", "Освещение Ambient:", 0, SS_LEFT, 24, 405, 122, 20, 0, font_normal, dpi);
     let combo_ambient = create_ctrl(hwnd, inst, "COMBOBOX", "", 0, combo_style, 150, 402, 214, 150, ID_AMBIENT_COMBO, font_normal, dpi);
@@ -865,8 +865,8 @@ pub fn run() {
     let air_labels: Vec<&str> = AMBIENT_AIR_PRESETS.iter().map(|(_, l)| *l).collect();
     combo_add(combo_ambient_air, &air_labels);
 
-    // Group 4: Package F + G + H optimizations & diagnostics
-    create_ctrl(hwnd, inst, "BUTTON", "Оптимизации (Пакеты F + G + H) и логирование", 0, BS_GROUPBOX as u32, 12, 454, 740, 210, 0, font_bold, dpi);
+    // Group 4: Package F–J optimizations & diagnostics
+    create_ctrl(hwnd, inst, "BUTTON", "Оптимизации (Пакеты F–J) и логирование", 0, BS_GROUPBOX as u32, 12, 454, 740, 210, 0, font_bold, dpi);
     let check_wcnoback = create_ctrl(hwnd, inst, "BUTTON", "WC No-Back (>=1 МБ на GPU)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 24, 478, 208, 22, ID_WCNOBACK_CHECK, font_normal, dpi);
     let check_earlydepth = create_ctrl(hwnd, inst, "BUTTON", "Early Depth-Stencil", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 240, 478, 154, 22, ID_EARLYDEPTH_CHECK, font_normal, dpi);
     let check_thin = create_ctrl(hwnd, inst, "BUTTON", "Асинхр. списки (THIN=1)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 402, 478, 180, 22, ID_THIN_CHECK, font_normal, dpi);

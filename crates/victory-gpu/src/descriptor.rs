@@ -874,23 +874,42 @@ pub(crate) fn constant_slots(
     entries: impl IntoIterator<Item = (usize, u32, u64, u32)>,
 ) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut cached: (usize, Option<&host::HostHeap>) = (0, None);
-    for (heap, index, gpu, size) in entries {
-        let host = if heap == cached.0 {
-            cached.1
+    let resolve = |heap: usize| -> Option<&host::HostHeap> {
+        if heaps.iter().any(|&(_, _, h)| h == heap) {
+            // SAFETY: registered heaps are live (removed when dropped, under write lock).
+            unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref)
         } else {
-            let found = if heaps.iter().any(|&(_, _, h)| h == heap) {
-                // SAFETY: registered heaps are live (removed when dropped, under write lock).
-                unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref)
-            } else {
-                None
-            };
-            cached = (heap, found);
-            found
-        };
-        if let Some(host) = host {
-            host.constant_at(index, buffer, gpu, size);
+            None
         }
+    };
+    let mut cached: Option<(usize, Option<&host::HostHeap>)> = None;
+    let mut batch: Vec<(u32, u64, u32)> = Vec::new();
+    for (heap, index, gpu, size) in entries {
+        match cached {
+            Some((id, host)) if id == heap => {
+                if host.is_some() {
+                    batch.push((index, gpu, size));
+                }
+            }
+            _ => {
+                if let Some((_, Some(prev_host))) = cached
+                    && !batch.is_empty()
+                {
+                    prev_host.constant_at_batch(buffer, &batch);
+                    batch.clear();
+                }
+                let host = resolve(heap);
+                cached = Some((heap, host));
+                if host.is_some() {
+                    batch.push((index, gpu, size));
+                }
+            }
+        }
+    }
+    if let Some((_, Some(prev_host))) = cached
+        && !batch.is_empty()
+    {
+        prev_host.constant_at_batch(buffer, &batch);
     }
 }
 

@@ -56,7 +56,11 @@ fn parts_on() -> bool {
 
 impl Shard {
     const fn new() -> Shard {
-        Shard { written: BTreeMap::new(), parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()) }
+        Shard {
+            written: BTreeMap::new(),
+            written_fast: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+        }
     }
 
     /// Page `page` was found written by asking `now`: the parts in `parts`
@@ -67,8 +71,10 @@ impl Shard {
     /// (renderer port #7) another asking with a higher number may have
     /// noted it first.
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
-        let before = self.written.get(&page).copied().unwrap_or(0);
-        self.written.insert(page, before.max(now));
+        let before = self.written_fast.get(&page).copied().unwrap_or(0);
+        let next = before.max(now);
+        self.written.insert(page, next);
+        self.written_fast.insert(page, next);
         if parts == WHOLE || !parts_on() {
             if now >= before {
                 self.parts.remove(&page);
@@ -133,6 +139,8 @@ struct Notes([RwLock<Shard>; SHARDS]);
 struct Shard {
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// O(1) lookup mirror of `written` for narrow page spans (`<= 4` pages).
+    written_fast: std::collections::HashMap<usize, u64, std::hash::BuildHasherDefault<PageHash>>,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -173,19 +181,28 @@ impl Notes {
     /// The notes of pages `[first, last)` in page order, `each` of them
     /// until it says no: whether it never did. A part at a time.
     fn each(&self, first: usize, last: usize, mut each: impl FnMut(usize, u64) -> bool) -> bool {
-        match pieces(first, last) {
-            Some(pieces) => pieces.into_iter().all(|(from, to)| {
+        if first >= last {
+            return true;
+        }
+        let (a, b) = (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT);
+        if b - a < 4 * SHARDS {
+            (a..=b).all(|piece| {
+                let from = first.max(piece << SHARD_SHIFT);
+                let to = last.min((piece + 1) << SHARD_SHIFT);
                 let s = self.read(shard_of(from));
-                s.written.range(from..to).all(|(&p, &w)| each(p, w))
-            }),
-            None => {
-                let mut all: Vec<(usize, u64)> = Vec::new();
-                for shard in 0..SHARDS {
-                    all.extend(self.read(shard).written.range(first..last).map(|(&p, &w)| (p, w)));
+                if to - from <= 4 {
+                    (from..to).all(|p| s.written_fast.get(&p).is_none_or(|&w| each(p, w)))
+                } else {
+                    s.written.range(from..to).all(|(&p, &w)| each(p, w))
                 }
-                all.sort_unstable();
-                all.into_iter().all(|(p, w)| each(p, w))
+            })
+        } else {
+            let mut all: Vec<(usize, u64)> = Vec::new();
+            for shard in 0..SHARDS {
+                all.extend(self.read(shard).written.range(first..last).map(|(&p, &w)| (p, w)));
             }
+            all.sort_unstable();
+            all.into_iter().all(|(p, w)| each(p, w))
         }
     }
 
@@ -231,6 +248,7 @@ impl Notes {
 /// The pieces of pages `[first, last)` in page order, each in one part;
 /// `None` for a range of more pieces than is worth walking (then each part
 /// is looked at once).
+#[cfg(test)]
 fn pieces(first: usize, last: usize) -> Option<Vec<(usize, usize)>> {
     if first >= last {
         return Some(Vec::new());
@@ -270,21 +288,35 @@ impl Held<'_> {
 
     /// The notes of pages `[first, last)` in page order; their parts held.
     fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
-        match pieces(first, last) {
-            Some(pieces) => pieces
-                .into_iter()
-                .flat_map(|(from, to)| self.shard(from).written.range(from..to).map(|(&p, &w)| (p, w)))
-                .collect(),
-            None => {
-                let all = if self.write.is_empty() {
-                    self.read.iter().flat_map(|s| s.written.range(first..last)).map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
+        if first >= last {
+            return Vec::new();
+        }
+        let (a, b) = (first >> SHARD_SHIFT, (last - 1) >> SHARD_SHIFT);
+        if b - a < 4 * SHARDS {
+            let mut out = Vec::new();
+            for piece in a..=b {
+                let from = first.max(piece << SHARD_SHIFT);
+                let to = last.min((piece + 1) << SHARD_SHIFT);
+                let s = self.shard(from);
+                if to - from <= 4 {
+                    for p in from..to {
+                        if let Some(&w) = s.written_fast.get(&p) {
+                            out.push((p, w));
+                        }
+                    }
                 } else {
-                    self.write.iter().flat_map(|s| s.written.range(first..last)).map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
-                };
-                let mut all = all;
-                all.sort_unstable();
-                all
+                    out.extend(s.written.range(from..to).map(|(&p, &w)| (p, w)));
+                }
             }
+            out
+        } else {
+            let mut all = if self.write.is_empty() {
+                self.read.iter().flat_map(|s| s.written.range(first..last)).map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
+            } else {
+                self.write.iter().flat_map(|s| s.written.range(first..last)).map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
+            };
+            all.sort_unstable();
+            all
         }
     }
 }
@@ -1329,6 +1361,9 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    if guarded && soft().is_none() {
+        materialize(start, end.saturating_sub(start));
+    }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
@@ -3147,6 +3182,12 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     if g.protected.contains(block) {
         return true;
     }
+    if soft_block(block) {
+        PROTECTED.set(block);
+        g.protected.insert(block);
+        SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
     if g.left_alone(block) || g.rests(block, rest()) {
         return false;
     }
@@ -3213,12 +3254,21 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
-    if set(from, to) {
+    // Views in the runtime's books alone (`VICTORY_SOFT_VIEWS`) are guarded
+    // in the books: the host has a placeholder at their addresses.
+    let soft = soft_runs(from * BLOCK, (to - from) * BLOCK);
+    let in_books = |block: usize| soft.iter().any(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at + n);
+    if soft.is_empty() && set(from, to) {
         note(g, from, to);
         return;
     }
     let mut uncommitted_until = from;
     for block in from..to {
+        if in_books(block) {
+            note(g, block, block + 1);
+            SOFT_GUARDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            continue;
+        }
         // (Not one question a block of a region that is not there.)
         if block >= uncommitted_until && set(block, block + 1) {
             note(g, block, block + 1);
@@ -3370,6 +3420,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     if len == 0 {
         return KernelWrite(0, 0);
     }
+    materialize(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -3889,6 +3940,90 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     g
 }
 
+/// Lazy-view hook (`VICTORY_LAZY_VIEWS=1`).
+static LAZY_MATERIALIZE: std::sync::OnceLock<fn(usize, usize) -> bool> = std::sync::OnceLock::new();
+
+pub fn use_lazy_views(materialize: fn(usize, usize) -> bool) {
+    let _ = LAZY_MATERIALIZE.set(materialize);
+}
+
+/// Makes any lazy or soft view overlapping `[at, at + len)` a host mapping.
+pub(crate) fn materialize(at: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    if let Some(soft) = soft() {
+        return (soft.materialize)(at, len);
+    }
+    LAZY_MATERIALIZE.get().is_some_and(|f| f(at, len))
+}
+
+/// Hooks registered by `xmem` when `VICTORY_SOFT_VIEWS` keeps page-mapping
+/// views in books without Windows host views until touched by the title's CPU.
+pub struct SoftViews {
+    pub materialize: fn(usize, usize) -> bool,
+    pub fault: fn(usize, usize) -> bool,
+    pub read: fn(usize, *mut u8, usize) -> (bool, usize),
+    pub runs: fn(usize, usize) -> Vec<(usize, usize)>,
+}
+
+static SOFT_VIEWS: std::sync::OnceLock<SoftViews> = std::sync::OnceLock::new();
+
+pub fn use_soft_views(hooks: SoftViews) {
+    let _ = SOFT_VIEWS.set(hooks);
+}
+
+pub(crate) fn soft() -> Option<&'static SoftViews> {
+    SOFT_VIEWS.get()
+}
+
+pub(crate) fn soft_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
+    match soft() {
+        Some(soft) if len != 0 => (soft.runs)(at, len),
+        _ => Vec::new(),
+    }
+}
+
+fn soft_block(block: usize) -> bool {
+    soft_runs(block * BLOCK, BLOCK) == [(block * BLOCK, BLOCK)]
+}
+
+static SOFT_GUARDS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub fn soft_view_guards() -> [u64; 2] {
+    [0, 1].map(|i| SOFT_GUARDS[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The runtime materialized a soft view `[at, at + len)` as a read-write host
+/// mapping: open any blocks guarded in books and their aliases.
+pub fn title_memory_made_real(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let g = guards();
+    open(&g, at, at.saturating_add(len));
+}
+
+thread_local! {
+    /// Last address retried without calling `VirtualQuery` (`again`).
+    static AGAIN: std::cell::Cell<(usize, u32, Option<std::time::Instant>)> = const { std::cell::Cell::new((0, 0, None)) };
+}
+
+/// Fast-path retry for a write fault whose guard bit is already cleared: avoids
+/// a `VirtualQuery` syscall up to `most` consecutive faults within 1 ms.
+fn again(at: usize, most: u32) -> bool {
+    const NEAR: std::time::Duration = std::time::Duration::from_millis(1);
+    let now = std::time::Instant::now();
+    let (last, times, when) = AGAIN.get();
+    let times = if last == at && when.is_some_and(|when| now.duration_since(when) < NEAR) { times } else { 0 };
+    if times >= most {
+        AGAIN.set((at, times, Some(now)));
+        return false;
+    }
+    AGAIN.set((at, times + 1, Some(now)));
+    true
+}
+
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
 pub(crate) fn install() {
@@ -3915,6 +4050,17 @@ pub(crate) fn install() {
             unsafe { (*context).Rip = exit as u64 };
             EXCEPTION_CONTINUE_EXECUTION
         };
+        // Memory the runtime kept in books alone (`VICTORY_SOFT_VIEWS`) or mapped
+        // lazily: materialize now and retry (read or write, title or ours).
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && match soft() {
+                Some(soft) => (soft.fault)(r.ExceptionInformation[1], r.ExceptionAddress as usize),
+                None => materialize(r.ExceptionInformation[1], 1),
+            }
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE
@@ -3952,7 +4098,7 @@ pub(crate) fn install() {
         // again since that (then it is ours again, not read-only for some
         // other reason).
         for _ in 0..3 {
-            if !PROTECTED.any(block, block + 1) && writable(at) {
+            if !PROTECTED.any(block, block + 1) && ((ours.is_none() && again(at, 8)) || writable(at)) {
                 #[cfg(feature = "diagnostics")]
                 crate::faultbook::note(crate::faultbook::What::Open, block, 0, 0);
                 return EXCEPTION_CONTINUE_EXECUTION;

@@ -394,7 +394,7 @@ impl Default for LauncherConfig {
             ambient: "constant:0.55".to_owned(),
             ambient_air: "0.4".to_owned(),
             hair: true,
-            texture_guard_strict: true,
+            texture_guard_strict: false,
             wc_no_back: true,
             early_depth: true,
             thin_lists: true,
@@ -642,6 +642,25 @@ impl LauncherConfig {
                 "02384a60fda6f2d0,731a39171b568298".into(),
             );
         }
+
+        // Package I (Waves I1 + I2): deterministic static sampler order,
+        // copy-on-write soft views, 16 MiB PC block pool + 64 KiB small
+        // alignment, prelude uploads + deferred new-slot visibility, specular
+        // reflection fallback, and mono audio DSP convolution.
+        env.insert("VICTORY_SAMPLER_ORDER".into(), "1".into());
+        env.insert("VICTORY_SOFT_VIEWS".into(), "copies".into());
+        env.insert("VICTORY_POOL_SMALL".into(), "0".into());
+        env.insert("VICTORY_PRELUDE_UPLOADS".into(), "1".into());
+        env.insert("VICTORY_SHOW_NEW_LATER".into(), "1".into());
+        env.insert("VICTORY_AMBIENT_SPECULAR".into(), "1".into());
+        env.insert("VICTORY_DSP_CONVOLVE".into(), "1".into());
+
+        // Package J (deep CPU optimizations): batched TextureQueue updates,
+        // below-normal DirectStorage worker priority, batched descriptor
+        // copies/COM retirement, O(1) watch/card_steps lookups, and
+        // VICTORY_TEXTURE_GUARD=1 by default.
+        env.insert("VICTORY_QUEUE_BATCH".into(), "1".into());
+        env.insert("VICTORY_DSTORAGE_PRIORITY".into(), "-1".into());
 
         // Toggleable Package F switches
         env.insert(
@@ -1089,15 +1108,20 @@ mod tests {
         );
         assert_eq!(env.get("VICTORY_CUSTOM").map(String::as_str), Some("42"));
 
-        // Default config keeps profile logging and experimental upload queue off,
-        // and enables Package H CPU/GPU optimizations by default.
+        // Default config keeps profile logging, strict per-frame texture rehash,
+        // and experimental upload queue off, and enables Package H/I/J CPU/GPU
+        // optimizations by default.
         let def = LauncherConfig::default();
         assert!(!def.profile_log);
+        assert!(!def.texture_guard_strict);
         assert_eq!(def.upload_queue_mb, 0);
         assert!(def.skip_defrag_haze);
         let def_env = def.build_env(Path::new("."));
         assert_eq!(def_env.get("RUST_LOG").map(String::as_str), Some("warn"));
         assert_eq!(def_env.get("VICTORY_LOG").map(String::as_str), Some("warn"));
+        assert_eq!(def_env.get("VICTORY_TEXTURE_GUARD").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_QUEUE_BATCH").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_DSTORAGE_PRIORITY").map(String::as_str), Some("-1"));
         assert_eq!(def_env.get("VICTORY_UPLOAD_QUEUE").map(String::as_str), Some("0"));
         assert_eq!(def_env.get("VICTORY_CARD_AWAKE").map(String::as_str), Some("0"));
         assert_eq!(def_env.get("VICTORY_FRONT_SIFT").map(String::as_str), Some("1"));
@@ -1114,6 +1138,34 @@ mod tests {
         assert_eq!(
             def_env.get("VICTORY_SKIP_PIPELINES").map(String::as_str),
             Some("02384a60fda6f2d0,731a39171b568298")
+        );
+        assert_eq!(
+            def_env.get("VICTORY_SAMPLER_ORDER").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            def_env.get("VICTORY_SOFT_VIEWS").map(String::as_str),
+            Some("copies")
+        );
+        assert_eq!(
+            def_env.get("VICTORY_POOL_SMALL").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            def_env.get("VICTORY_PRELUDE_UPLOADS").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            def_env.get("VICTORY_SHOW_NEW_LATER").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            def_env.get("VICTORY_AMBIENT_SPECULAR").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            def_env.get("VICTORY_DSP_CONVOLVE").map(String::as_str),
+            Some("1")
         );
         assert!(!def_env.contains_key("VICTORY_CARD_ACCOUNTING"));
     }

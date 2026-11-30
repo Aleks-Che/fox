@@ -32,10 +32,11 @@ if "%VICTORY_GAME_DIR%"=="" (
 
 set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-diag"
 set "VICTORY_EARLY_DEPTH=1"
+if not defined VICTORY_HOST_WAVE set "VICTORY_HOST_WAVE=32"
 for %%I in ("%runner%") do set "runner_sig=%%~tzI"
 
 set "stamp_file=%VICTORY_CACHE_DIR%\.shaders-warmed-diag.txt"
-set "want_stamp=%runner_sig% :: %VICTORY_GAME_DIR% :: ed=%VICTORY_EARLY_DEPTH%"
+set "want_stamp=%runner_sig% :: %VICTORY_GAME_DIR% :: ed=%VICTORY_EARLY_DEPTH% :: w=%VICTORY_HOST_WAVE%"
 set "have_stamp="
 if exist "%stamp_file%" (
     for /f "usebackq delims=" %%A in ("%stamp_file%") do set "have_stamp=%%~A"
@@ -67,7 +68,7 @@ set "VICTORY_BVH_BUILDER=1"
 set "VICTORY_AMBIENT=constant:0.55"
 set "VICTORY_AMBIENT_AIR=0.4"
 set "VICTORY_HAIR=1"
-set "VICTORY_TEXTURE_GUARD=0"
+if not defined VICTORY_TEXTURE_GUARD set "VICTORY_TEXTURE_GUARD=1"
 set "VICTORY_CARD_ACCOUNTING=1"
 set "VICTORY_RT_STAMPS=1"
 set "VICTORY_LOG=info"
@@ -134,6 +135,17 @@ if not defined VICTORY_QUEUE_HOST_TEXTURES set "VICTORY_QUEUE_HOST_TEXTURES=0"
 if not defined VICTORY_TABLED_REREAD set "VICTORY_TABLED_REREAD=1"
 if not defined VICTORY_TEXSPK_PASS_MS set "VICTORY_TEXSPK_PASS_MS=8"
 if not defined VICTORY_SKIP_PIPELINES set "VICTORY_SKIP_PIPELINES=02384a60fda6f2d0,731a39171b568298"
+rem Package I (Waves I1 + I2)
+if not defined VICTORY_SAMPLER_ORDER set "VICTORY_SAMPLER_ORDER=1"
+if not defined VICTORY_SOFT_VIEWS set "VICTORY_SOFT_VIEWS=copies"
+if not defined VICTORY_POOL_SMALL set "VICTORY_POOL_SMALL=0"
+if not defined VICTORY_PRELUDE_UPLOADS set "VICTORY_PRELUDE_UPLOADS=1"
+if not defined VICTORY_SHOW_NEW_LATER set "VICTORY_SHOW_NEW_LATER=1"
+if not defined VICTORY_AMBIENT_SPECULAR set "VICTORY_AMBIENT_SPECULAR=1"
+if not defined VICTORY_DSP_CONVOLVE set "VICTORY_DSP_CONVOLVE=1"
+rem Package J (deep CPU optimizations)
+if not defined VICTORY_QUEUE_BATCH set "VICTORY_QUEUE_BATCH=1"
+if not defined VICTORY_DSTORAGE_PRIORITY set "VICTORY_DSTORAGE_PRIORITY=-1"
 set "VICTORY_POKE=b99f876b74d4a77f@71b6330:1"
 
 echo Запуск %runner% ^(VICTORY_RT_STAMPS=1, лог: %VICTORY_LOG_FILE%^)...

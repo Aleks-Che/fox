@@ -41,10 +41,10 @@ if not defined VICTORY_SHOW_AFTER set "VICTORY_SHOW_AFTER=1"
 rem A constant, not the frame estimate: walking into a bright doorway raised
 rem the estimate and washed the whole frame out. constant:1.0 is even light.
 if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=constant:0.8"
-rem The write guard misses some titles' writes: skin on a guard's arms and the
-rem phone's frame read garbage (colour noise) until every check hashed the
-rem texture again. Costs some CPU; the frame rate held at 5-7 fps here.
-if not defined VICTORY_TEXTURE_GUARD set "VICTORY_TEXTURE_GUARD=0"
+rem Texture write-guard + 1/8 rotating hash (`VICTORY_TEXTURE_GUARD=1`) avoids
+rem rehashing ~288 MB of textures every frame (~48 ms CPU). Set to 0 only if
+rem skin/phone texture artifacts appear.
+if not defined VICTORY_TEXTURE_GUARD set "VICTORY_TEXTURE_GUARD=1"
 rem Unlock the title's 30 FPS console cap (16.667 = 60 FPS, 8.333 = 120 FPS,
 rem 0 = uncapped, 33.333 = 30 FPS). Simulation timing stays at 1.00x.
 if not defined VICTORY_FRAME_INTERVAL_MS set "VICTORY_FRAME_INTERVAL_MS=16.667"
@@ -116,6 +116,22 @@ if not defined VICTORY_QUEUE_HOST_TEXTURES set "VICTORY_QUEUE_HOST_TEXTURES=0"
 if not defined VICTORY_TABLED_REREAD set "VICTORY_TABLED_REREAD=1"
 if not defined VICTORY_TEXSPK_PASS_MS set "VICTORY_TEXSPK_PASS_MS=8"
 if not defined VICTORY_SKIP_PIPELINES set "VICTORY_SKIP_PIPELINES=02384a60fda6f2d0,731a39171b568298"
+rem Package I (Waves I1 + I2): deterministic static sampler order, zero-freeze
+rem copy-on-write soft views, 16 MiB PC texture block pool + 64 KiB small
+rem alignment, prelude texture uploads + deferred new-slot visibility, specular
+rem reflection fallback, and mono audio DSP convolution.
+if not defined VICTORY_SAMPLER_ORDER set "VICTORY_SAMPLER_ORDER=1"
+if not defined VICTORY_SOFT_VIEWS set "VICTORY_SOFT_VIEWS=copies"
+if not defined VICTORY_POOL_SMALL set "VICTORY_POOL_SMALL=0"
+if not defined VICTORY_PRELUDE_UPLOADS set "VICTORY_PRELUDE_UPLOADS=1"
+if not defined VICTORY_SHOW_NEW_LATER set "VICTORY_SHOW_NEW_LATER=1"
+if not defined VICTORY_AMBIENT_SPECULAR set "VICTORY_AMBIENT_SPECULAR=1"
+if not defined VICTORY_DSP_CONVOLVE set "VICTORY_DSP_CONVOLVE=1"
+rem Package J (deep CPU optimizations): batched TextureQueue updates, below-normal
+rem DirectStorage worker priority, batched descriptor copies/COM retirement, and
+rem O(1) watch/card_steps lookups.
+if not defined VICTORY_QUEUE_BATCH set "VICTORY_QUEUE_BATCH=1"
+if not defined VICTORY_DSTORAGE_PRIORITY set "VICTORY_DSTORAGE_PRIORITY=-1"
 rem Keep GTA VI's 30 s hang watchdog alive during cold pipeline compilation.
 if not defined VICTORY_POKE set "VICTORY_POKE=b99f876b74d4a77f@71b6330:1"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"

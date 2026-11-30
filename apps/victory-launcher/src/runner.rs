@@ -56,7 +56,11 @@ pub fn launch_game(cfg: &LauncherConfig, launcher_dir: &Path) -> Result<String, 
         warm.current_dir(work_dir)
             .arg("shaders")
             .arg(game_exe.parent().unwrap_or(&game_dir));
-        apply_clean_env(&mut warm, &env);
+        let mut warm_env = env.clone();
+        warm_env
+            .entry("VICTORY_HOST_WAVE".to_owned())
+            .or_insert_with(|| "32".to_owned());
+        apply_clean_env(&mut warm, &warm_env);
         #[cfg(windows)]
         warm.creation_flags(CREATE_NEW_CONSOLE);
         let status = warm
