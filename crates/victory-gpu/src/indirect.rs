@@ -36,7 +36,7 @@
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::s;
+use windows::core::{Interface, s};
 
 use crate::host::{HostList, host, transition};
 
@@ -399,7 +399,10 @@ fn root_signature(device: &ID3D12Device, batched: bool) -> windows::core::Result
     };
     let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
     let params: Vec<D3D12_ROOT_PARAMETER1> = if batched {
-        (0..5).map(|t| view(srv, t)).chain([view(uav, 0), view(uav, 1)]).collect()
+        (0..batch::SOURCES as u32 + 1)
+            .map(|t| view(srv, t))
+            .chain([view(uav, 0), view(uav, 1)])
+            .collect()
     } else {
         let constants = D3D12_ROOT_PARAMETER1 {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
@@ -673,7 +676,7 @@ pub(crate) fn open_batch(
     wait: bool,
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
-    let budget = list.budget()?;
+    let (budget, budget_res) = list.budget_with_resource()?;
     let (jobs, at) = list.scratch(batch::TABLE)?;
     let (dst, base, before) = list.batch_place()?;
     let gpu = |b: &ID3D12Resource| {
@@ -683,6 +686,8 @@ pub(crate) fn open_batch(
     // A source there is none of is the first again, which no job names.
     let mut ids = [0u64; batch::SOURCES];
     let mut sources = [gpu(source.1)?; batch::SOURCES];
+    let mut uav_resources: Vec<&ID3D12Resource> = Vec::with_capacity(batch::SOURCES + 1);
+    uav_resources.push(source.1);
     ids[0] = source.0;
     let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
     for (i, (id, buffer)) in others.enumerate() {
@@ -691,11 +696,18 @@ pub(crate) fn open_batch(
             // copies draws read (`Shadow::refresh`).
             list.keep(buffer);
             (ids[i + 1], sources[i + 1]) = (*id, at);
+            if !uav_resources.iter().any(|r| r.as_raw() == buffer.as_raw()) {
+                uav_resources.push(buffer);
+            }
         }
+    }
+    if !uav_resources.iter().any(|r| r.as_raw() == budget_res.as_raw()) {
+        uav_resources.push(&budget_res);
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    batch::record(c, &list.list, (&dst, before), budget, sources, jobs, wait);
+    let narrow = crate::host::place::narrow_groups().then_some(uav_resources.as_slice());
+    batch::record(c, &list.list, (&dst, before), budget, sources, jobs, wait, narrow);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
@@ -1053,6 +1065,119 @@ void main() {
         set(content[at]);
         assert_eq!(run(&mut warp, 2), [0, 1, 0]);
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
+    }
+
+    /// Verifies that `CARD_COMPARE_BATCH` and `CARD_COMPARE` produce bit-exact
+    /// 128-bit baseline hashes and 31-bit folded `differs` dwords matching the
+    /// CPU `torn::hash` reference, so alternating single-span and batched
+    /// passes never causes false-positive readbacks or `torn::Suspects` storms.
+    #[test]
+    fn warp_card_compare_batch_matches_card_compare_and_cpu_hash() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let single = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("CARD_COMPARE compiles on WARP");
+        let batched = compile_cs(&warp.device, crate::host::CARD_COMPARE_BATCH).expect("CARD_COMPARE_BATCH compiles on WARP");
+        const PIECE: usize = 64 << 10;
+        const PIECES: u32 = 4;
+        let size = PIECE * PIECES as usize;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
+        let (_hashes, hashes_ptr, hashes_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
+        let (_jobs, jobs_ptr, jobs_gpu) = warp.shared_buffer(8 * u64::from(PIECES));
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        let content: Vec<u8> = (0..size).map(|i| ((i * 73) ^ (i / 197) ^ 0x5A) as u8).collect();
+        // SAFETY: mappings hold the written sizes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size);
+            // Scatter pieces out of order `[3, 1, 0, 2]` into `jobs`.
+            let order = [3u32, 1, 0, 2];
+            for (slot, &piece) in order.iter().enumerate() {
+                jobs_ptr.cast::<[u32; 2]>().add(slot).write_volatile([piece, (slot as u32) * 4]);
+            }
+            // Step 1: store baseline hashes via `CARD_COMPARE_BATCH` (mode 0).
+            warp.list.SetComputeRootSignature(&batched.root);
+            warp.list.SetPipelineState(&batched.pso);
+            let c_batch = [0u32, size as u32, 0u32, 0u32];
+            warp.list.SetComputeRoot32BitConstants(0, 4, c_batch.as_ptr().cast(), 0);
+            warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+            warp.list.SetComputeRootShaderResourceView(2, jobs_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(3, hashes_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(4, differs_gpu);
+            warp.list.Dispatch(PIECES, 1, 1);
+        }
+        warp.submit_and_wait();
+        // Capture 128-bit hashes written by `CARD_COMPARE_BATCH`.
+        let batch_hashes: Vec<[u32; 4]> = (0..PIECES as usize)
+            // SAFETY: inside `hashes_ptr`.
+            .map(|p| unsafe { hashes_ptr.cast::<[u32; 4]>().add(p).read_volatile() })
+            .collect();
+        // Step 2: compare via single-span `CARD_COMPARE` (mode 1) — must report ZERO differences!
+        unsafe {
+            for p in 0..PIECES as usize {
+                differs_ptr.cast::<u32>().add(p).write_volatile(0xFFFF_FFFF);
+            }
+            warp.list.SetComputeRootSignature(&single.root);
+            warp.list.SetPipelineState(&single.pso);
+            let c_single = [0u32, 0u32, size as u32, PIECES, 0u32, 1u32];
+            warp.list.SetComputeRoot32BitConstants(0, 6, c_single.as_ptr().cast(), 0);
+            warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+            warp.list.Dispatch(PIECES, 1, 1);
+        }
+        warp.submit_and_wait();
+        for piece in 0..PIECES as usize {
+            // SAFETY: inside `differs_ptr` and `now_ptr`.
+            let d = unsafe { differs_ptr.cast::<u32>().add(piece).read_volatile() };
+            let bytes = unsafe { std::slice::from_raw_parts(now_ptr.add(piece * PIECE).cast_const(), PIECE) };
+            assert_eq!(d & 1, 0, "CARD_COMPARE must match baseline written by CARD_COMPARE_BATCH (piece {piece})");
+            assert_eq!(d >> 1, crate::host::piece_hash(bytes), "single folded hash mismatch (piece {piece})");
+        }
+        // Step 3: overwrite hashes with `CARD_COMPARE` (mode 0) and compare via `CARD_COMPARE_BATCH` (mode 2).
+        unsafe {
+            for p in 0..PIECES as usize {
+                differs_ptr.cast::<u32>().add(p).write_volatile(0xFFFF_FFFF);
+            }
+            warp.list.SetComputeRootSignature(&single.root);
+            warp.list.SetPipelineState(&single.pso);
+            let c_single = [0u32, 0u32, size as u32, PIECES, 0u32, 0u32];
+            warp.list.SetComputeRoot32BitConstants(0, 6, c_single.as_ptr().cast(), 0);
+            warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+            warp.list.Dispatch(PIECES, 1, 1);
+        }
+        warp.submit_and_wait();
+        let single_hashes: Vec<[u32; 4]> = (0..PIECES as usize)
+            // SAFETY: inside `hashes_ptr`.
+            .map(|p| unsafe { hashes_ptr.cast::<[u32; 4]>().add(p).read_volatile() })
+            .collect();
+        assert_eq!(batch_hashes, single_hashes, "128-bit hashes of CARD_COMPARE_BATCH and CARD_COMPARE must be identical");
+        // Mutate piece 1 only, then compare via `CARD_COMPARE_BATCH` (mode 2).
+        let mutated_at = PIECE + 4096 + 7;
+        // SAFETY: inside `now_ptr`.
+        unsafe {
+            now_ptr.add(mutated_at).write_volatile(content[mutated_at] ^ 0x80);
+            warp.list.SetComputeRootSignature(&batched.root);
+            warp.list.SetPipelineState(&batched.pso);
+            let c_batch = [0u32, size as u32, 0u32, 2u32];
+            warp.list.SetComputeRoot32BitConstants(0, 4, c_batch.as_ptr().cast(), 0);
+            warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+            warp.list.SetComputeRootShaderResourceView(2, jobs_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(3, hashes_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(4, differs_gpu);
+            warp.list.Dispatch(PIECES, 1, 1);
+        }
+        warp.submit_and_wait();
+        let order = [3usize, 1, 0, 2];
+        for (slot, &piece) in order.iter().enumerate() {
+            // SAFETY: inside `differs_ptr` and `now_ptr`.
+            let d = unsafe { differs_ptr.cast::<u32>().add(slot).read_volatile() };
+            let bytes = unsafe { std::slice::from_raw_parts(now_ptr.add(piece * PIECE).cast_const(), PIECE) };
+            let expect_flag = u32::from(piece == 1);
+            assert_eq!(d & 1, expect_flag, "batched flag mismatch for slot {slot} (piece {piece})");
+            assert_eq!(d >> 1, crate::host::piece_hash(bytes), "batched folded hash must match torn::hash (piece {piece})");
+        }
     }
 
     /// What the passes over copies in the card's memory cost on the card
@@ -3123,8 +3248,10 @@ void main(uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 thread 
                         src_ptr.cast::<u32>().add(w).write_volatile(word);
                     }
                     if batched {
-                        batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu, true);
-                        assert_eq!(batch::Table::new(table_ptr, 0, [1, 0, 0, 0]).place(1, 0, 2), Some(0));
+                        batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; batch::SOURCES], table_gpu, true, None);
+                        let mut ids = [0u64; batch::SOURCES];
+                        ids[0] = 1;
+                        assert_eq!(batch::Table::new(table_ptr, 0, ids).place(1, 0, 2), Some(0));
                     } else {
                         let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
                         assert!(record_clamp_as(&gpu.clamp, &gpu.list, to, budget_gpu, (&src, 0), None, (2, 12, 1), false, true));
@@ -3161,8 +3288,10 @@ void main(uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 thread 
                 for (w, word) in [asked, 1, 1].into_iter().enumerate() {
                     src_ptr.cast::<u32>().add(w).write_volatile(word);
                 }
-                batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu, true);
-                assert_eq!(batch::Table::new(table_ptr, 0, [1, 0, 0, 0]).place(1, 0, 2), Some(0));
+                batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; batch::SOURCES], table_gpu, true, None);
+                let mut ids = [0u64; batch::SOURCES];
+                ids[0] = 1;
+                assert_eq!(batch::Table::new(table_ptr, 0, ids).place(1, 0, 2), Some(0));
                 gpu.list.SetComputeRootSignature(&worker_8x4.root);
                 gpu.list.SetPipelineState(&worker_8x4.pso);
                 gpu.list.SetComputeRootUnorderedAccessView(0, seen.GetGPUVirtualAddress());
@@ -3189,19 +3318,27 @@ void main(uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 thread 
     /// the pass cannot read.
     #[test]
     fn batch_tables() {
-        use batch::{JOBS, SLOT, TABLE, TIMES, Table, job};
+        use batch::{JOBS, SLOT, SOURCES, TABLE, TIMES, Table, job};
         let mut memory = vec![0xffff_ffffu32; TABLE as usize / 4 + 1];
+        let mut ids = [0u64; SOURCES];
+        ids[0] = 7;
+        ids[1] = 9;
+        ids[SOURCES - 1] = 77;
         // SAFETY: the vector holds the table and outlives its use.
-        let mut t = unsafe { Table::new(memory.as_mut_ptr().cast(), 4096, [7, 9, 0, 0]) };
+        let mut t = unsafe { Table::new(memory.as_mut_ptr().cast(), 4096, ids) };
         assert_eq!(t.place(7, 64, 10), Some(4096));
         assert_eq!(t.place(9, 64, 10), Some(4096 + u64::from(SLOT)));
         assert_eq!(t.place(7, 64, 2), Some(4096 + 2 * u64::from(SLOT)), "another kind is another record");
         // The same record again: the same place, charged twice.
         assert_eq!(t.place(9, 64, 10), Some(4096 + u64::from(SLOT)));
-        assert_eq!(&memory[..4], [3, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff]);
+        // Highest source slot (`SOURCES - 1 == 7`) encodes cleanly in bits 0..3.
+        assert_eq!(t.place(77, 128, 2), Some(4096 + 3 * u64::from(SLOT)));
+        assert_eq!(&memory[..4], [4, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff]);
         assert_eq!(memory[4..8], [job(0, 10, 1), 64, 4096, 0]);
         assert_eq!(memory[8..12], [job(1, 10, 2), 64, 4096 + SLOT, 0]);
+        assert_eq!(memory[16..20], [job((SOURCES - 1) as u32, 2, 1), 128, 4096 + 3 * SLOT, 0]);
         assert_eq!(job(1, 10, 2), 1 | 10 << 4 | 3 << 8 | 2 << 16);
+        assert_eq!(job(7, 10, 2), 7 | 10 << 4 | 3 << 8 | 2 << 16);
         // Not a copy of the pass, not on 4 bytes, past 32 bits, not a kind.
         for (id, offset, kind) in [(8, 64, 10), (7, 66, 10), (7, 1 << 32, 10), (7, u64::from(u32::MAX) & !3, 10), (7, 64, 3)] {
             assert_eq!(t.place(id, offset, kind), None);
@@ -3210,9 +3347,9 @@ void main(uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 thread 
         for _ in 1..TIMES {
             assert_eq!(t.place(7, 64, 10), Some(4096));
         }
-        assert_eq!(t.place(7, 64, 10), Some(4096 + 3 * u64::from(SLOT)));
-        assert_eq!(t.place(7, 64, 10), Some(4096 + 3 * u64::from(SLOT)));
-        for i in 4..u64::from(JOBS) {
+        assert_eq!(t.place(7, 64, 10), Some(4096 + 4 * u64::from(SLOT)));
+        assert_eq!(t.place(7, 64, 10), Some(4096 + 4 * u64::from(SLOT)));
+        for i in 5..u64::from(JOBS) {
             assert_eq!(t.place(7, 1024 + 16 * i, 0), Some(4096 + i * u64::from(SLOT)));
         }
         assert_eq!(t.place(7, 1024, 1), None, "full");
@@ -3231,7 +3368,7 @@ void main(uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 thread 
         let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
         let kinds = [0u32, 1, 2, 10];
         let values = [0u32, 1, 3, 100, 65_535, 65_536, 1 << 20, (1 << 23) - 1, 1 << 23, 1 << 24, (1 << 26) + 1, u32::MAX];
-        // Every kind with many records, in two sources.
+        // Every kind with many records, in two sources (slot 0 and slot 7).
         let mut records: Vec<(u32, [u32; 5])> = Vec::new();
         for kind in kinds {
             for (i, a) in values.into_iter().enumerate() {
@@ -3257,6 +3394,11 @@ void main(uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 thread 
         let (back, back_ptr, _) = warp.shared_buffer(64 << 10);
         let dst = warp.default_uav(64 << 10);
         let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+        let mut batch_srcs = [src_gpu; batch::SOURCES];
+        batch_srcs[batch::SOURCES - 1] = other_gpu;
+        let mut batch_ids = [0u64; batch::SOURCES];
+        batch_ids[0] = 1;
+        batch_ids[batch::SOURCES - 1] = 2;
         for (i, (kind, _)) in records.iter().enumerate().step_by(3) {
             let offset = i as u64 * 32;
             let words = batch::words(*kind).unwrap();
@@ -3270,9 +3412,9 @@ void main(uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 thread 
                 // SAFETY: mapped buffers; nothing runs.
                 unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
                 if batched {
-                    batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu, other_gpu, src_gpu, src_gpu], table_gpu, true);
+                    batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, batch_srcs, table_gpu, true, None);
                     // SAFETY: the mapped table; the list has not run.
-                    let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 2, 0, 0]) };
+                    let mut table = unsafe { batch::Table::new(table_ptr, 0, batch_ids) };
                     assert_eq!(table.place(1 + i as u64 % 2, offset, *kind), Some(0));
                 } else {
                     assert!(record_clamp_as(
@@ -3319,7 +3461,7 @@ void main(uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 thread 
             let (back, back_ptr, _) = warp.shared_buffer(1024);
             let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
             let dst = warp.default_uav(64 << 10);
-            batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu, true);
+            batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; batch::SOURCES], table_gpu, true, None);
             // SAFETY: mapped buffers, which the list has not read yet.
             let mut table = unsafe {
                 std::ptr::write_bytes(budget_ptr, 0, 256);
@@ -3328,7 +3470,9 @@ void main(uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 thread 
                         src_ptr.cast::<u32>().add(r as usize * 4 + w).write_volatile(word);
                     }
                 }
-                batch::Table::new(table_ptr, 0, [1, 0, 0, 0])
+                let mut ids = [0u64; batch::SOURCES];
+                ids[0] = 1;
+                batch::Table::new(table_ptr, 0, ids)
             };
             for _ in 0..times {
                 for r in 0..records {
@@ -3454,9 +3598,11 @@ void main(uint3 group : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 thread 
                         assert!(record_clamp_as(&gpu.clamp, &gpu.list, (&dst, state), budget_gpu, (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), false, true));
                     } else if i % run == 0 {
                         let k = u64::from(i / run) * batch::TABLE;
-                        batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; 4], tables_gpu + k, true);
+                        batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; batch::SOURCES], tables_gpu + k, true, None);
                         // SAFETY: the mapped table; the list has not run.
-                        table = unsafe { batch::Table::new(tables_ptr.add(k as usize), 0, [1, 0, 0, 0]) };
+                        let mut ids = [0u64; batch::SOURCES];
+                        ids[0] = 1;
+                        table = unsafe { batch::Table::new(tables_ptr.add(k as usize), 0, ids) };
                     }
                     state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
                     let at = if run == 0 { 0 } else { table.place(1, u64::from(i % 2048) * 32, 2).unwrap() };

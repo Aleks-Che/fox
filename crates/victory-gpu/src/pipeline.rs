@@ -235,6 +235,9 @@ impl Shader {
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    if t.host.root_uavs.contains(&victory_shader::emit::SLOT_PAIR_MISSES) {
+                        crate::pairmiss::name(&self.container, &self.hash);
+                    }
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -650,6 +653,12 @@ fn is_statically_skipped(shaders: &[Arc<Shader>]) -> bool {
         .any(|shader| shader.hair || (!hashes.is_empty() && hashes.contains(&shader.hash)))
 }
 
+#[cfg(windows)]
+fn rays_enabled() -> bool {
+    static RAYS: OnceLock<bool> = OnceLock::new();
+    *RAYS.get_or_init(|| cfg!(test) || std::env::var("VICTORY_RAYS").is_ok_and(|v| v == "1"))
+}
+
 #[cfg(all(windows, feature = "diagnostics"))]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
     let hashes = static_skip_hashes();
@@ -657,7 +666,7 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
         .iter()
         .find(|shader| {
             shader.hair
-                || (shader.activate_rays && !victory_shader::emit::rays() && !builder_runs())
+                || (shader.activate_rays && !rays_enabled() && !builder_runs())
                 || (!hashes.is_empty() && hashes.contains(&shader.hash))
         })
         .map(|shader| shader.hash.as_str())
@@ -669,7 +678,7 @@ pub(crate) fn is_skipped(this: This) -> bool {
         return false;
     }
     let p = pipeline(this);
-    p.skipped || (p.activate_rays && !victory_shader::emit::rays() && !builder_runs())
+    p.skipped || (p.activate_rays && !rays_enabled() && !builder_runs())
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped

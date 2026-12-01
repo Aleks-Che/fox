@@ -729,6 +729,11 @@ impl LauncherConfig {
             "VICTORY_BVH_BUILDER".into(),
             if self.full_rt { "1" } else { "0" }.into(),
         );
+        // Rays miss cleanly without walking unbuilt BVHs when Full RT is off
+        // (automatically ignored by victory-shader when VICTORY_BVH_BUILDER=1).
+        env.insert("VICTORY_BVH_MISS".into(), "1".into());
+        // Scrub NaN/Inf color writes so temporal upscaling/blur never smears black blobs.
+        env.insert("VICTORY_NAN_SCRUB".into(), "1".into());
         if !self.ambient.trim().is_empty() {
             env.insert("VICTORY_AMBIENT".into(), self.ambient.trim().to_owned());
         }

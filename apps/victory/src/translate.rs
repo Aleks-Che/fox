@@ -221,8 +221,9 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
                             counts[which].fetch_add(1, Ordering::Relaxed);
                         }
                     };
+                    const PIPELINE_STACK: usize = 256 << 20;
                     if std::thread::Builder::new()
-                        .stack_size(emit::PIPELINE_STACK)
+                        .stack_size(PIPELINE_STACK)
                         .spawn_scoped(s, worker)
                         .is_err()
                     {
@@ -456,8 +457,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
                             }
                         }
                     };
+                    const PIPELINE_STACK: usize = 256 << 20;
                     if std::thread::Builder::new()
-                        .stack_size(emit::PIPELINE_STACK)
+                        .stack_size(PIPELINE_STACK)
                         .spawn_scoped(s, worker)
                         .is_err()
                     {
@@ -555,7 +557,7 @@ fn translate(
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
     // `VICTORY_WAVE_WIDE_ONLY` / `VICTORY_PAIR_MEET_SKIP`: keyed by container hash.
-    emit::with_shader(&hash, || translate_programs(&container, programs, &example, t, checks));
+    emit::with_program(&hash, || translate_programs(&container, programs, &example, t, checks));
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);

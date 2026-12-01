@@ -952,16 +952,37 @@ fn record(
     // its call) and are promoted by their first use.
     unsafe {
         if first {
-            // What earlier lists' shaders wrote, first.
-            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(None),
-                    }),
-                },
-            }]);
+            // What earlier lists' shaders wrote, first. With narrow barriers,
+            // flush only the deduplicated source buffers copied below instead
+            // of stalling unrelated render targets and compute shaders.
+            if place::narrow_groups() && !sources.is_empty() {
+                let mut uavs: Vec<D3D12_RESOURCE_BARRIER> = sources
+                    .iter()
+                    .map(|b| D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(Some((*b).clone())),
+                            }),
+                        },
+                    })
+                    .collect();
+                list.ResourceBarrier(&uavs);
+                for b in &mut uavs {
+                    std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
+                }
+            } else {
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(None),
+                        }),
+                    },
+                }]);
+            }
         } else {
             list.ResourceBarrier(&[transition(between, constants, dest)]);
         }

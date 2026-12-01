@@ -26,7 +26,9 @@
 //! it has nothing). `VICTORY_VIEW_GUARD=0`: each address for itself, as
 //! before.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 use std::ops::{Bound, RangeBounds};
 use std::sync::{Condvar, Mutex, RwLock};
 
@@ -2568,6 +2570,19 @@ pub fn title_memory_allocated(at: usize, len: usize) {
         return;
     }
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if port_guard() {
+        let g = guards_shared();
+        if !g.held.any(first, last) {
+            return;
+        }
+        let blocks: Vec<usize> = g.held.range(first..last).collect();
+        let _claims = Claims::wait_for(&blocks);
+        for block in blocks {
+            g.held.remove(block);
+            PUBLISHED.clear(block);
+        }
+        return;
+    }
     if !guards_shared().held.any(first, last) {
         return;
     }
@@ -2603,8 +2618,14 @@ pub(crate) fn look_at_holes() {
         if block >= until {
             // (Or unmapped memory was mapped since the part was taken: told
             // already, and forgotten.)
-            let g = guards();
-            if g.held.remove(block) {
+            let removed = if port_guard() {
+                let g = guards_shared();
+                let _claim = Claims::wait_for_one(block);
+                g.held.remove(block)
+            } else {
+                guards().held.remove(block)
+            };
+            if removed {
                 PUBLISHED.clear(block);
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
@@ -2818,11 +2839,7 @@ struct Guards {
     held: Blocks,
     /// Blocks that were absent and turned out to be other memory than views
     /// when something was there again: never guarded, copied every time.
-    foreign: BTreeSet<usize>,
-    /// Blocks (first, past the last) the runtime has unmapped in a change
-    /// not yet done ([`title_memory_unmapping`]). Not in the sets above, and
-    /// left as they are by [`guard`], which reports them written.
-    changing: Vec<(usize, usize)>,
+    foreign: Blocks,
     /// Blocks whose page is shown at other addresses too and that were made
     /// read-only together with those (which are in it as well): what opens
     /// one opens them all. (A write's range can be huge, `fread`'s, so only
@@ -2904,9 +2921,44 @@ fn kernel_left_alone(block: usize) -> bool {
         .any(|&(first, last)| (first..last).contains(&block))
 }
 
+/// Active view-unmapping block ranges (`[first, last)`) kept outside [`GUARDS`]
+/// so streaming unmap/remap cycles do not acquire an exclusive write lock on
+/// `GUARDS` and stall concurrent write-fault handlers and shared refreshes.
+static CHANGING_RANGES: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+/// Number of active entries in [`CHANGING_RANGES`] (fast-path zero check).
+static CHANGING_RANGES_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether any active view remapping/unmapping covers `block`.
+#[inline]
+fn changing_left_alone(block: usize) -> bool {
+    if CHANGING_RANGES_N.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return false;
+    }
+    CHANGING_RANGES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|&(first, last)| (first..last).contains(&block))
+}
+
+fn push_changing_range(first: usize, last: usize) {
+    let mut c = CHANGING_RANGES.write().unwrap_or_else(|e| e.into_inner());
+    match c.last_mut() {
+        Some(before) if before.1 == first => before.1 = last,
+        _ => c.push((first, last)),
+    }
+    CHANGING_RANGES_N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn clear_changing_ranges() {
+    let mut c = CHANGING_RANGES.write().unwrap_or_else(|e| e.into_inner());
+    c.clear();
+    CHANGING_RANGES_N.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
 impl Guards {
     fn left_alone(&self, block: usize) -> bool {
-        kernel_left_alone(block) || self.changing.iter().any(|&(first, last)| (first..last).contains(&block))
+        kernel_left_alone(block) || changing_left_alone(block)
     }
 
     /// Whether `block` is left open for now: the title has just written it.
@@ -2958,8 +3010,7 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     clean: Blocks::new(),
     absent: Blocks::new(),
     held: Blocks::new(),
-    foreign: BTreeSet::new(),
-    changing: Vec::new(),
+    foreign: Blocks::new(),
     aliased: Blocks::new(),
     opened: Mutex::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new())),
 });
@@ -3188,9 +3239,15 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
     if len == 0 {
         return false;
     }
-    let g = guards();
-    (at / BLOCK..=(at + len - 1) / BLOCK)
-        .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
+    let check = |g: &Guards| {
+        (at / BLOCK..=(at + len - 1) / BLOCK)
+            .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
+    };
+    if port_guard() {
+        check(&guards_shared())
+    } else {
+        check(&guards())
+    }
 }
 
 /// For view memory: the pages of `[start, end)`'s blocks written since
@@ -3313,7 +3370,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             if cover(&g, block, block + 1, None) {
                 g.clean.insert(block);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+        } else if !g.foreign.contains(block) && !g.left_alone(block) && !g.rests(block, rest) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
             protect(&g, from, to);
@@ -3335,23 +3392,12 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 /// another range's) is left as it is, written: told so now, and looked at
 /// again at the next asking.
 fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::time::Duration) -> Vec<usize> {
-    let has_foreign = came.iter().any(|&(_, view)| !view);
-    if has_foreign {
-        // Only non-view (`foreign`) blocks mutate `g.foreign` and need the
-        // exclusive lock; streamed `MEM_MAPPED` view blocks clear `g.absent`
-        // atomically under the shared lock below with zero writer stall.
-        let mut g = guards_timed();
-        for &(block, view) in came {
-            if g.absent.remove(block) && !view {
-                g.foreign.insert(block);
-            }
-        }
-    }
     port6_count(P6_GUARDS, 1);
     let g = guards_timed_shared();
-    if !has_foreign && !came.is_empty() {
-        for &(block, _) in came {
-            g.absent.remove(block);
+    for &(block, view) in came {
+        let _claim = Claims::wait_for_one(block);
+        if g.absent.remove(block) && !view {
+            g.foreign.insert(block);
         }
     }
     tally(4, 1);
@@ -3384,7 +3430,7 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
             if g.protected.contains(block) && !g.clean.contains(block) && cover(&g, block, block + 1, Some(&mut claims)) {
                 g.clean.insert(block);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+        } else if !g.foreign.contains(block) && !g.left_alone(block) && !g.rests(block, rest) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
             protect_claimed(&g, from, to);
@@ -3401,15 +3447,16 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
 
 /// [`protect`] of `[from, to)` with the lock shared: of the blocks whose
 /// claims can be had now, each run, its other views' blocks only where their
-/// claims can be had too. Re-checks [`kernel_left_alone`] after acquiring each
-/// claim (`SeqCst` Dekker pair with [`kernel_writing`]) so kernel reads never
-/// race with a concurrent `VirtualProtect(PAGE_READONLY)`.
+/// claims can be had too. Re-checks [`kernel_left_alone`] and
+/// [`changing_left_alone`] after acquiring each claim (`SeqCst` Dekker pair
+/// with [`kernel_writing`] and [`title_memory_unmapping`]) so kernel reads and
+/// view unmaps never race with a concurrent `VirtualProtect(PAGE_READONLY)`.
 fn protect_claimed(g: &Guards, from: usize, to: usize) {
     let mut claims = Claims::none();
     let mut start = None;
     for block in from..to {
         if claims.try_one(block) {
-            if kernel_left_alone(block) {
+            if kernel_left_alone(block) || changing_left_alone(block) {
                 claims.release_last(block);
                 if let Some(s) = start.take() {
                     protect_run(g, s, block, &mut claims);
@@ -3815,9 +3862,94 @@ fn unguard(g: &Guards, blocks: &[usize]) {
     tally(8, started.elapsed().as_nanos() as u64);
 }
 
+/// Acquires ascending [`Claims`] for `initial` and every physical-page alias of
+/// blocks for which `expand_aliases(block)` holds and `g.aliased` is set.
+/// Returns the held claims, the sorted claimed block list, and `(block, aliases)`
+/// pairs for every expanded aliased block. Deadlock-free because every multi-block
+/// waiter acquires claims in strictly ascending block order while `protect_claimed`
+/// / `cover` only use non-blocking `try_one`.
+fn claim_with_aliases(
+    g: &Guards,
+    mut claimed: Vec<usize>,
+    expand_aliases: impl Fn(usize) -> bool,
+) -> (Claims, Vec<usize>, Vec<(usize, Vec<usize>)>) {
+    if claimed.is_empty() {
+        return (Claims::none(), claimed, Vec::new());
+    }
+    loop {
+        let claims = if claimed.len() == 1 {
+            Claims::wait_for_one(claimed[0])
+        } else {
+            Claims::wait_for(&claimed)
+        };
+        let mut alias_map: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut missing: Vec<usize> = Vec::new();
+        for &b in &claimed {
+            if expand_aliases(b) && g.aliased.contains(b) {
+                let others: Vec<usize> =
+                    crate::inplace::pages_of(b * BLOCK).into_iter().map(|p| p / BLOCK).collect();
+                for &other in &others {
+                    if claimed.binary_search(&other).is_err() {
+                        missing.push(other);
+                    }
+                }
+                alias_map.push((b, others));
+            }
+        }
+        if missing.is_empty() {
+            return (claims, claimed, alias_map);
+        }
+        drop(claims);
+        claimed.extend(missing);
+        claimed.sort_unstable();
+        claimed.dedup();
+    }
+}
+
+/// Applies [`open_given`]'s exact unguard + alias-invalidation semantics to
+/// `claimed` blocks already protected by held [`Claims`] under `guards_shared()`.
+fn open_claimed_blocks(
+    g: &Guards,
+    claimed: &[usize],
+    alias_map: Vec<(usize, Vec<usize>)>,
+    in_target: impl Fn(usize) -> bool,
+) -> usize {
+    let mut to_unguard: Vec<usize> =
+        claimed.iter().copied().filter(|&b| in_target(b) && g.protected.contains(b)).collect();
+    let here = to_unguard.len();
+    if !alias_map.is_empty() {
+        let one = open_one_view();
+        let mut added_alias = false;
+        for (block, others) in alias_map {
+            g.aliased.remove(block);
+            for other in others {
+                if one {
+                    // Before the first can be written.
+                    g.clean.remove(other);
+                    PUBLISHED.clear(other);
+                    continue;
+                }
+                g.aliased.remove(other);
+                if !in_target(other) && g.protected.contains(other) {
+                    to_unguard.push(other);
+                    added_alias = true;
+                }
+            }
+        }
+        if added_alias {
+            to_unguard.sort_unstable();
+            to_unguard.dedup();
+        }
+        #[cfg(feature = "diagnostics")]
+        ALIASES[1].fetch_add(to_unguard.len().saturating_sub(here) as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+    unguard(g, &to_unguard);
+    here
+}
+
 /// Opens guarded blocks in `[start, end)` under the shared [`GUARDS`] lock and
-/// ascending per-block [`Claims`] (renderer port #6), falling back to exclusive
-/// [`guards_timed`] only if any block in the range is aliased.
+/// ascending per-block [`Claims`] (renderer port #6), handling both unaliased
+/// and aliased blocks without ever taking an exclusive `GUARDS.write()` lock.
 fn open_shared(start: usize, end: usize) -> usize {
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     if first >= last {
@@ -3825,42 +3957,43 @@ fn open_shared(start: usize, end: usize) -> usize {
     }
     let g = guards_timed_shared();
     let mut blocks: Vec<usize> = PROTECTED.set_in(first, last).collect();
+    let mut had_extra = false;
     if BUSY.any(first, last) {
-        let mut had_extra = false;
         for b in BUSY.set_in(first, last) {
             blocks.push(b);
             had_extra = true;
         }
-        if had_extra {
-            blocks.sort_unstable();
-            blocks.dedup();
+    }
+    if g.aliased.any(first, last) {
+        for b in g.aliased.range(first..last) {
+            blocks.push(b);
+            had_extra = true;
         }
     }
+    if had_extra {
+        blocks.sort_unstable();
+        blocks.dedup();
+    }
     if blocks.is_empty() {
         return 0;
     }
-    if blocks.iter().any(|&b| g.aliased.contains(b)) {
-        drop(g);
-        let g = guards_timed();
-        return open(&g, start, end);
+    if !blocks.iter().any(|&b| g.aliased.contains(b)) {
+        let _claims = if blocks.len() == 1 {
+            Claims::wait_for_one(blocks[0])
+        } else {
+            Claims::wait_for(&blocks)
+        };
+        if !blocks.iter().any(|&b| g.aliased.contains(b)) {
+            blocks.retain(|&b| g.protected.contains(b));
+            if blocks.is_empty() {
+                return 0;
+            }
+            unguard(&g, &blocks);
+            return blocks.len();
+        }
     }
-    let _claims = if blocks.len() == 1 {
-        Claims::wait_for_one(blocks[0])
-    } else {
-        Claims::wait_for(&blocks)
-    };
-    blocks.retain(|&b| g.protected.contains(b));
-    if blocks.is_empty() {
-        return 0;
-    }
-    if blocks.iter().any(|&b| g.aliased.contains(b)) {
-        drop(_claims);
-        drop(g);
-        let g = guards_timed();
-        return open(&g, start, end);
-    }
-    unguard(&g, &blocks);
-    blocks.len()
+    let (_claims, claimed, alias_map) = claim_with_aliases(&g, blocks, |b| (first..last).contains(&b));
+    open_claimed_blocks(&g, &claimed, alias_map, |b| (first..last).contains(&b))
 }
 
 /// Before our own write into title memory `[at, at + len)` through the
@@ -3897,10 +4030,11 @@ pub struct KernelWrite(usize, usize);
 /// short, which the title takes for what the file holds.
 ///
 /// Publishes the active range into [`KERNEL_WRITES`] first (`SeqCst` Dekker
-/// pair with [`protect_claimed`] / [`protect_alias`]) and only acquires the
-/// exclusive [`GUARDS`] write lock when blocks in `[first, last)` are actually
-/// protected, claimed by a concurrent `guard_shared`, or noted absent — so
-/// DirectStorage / file reads never stall concurrent write-fault handlers.
+/// pair with [`protect_claimed`] / [`protect_alias`]) and under renderer port
+/// #6 clears protected and absent blocks via the shared [`GUARDS`] lock +
+/// per-block [`Claims`] (only falling back to exclusive [`GUARDS`] if a block
+/// is aliased), so DirectStorage / file reads never stall concurrent
+/// write-fault handlers or refreshes.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     if len == 0 {
         return KernelWrite(0, 0);
@@ -3912,26 +4046,48 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         kw.push((first, last));
         KERNEL_WRITES_N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
-    let needs_write = {
-        let g = guards_timed_shared();
-        !light()
-            || PROTECTED.any(first, last)
-            || BUSY.any(first, last)
-            || g.absent.range(first..last).next().is_some()
-    };
-    if needs_write {
-        let g = guards_timed();
-        if !light() || PROTECTED.any(first, last) {
-            open(&g, at, at.saturating_add(len));
+    if port_guard() {
+        let end = at.saturating_add(len);
+        if !light() || PROTECTED.any(first, last) || BUSY.any(first, last) {
+            open_shared(at, end);
         }
-        // Avoid allocating when no absent blocks fall in this range (common case).
-        if g.absent.range(first..last).next().is_some() {
-            // Nothing known of them stands while they are left alone.
+        let g = guards_timed_shared();
+        if g.absent.any(first, last) {
             let absent: Vec<usize> = g.absent.range(first..last).collect();
+            let _claims = if absent.len() == 1 {
+                Claims::wait_for_one(absent[0])
+            } else {
+                Claims::wait_for(&absent)
+            };
             for block in absent {
                 g.absent.remove(block);
                 if g.held.remove(block) {
                     PUBLISHED.clear(block);
+                }
+            }
+        }
+    } else {
+        let needs_write = {
+            let g = guards_timed_shared();
+            !light()
+                || PROTECTED.any(first, last)
+                || BUSY.any(first, last)
+                || g.absent.any(first, last)
+        };
+        if needs_write {
+            let g = guards_timed();
+            if !light() || PROTECTED.any(first, last) {
+                open(&g, at, at.saturating_add(len));
+            }
+            // Avoid allocating when no absent blocks fall in this range (common case).
+            if g.absent.any(first, last) {
+                // Nothing known of them stands while they are left alone.
+                let absent: Vec<usize> = g.absent.range(first..last).collect();
+                for block in absent {
+                    g.absent.remove(block);
+                    if g.held.remove(block) {
+                        PUBLISHED.clear(block);
+                    }
                 }
             }
         }
@@ -4015,14 +4171,28 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
-    if PROTECTED.any(at / BLOCK, end.div_ceil(BLOCK)) {
-        let g = guards();
-        let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
-        if pages {
-            WRITTEN[2].fetch_add(guarded, Relaxed);
-        }
-        if mode & 1 != 0 && guarded != 0 {
-            open(&g, at, end);
+    let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
+    if PROTECTED.any(first, last) || (port_guard() && BUSY.any(first, last)) {
+        if port_guard() {
+            if mode & 1 != 0 {
+                let opened = open_shared(at, end) as u64;
+                if pages {
+                    WRITTEN[2].fetch_add(opened, Relaxed);
+                }
+            } else if pages {
+                let g = guards_shared();
+                let guarded = g.protected.range(first..last).count() as u64;
+                WRITTEN[2].fetch_add(guarded, Relaxed);
+            }
+        } else {
+            let g = guards();
+            let guarded = g.protected.range(first..last).count() as u64;
+            if pages {
+                WRITTEN[2].fetch_add(guarded, Relaxed);
+            }
+            if mode & 1 != 0 && guarded != 0 {
+                open(&g, at, end);
+            }
         }
     }
     // A placed texture there changed with no descriptor written.
@@ -4041,13 +4211,48 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     let ranges = crate::inplace::views_of_section(section, offset, len);
     // (A block is noted in `PROTECTED` ahead of the look at its page's views
     // that did not find this one yet.)
-    if !ranges.iter().any(|&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK))) {
+    let port = port_guard();
+    if !ranges.iter().any(|&(at, n)| {
+        let (first, last) = (at / BLOCK, (at + n).div_ceil(BLOCK));
+        PROTECTED.any(first, last) || (port && BUSY.any(first, last))
+    }) {
         return;
     }
     // All of them, once one is guarded: another may have been made clean
     // since that look, relying on those that are opened here. And all
     // together: none may be writable while another is clean (who asks about
     // that one by its bits takes no lock).
+    if port {
+        let g = guards_shared();
+        let mut blocks: Vec<usize> = Vec::new();
+        for &(at, n) in &ranges {
+            let (first, last) = (at / BLOCK, (at + n).div_ceil(BLOCK));
+            if PROTECTED.any(first, last) {
+                blocks.extend(PROTECTED.set_in(first, last));
+            }
+            if BUSY.any(first, last) {
+                blocks.extend(BUSY.set_in(first, last));
+            }
+            if g.protected.any(first, last) {
+                blocks.extend(g.protected.range(first..last));
+            }
+        }
+        if blocks.is_empty() {
+            return;
+        }
+        blocks.sort_unstable();
+        blocks.dedup();
+        let _claims = if blocks.len() == 1 {
+            Claims::wait_for_one(blocks[0])
+        } else {
+            Claims::wait_for(&blocks)
+        };
+        blocks.retain(|&b| g.protected.contains(b));
+        #[cfg(feature = "diagnostics")]
+        ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        unguard(&g, &blocks);
+        return;
+    }
     let g = guards();
     let blocks: Vec<usize> =
         ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
@@ -4066,7 +4271,47 @@ pub fn title_memory_splitting(at: usize, len: usize) {
     if others.is_empty() {
         return;
     }
-    let mut g = guards();
+    if port_guard() {
+        let mut other_blocks: Vec<usize> = others.iter().map(|&o| o / BLOCK).collect();
+        other_blocks.sort_unstable();
+        other_blocks.dedup();
+        if CHANGING.get().0 {
+            CHANGING.set((true, true));
+            for &ob in &other_blocks {
+                push_changing_range(ob, ob + 1);
+            }
+        }
+        let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+        let g = guards_shared();
+        let mut initial = other_blocks.clone();
+        if first < last {
+            if PROTECTED.any(first, last) {
+                initial.extend(PROTECTED.set_in(first, last));
+            }
+            if BUSY.any(first, last) {
+                initial.extend(BUSY.set_in(first, last));
+            }
+            if g.protected.any(first, last) {
+                initial.extend(g.protected.range(first..last));
+            }
+            if g.aliased.any(first, last) {
+                initial.extend(g.aliased.range(first..last));
+            }
+        }
+        initial.sort_unstable();
+        initial.dedup();
+        let in_target = |b: usize| (first..last).contains(&b) || other_blocks.binary_search(&b).is_ok();
+        let (_claims, claimed, alias_map) = claim_with_aliases(&g, initial, in_target);
+        // (The view itself too: the part that stays is read-only until then. And
+        // all of them told as written before the first is writable.)
+        for &ob in &other_blocks {
+            g.clean.remove(ob);
+            PUBLISHED.clear(ob);
+        }
+        open_claimed_blocks(&g, &claimed, alias_map, in_target);
+        return;
+    }
+    let g = guards();
     // (The view itself too: the part that stays is read-only until then. And
     // all of them told as written before the first is writable.)
     for &other in &others {
@@ -4078,7 +4323,7 @@ pub fn title_memory_splitting(at: usize, len: usize) {
         open(&g, other, other + BLOCK);
         if CHANGING.get().0 {
             CHANGING.set((true, true));
-            g.changing.push((other / BLOCK, other / BLOCK + 1));
+            push_changing_range(other / BLOCK, other / BLOCK + 1);
         }
     }
 }
@@ -4106,7 +4351,7 @@ impl Drop for Remapping {
     fn drop(&mut self) {
         // The change is done: what is there now may be guarded.
         if CHANGING.replace((false, false)).1 {
-            guards().changing.clear();
+            clear_changing_ranges();
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -4285,6 +4530,77 @@ pub fn title_memory_reading_now() -> Option<Reading> {
     }
 }
 
+/// Shared-lock fast path for [`title_memory_unmapping`] (`unmap = true`,
+/// `clear_aliased = true`), [`title_memory_remapped`] (`unmap = false`,
+/// `clear_aliased = true`), and [`title_memory_freed`] (`unmap = false`,
+/// `clear_aliased = false`) under renderer port #6. Handles both unaliased and
+/// aliased ranges under `guards_shared()` + ascending per-block [`Claims`]
+/// without ever acquiring an exclusive `GUARDS.write()` lock.
+fn clear_range_shared(first: usize, last: usize, unmap: bool, clear_aliased: bool) {
+    if first >= last {
+        return;
+    }
+    let g = guards_shared();
+    let mut blocks: Vec<usize> = Vec::new();
+    let mut collect = |set: &Bits| {
+        if set.any(first, last) {
+            blocks.extend(set.set_in(first, last));
+        }
+    };
+    collect(&PROTECTED);
+    collect(&BUSY);
+    collect(&g.protected.0);
+    collect(&g.clean.0);
+    collect(&g.absent.0);
+    collect(&g.foreign.0);
+    collect(&g.aliased.0);
+    if blocks.is_empty() {
+        return;
+    }
+    blocks.sort_unstable();
+    blocks.dedup();
+    if clear_aliased {
+        let _claims = if blocks.len() == 1 {
+            Claims::wait_for_one(blocks[0])
+        } else {
+            Claims::wait_for(&blocks)
+        };
+        let mut to_unguard: Vec<usize> = Vec::new();
+        for &block in &blocks {
+            g.absent.remove(block);
+            if g.held.remove(block) {
+                PUBLISHED.clear(block);
+            }
+            g.foreign.remove(block);
+            g.aliased.remove(block);
+            if unmap {
+                g.protected.remove(block);
+                g.clean.remove(block);
+                PUBLISHED.clear(block);
+                PROTECTED.clear(block);
+            } else if g.protected.contains(block) {
+                to_unguard.push(block);
+            }
+        }
+        if !unmap && !to_unguard.is_empty() {
+            unguard(&g, &to_unguard);
+        }
+        return;
+    }
+    let (_claims, claimed, alias_map) = claim_with_aliases(&g, blocks, |b| (first..last).contains(&b));
+    for &block in &claimed {
+        if !(first..last).contains(&block) {
+            continue;
+        }
+        g.absent.remove(block);
+        if g.held.remove(block) {
+            PUBLISHED.clear(block);
+        }
+        g.foreign.remove(block);
+    }
+    open_claimed_blocks(&g, &claimed, alias_map, |b| (first..last).contains(&b));
+}
+
 /// The runtime mapped title memory `[at, at + len)`: what it shows is new,
 /// so it is no longer guarded (nor known unmapped), and read-write.
 ///
@@ -4297,7 +4613,14 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
-    open(&title_memory_changed(at, len), at, at.saturating_add(len));
+    notify_memory_changed(at, len);
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if port_guard() {
+        clear_range_shared(first, last, false, true);
+        return;
+    }
+    let g = clear_range_exclusive(at, len);
+    open(&g, at, at.saturating_add(len));
 }
 
 /// The runtime is about to unmap title memory `[at, at + len)`: it is
@@ -4307,17 +4630,20 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
-    forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-    let mut g = title_memory_changed(at, len);
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    forget_views(first, last);
+    // Publish before touching blocks (`SeqCst` Dekker pair with `protect_claimed`).
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
-        let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
-        match g.changing.last_mut() {
-            Some(before) if before.1 == first => before.1 = last,
-            _ => g.changing.push((first, last)),
-        }
+        push_changing_range(first, last);
     }
-    let blocks: Vec<usize> = g.protected.range(at / BLOCK..at.saturating_add(len).div_ceil(BLOCK)).collect();
+    notify_memory_changed(at, len);
+    if port_guard() {
+        clear_range_shared(first, last, true, true);
+        return;
+    }
+    let g = clear_range_exclusive(at, len);
+    let blocks: Vec<usize> = g.protected.range(first..last).collect();
     for block in blocks {
         g.protected.remove(block);
         g.clean.remove(block);
@@ -4345,23 +4671,37 @@ pub fn title_memory_freed(at: usize, len: usize) {
         let first = at / BLOCK;
         let end = at.saturating_add(len).div_ceil(BLOCK);
         forget_views(first, end);
-        if port_guard() && first < end {
-            let g = guards_shared();
-            if !PROTECTED.any(first, end)
-                && !BUSY.any(first, end)
-                && !g.protected.any(first, end)
-                && !g.absent.any(first, end)
-                && g.foreign.range(first..end).next().is_none()
-            {
+        if port_guard() {
+            clear_range_shared(first, end, false, false);
+            return;
+        }
+    } else {
+        let first = at / BLOCK;
+        if VIEWS.any(first, first + 1) {
+            forget_views(first, allocation_end(at, at).div_ceil(BLOCK).max(first + 1));
+        }
+        if port_guard() {
+            let noted = {
+                let g = guards_shared();
+                [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next()]
+                    .into_iter()
+                    .flatten()
+                    .min()
+            };
+            let Some(noted) = noted else {
+                return;
+            };
+            let end = allocation_end(at, noted * BLOCK).div_ceil(BLOCK);
+            if noted >= end {
                 return;
             }
+            clear_range_shared(first, end, false, false);
+            return;
         }
-    } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
-        forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
     }
-    let mut g = guards();
+    let g = guards();
     let first = at / BLOCK;
-    let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
+    let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next()];
     let Some(noted) = noted.into_iter().flatten().min() else {
         return;
     };
@@ -4380,9 +4720,9 @@ pub fn title_memory_freed(at: usize, len: usize) {
             PUBLISHED.clear(block);
         }
     }
-    let foreign: Vec<usize> = g.foreign.range(first..end).copied().collect();
+    let foreign: Vec<usize> = g.foreign.range(first..end).collect();
     for block in foreign {
-        g.foreign.remove(&block);
+        g.foreign.remove(block);
     }
     // (Memory that is still a view is not freed by that call, which fails:
     // it must not stay read-only.)
@@ -4420,9 +4760,8 @@ fn forget_views(first: usize, last: usize) {
     }
 }
 
-/// Tells what keeps track of what title memory shows; the guards, with no
-/// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+/// Tells what keeps track of what title memory shows outside [`GUARDS`].
+fn notify_memory_changed(at: usize, len: usize) {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
@@ -4430,7 +4769,13 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
-    let mut g = guards();
+}
+
+/// Exclusive fallback for [`title_memory_remapped`] and
+/// [`title_memory_unmapping`] when renderer port #6 is off or a block in the
+/// range is aliased.
+fn clear_range_exclusive(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+    let g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
@@ -4439,9 +4784,9 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
             PUBLISHED.clear(block);
         }
     }
-    let foreign: Vec<usize> = g.foreign.range(range.clone()).copied().collect();
+    let foreign: Vec<usize> = g.foreign.range(range.clone()).collect();
     for block in foreign {
-        g.foreign.remove(&block);
+        g.foreign.remove(block);
     }
     let aliased: Vec<usize> = g.aliased.range(range).collect();
     for block in aliased {
@@ -6945,6 +7290,186 @@ mod rearm_tests {
         // SAFETY: unmapping and closing our test section.
         unsafe {
             UnmapViewOfFile(view);
+            CloseHandle(section);
+        }
+    }
+
+    #[test]
+    fn streaming_unmap_remap_written_and_kernel_write_avoid_exclusive_guards_lock() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, UnmapViewOfFile,
+        };
+        let bytes = 2 * BLOCK;
+        // SAFETY: anonymous pagefile-backed section of 2 blocks (128 KiB).
+        let section = unsafe {
+            CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                bytes as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!section.is_null());
+        // SAFETY: mapping our section RW.
+        let view = unsafe { MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, bytes) };
+        assert!(!view.Value.is_null());
+        let at = view.Value as usize;
+        let first = at / BLOCK;
+        let prev = PORT_GUARD_IN_TEST.replace(true);
+        // Guard both blocks so all operations below hit tracked/protected blocks.
+        let _ = writes(at, at + bytes, true);
+        assert!(PROTECTED.any(first, first + 2));
+        {
+            // Hold GUARDS shared across every streaming lifecycle hook: if ANY
+            // of them takes GUARDS.write() on an unaliased range, this deadlocks.
+            let _shared = super::guards_shared();
+            let kw = super::kernel_writing(at, BLOCK);
+            assert!(super::kernel_left_alone(first));
+            assert!(!PROTECTED.any(first, first + 1));
+            drop(kw);
+            assert!(!super::kernel_left_alone(first));
+
+            super::title_memory_written(at + BLOCK, BLOCK, true);
+            assert!(!PROTECTED.any(first + 1, first + 2));
+
+            assert!(super::written_since_taken(at, bytes));
+
+            let remap = super::title_memory_remapping();
+            super::title_memory_unmapping(at, bytes);
+            assert!(super::changing_left_alone(first));
+            assert!(super::changing_left_alone(first + 1));
+            super::title_memory_remapped(at, bytes);
+            drop(remap);
+            assert!(!super::changing_left_alone(first));
+            assert!(!super::changing_left_alone(first + 1));
+        }
+        // Verify both blocks remain writable.
+        // SAFETY: committed RW view owned by this test.
+        unsafe {
+            (at as *mut u8).write_volatile(0x5a);
+            ((at + BLOCK) as *mut u8).write_volatile(0xa5);
+        }
+        PORT_GUARD_IN_TEST.set(prev);
+        // SAFETY: unmapping and closing our test section.
+        unsafe {
+            UnmapViewOfFile(view);
+            CloseHandle(section);
+        }
+    }
+
+    #[test]
+    fn views_mapped_freed_zero_splitting_and_aliased_open_avoid_exclusive_guards_lock() {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, UnmapViewOfFile,
+        };
+        let bytes = 2 * BLOCK;
+        // SAFETY: anonymous pagefile-backed section of 2 blocks (128 KiB), mapped twice.
+        let section = unsafe {
+            CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                bytes as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!section.is_null());
+        // SAFETY: mapping two distinct RW views of the same physical section.
+        let view1 = unsafe { MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, bytes) };
+        let view2 = unsafe { MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, bytes) };
+        assert!(!view1.Value.is_null() && !view2.Value.is_null());
+        let at1 = view1.Value as usize;
+        let at2 = view2.Value as usize;
+        let b1 = at1 / BLOCK;
+        let b2 = at2 / BLOCK;
+        let sec_id = section as usize;
+        let prev = PORT_GUARD_IN_TEST.replace(true);
+
+        // Register view1, guard it, then map view2 while GUARDS is held shared -> tests `views_mapped`.
+        crate::inplace::title_memory_view(at1, bytes, sec_id, 0);
+        let _ = writes(at1, at1 + bytes, true);
+        assert!(PROTECTED.any(b1, b1 + 2));
+        {
+            let _shared = super::guards_shared();
+            crate::inplace::title_memory_view(at2, bytes, sec_id, 0);
+        }
+        assert!(!PROTECTED.any(b1, b1 + 2), "views_mapped opened guarded alias without GUARDS.write()");
+
+        // Guard view1 again: with both views registered, `cover` marks both `g.aliased`.
+        let _ = writes(at1, at1 + bytes, true);
+        assert!(PROTECTED.any(b1, b1 + 2));
+        assert!(PROTECTED.any(b2, b2 + 2));
+        assert!(super::guards_shared().aliased.contains(b1));
+
+        // Hold GUARDS shared across aliased `open_shared`, `title_memory_splitting`,
+        // `title_memory_freed(at, 0)`, and aliased `title_memory_unmapping`/`remapped`:
+        // ANY call to `GUARDS.write()` here would deadlock immediately.
+        {
+            let _shared = super::guards_shared();
+            let opened = super::open_shared(at1, at1 + BLOCK);
+            assert_eq!(opened, 1);
+            assert!(!PROTECTED.any(b1, b1 + 1));
+        }
+        // SAFETY: block 0 of view1 was unguarded by `open_shared`.
+        unsafe { (at1 as *mut u8).write_volatile(0x11) };
+
+        // Re-guard and test `title_memory_splitting` under held `guards_shared()`.
+        let _ = writes(at1, at1 + bytes, true);
+        assert!(PROTECTED.any(b1, b1 + 2));
+        assert!(PROTECTED.any(b2, b2 + 2));
+        {
+            let remap = super::title_memory_remapping();
+            let _shared = super::guards_shared();
+            super::title_memory_splitting(at1, bytes);
+            assert!(!PROTECTED.any(b1, b1 + 2));
+            assert!(!PROTECTED.any(b2, b2 + 2));
+            assert!(super::changing_left_alone(b2));
+            drop(_shared);
+            drop(remap);
+        }
+        // SAFETY: both views were unguarded by `title_memory_splitting`.
+        unsafe {
+            (at1 as *mut u8).write_volatile(0x22);
+            (at2 as *mut u8).write_volatile(0x33);
+        }
+
+        // Re-guard and test `title_memory_freed(at, 0)` under held `guards_shared()`.
+        let _ = writes(at1, at1 + bytes, true);
+        assert!(super::guards_shared().aliased.contains(b1));
+        {
+            let _shared = super::guards_shared();
+            super::title_memory_freed(at1, 0);
+            assert!(!PROTECTED.any(b1, b1 + 2));
+        }
+        // SAFETY: view1 was unguarded by `title_memory_freed(at1, 0)`.
+        unsafe { (at1 as *mut u8).write_volatile(0x44) };
+
+        // Re-guard and test aliased `title_memory_unmapping` + `title_memory_remapped`
+        // under held `guards_shared()`, right before unmapping the views.
+        let _ = writes(at1, at1 + bytes, true);
+        assert!(super::guards_shared().aliased.contains(b1));
+        {
+            let remap = super::title_memory_remapping();
+            let _shared = super::guards_shared();
+            super::title_memory_remapped(at1, bytes);
+            assert!(!PROTECTED.any(b1, b1 + 2));
+            super::title_memory_unmapping(at1, bytes);
+            super::title_memory_unmapping(at2, bytes);
+            assert!(!PROTECTED.any(b2, b2 + 2));
+            drop(_shared);
+            drop(remap);
+        }
+
+        PORT_GUARD_IN_TEST.set(prev);
+        // SAFETY: unmapping and closing our test section.
+        unsafe {
+            UnmapViewOfFile(view1);
+            UnmapViewOfFile(view2);
             CloseHandle(section);
         }
     }

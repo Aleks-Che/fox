@@ -39,6 +39,70 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// The switches that pick the form of a translation, by name and value in its
+/// key. Without them there, a run with `VICTORY_WAVE_WIDE=0` was served the
+/// translations an earlier run of the same executable had cached with the
+/// switch unset. The other switches the translator reads are in the key another
+/// way or change no translation: the tests check each of them.
+const KEYED: [&str; 45] = [
+    "VICTORY_WAVE_WIDE",
+    "VICTORY_WATER_VOLUME_PORTALS",
+    "VICTORY_WAVE_DEEP_SKIPS",
+    "VICTORY_WAVE_OWN_BITS",
+    "VICTORY_WAVE_LOCAL",
+    "VICTORY_LDS_WRITE_ONLY_OK",
+    "VICTORY_LDS_LAST_RESORT",
+    "VICTORY_WAVE_WIDE_FALLBACK",
+    "VICTORY_WAVE_WIDE_FALLBACK_SKIP",
+    "VICTORY_F16_NEAREST",
+    "VICTORY_FILTER_3D",
+    "VICTORY_HELPER_OWN",
+    "VICTORY_FIRSTLANE_OWN",
+    "VICTORY_FIRST_HALF",
+    "VICTORY_STRICT_JOINS",
+    "VICTORY_UNIFORM_LOADS",
+    "VICTORY_MESH_OUTPUT_STRICT",
+    "VICTORY_BVH_FENCES",
+    "VICTORY_BVH_BOUNDS",
+    "VICTORY_BVH_MISS",
+    "VICTORY_NAN_SCRUB",
+    "VICTORY_MEMORY_NEAR",
+    "VICTORY_MESH_LINK",
+    "VICTORY_QUAD_DIVERGENT",
+    "VICTORY_THREAD_TICKET",
+    "VICTORY_LDS_LOOP_ATOMICS",
+    "VICTORY_LDS_BOUNDS",
+    "VICTORY_LDS_BOUNDS_EXEMPT",
+    "VICTORY_LDS_MESH_FREE",
+    "VICTORY_RAW_HIGH",
+    "VICTORY_LOOPS_WAVE",
+    "VICTORY_LDS_FIRST_INIT",
+    "VICTORY_LDS_INIT_HOIST",
+    "VICTORY_HDR_CLAMP",
+    "VICTORY_SAMPLED_MARKS",
+    "VICTORY_DEFRAG",
+    "VICTORY_SAFE_SINGLE_WAVE",
+    "VICTORY_CODE_TABLE_AFTER",
+    "VICTORY_WAVE_FOLDED",
+    "VICTORY_WAVE_FOLDED_ONLY",
+    "VICTORY_WAVE_FOLDED_SKIP",
+    "VICTORY_WAVE_PAIR",
+    "VICTORY_WAVE_PAIR_NOT",
+    "VICTORY_MINMAX_NONZERO",
+    "VICTORY_MED3_CLAMP",
+];
+
+/// Unset can select a built-in policy while an explicitly empty value opts out.
+/// Encode presence separately. Environment values cannot contain a NUL.
+fn append_setting_value(bytes: &mut Vec<u8>, value: Option<&std::ffi::OsStr>) {
+    bytes.push(b'=');
+    bytes.push(u8::from(value.is_some()));
+    if let Some(value) = value {
+        bytes.extend_from_slice(value.as_encoded_bytes());
+    }
+    bytes.push(0);
+}
+
 /// What identifies a translation beside its container: the translator
 /// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
 /// what it was told of the host. Not our executable: a rebuild of anything
@@ -60,39 +124,18 @@ fn build() -> [u8; 32] {
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
-        // So are the switches that pick the form of a wave64 program:
-        // without them here a run with `VICTORY_WAVE_WIDE=0` was
-        // served the translations an earlier run of the same
-        // executable had cached with the switch unset.
-        for name in [
-            "VICTORY_WAVE_WIDE",
-            "VICTORY_WAVE_WIDE_ONLY",
-            "VICTORY_PAIR_MEET",
-            "VICTORY_PAIR_MEET_SKIP",
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_F16_NEAREST",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRSTLANE_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-            "VICTORY_WATER_TILE_SLOTS",
-            "VICTORY_LDS_LOOP_ATOMICS",
-        ] {
+        // So are the switches that pick the form of a translation ([`KEYED`]).
+        for name in KEYED {
             bytes.extend_from_slice(name.as_bytes());
-            bytes.push(b'=');
-            if let Some(value) = std::env::var_os(name) {
-                bytes.extend_from_slice(value.as_encoded_bytes());
-            }
-            bytes.push(0);
+            append_setting_value(&mut bytes, std::env::var_os(name).as_deref());
         }
-        // Invalidate stale cached translations predating lock-free half-meet polling & `LdsOrder`.
-        bytes.extend_from_slice(b"lds_order_v2");
-        bytes.push(0);
+        if std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(if victory_shader::emit::bvh_miss() {
+                b"rays miss every node\0".as_slice()
+            } else {
+                b"rays walk: the builder runs\0"
+            });
+        }
         // Whether pixel programs keep the console's early depth test
         // (`VICTORY_EARLY_DEPTH=1`): keyed only while on so translations
         // cached without it remain usable when off.
@@ -103,8 +146,19 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        if std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
+            bytes.push(0);
+        }
+        if victory_shader::emit::sampled_marks_on() {
+            bytes.extend_from_slice(b"VICTORY_SAMPLED_MARKS=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        if victory_shader::emit::bvh_no_hit() {
+            bytes.extend_from_slice(b"VICTORY_BVH_NO_HIT=1\0");
+        }
         // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
         // bytes. Only when on, so the translations cached without it keep
         // their key.
@@ -143,7 +197,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
         let hash = blake3::hash(c).to_hex();
-        victory_shader::emit::with_shader(&hash[..16], || victory_shader::emit::translate(c))
+        victory_shader::emit::with_program(&hash[..16], || victory_shader::emit::translate(c))
             .map_err(|e| e.to_string())
     };
     let shader = match CACHE.get() {
@@ -468,5 +522,62 @@ mod tests {
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
+    }
+
+    #[test]
+    fn every_switch_of_the_translator_is_in_the_key() {
+        const ELSEWHERE: &[&str] = &[
+            "VICTORY_SHADER_LOOP_LIMIT",
+            "VICTORY_GROUP_SYNC",
+            "VICTORY_EARLY_DEPTH",
+            "VICTORY_SHADER_OPT",
+            "VICTORY_BVH_NO_HIT",
+            "VICTORY_BVH_BUILDER",
+            "VICTORY_RDNA_FLOAT",
+            "VICTORY_PORT_CBV",
+        ];
+        const NOT_TRANSLATION: &[&str] = &[
+            "VICTORY_WAVE_WHY",
+            "VICTORY_FOLD_DUMP",
+            "VICTORY_DESC_WHY",
+            "VICTORY_EMIT_DUMP",
+            "VICTORY_SHADER_CENSUS",
+            "VICTORY_ADAPTER",
+            "VICTORY_WARP",
+            "VICTORY_D3D12_DEBUG",
+            "VICTORY_DXIL",
+            "VICTORY_PC_DXC",
+            "VICTORY_CONSOLE_DXC",
+            "VICTORY_DIFF_ONLY",
+            "VICTORY_PROBE",
+            "VICTORY_REF_VS",
+            "VICTORY_REF_PS",
+            "VICTORY_SHADER_SOURCE_HASH",
+            "VICTORY_SHADER_SWITCHES",
+            "VICTORY_REQUIRE_HW_GPU",
+        ];
+        let read: Vec<&str> = victory_shader::emit::SWITCHES
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert!(
+            read.contains(&"VICTORY_WAVE_WIDE"),
+            "the translator's switches are listed: {read:?}"
+        );
+        let unkeyed: Vec<&str> = read
+            .iter()
+            .copied()
+            .filter(|s| !KEYED.contains(s) && !ELSEWHERE.contains(s) && !NOT_TRANSLATION.contains(s))
+            .collect();
+        assert!(
+            unkeyed.is_empty(),
+            "switches the translator reads that the shader cache's key leaves out: {unkeyed:?}"
+        );
+        for name in KEYED.iter().chain(ELSEWHERE).chain(NOT_TRANSLATION) {
+            assert!(
+                read.contains(name),
+                "{name} is not read by the translator any more"
+            );
+        }
     }
 }

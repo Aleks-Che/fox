@@ -1745,6 +1745,9 @@ impl State {
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
+        if kind == victory_shader::emit::USER_PIXEL_MASK {
+            return 0xf;
+        }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
@@ -2365,6 +2368,13 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_PAIR_MISSES {
+                    // Ours: where a console wave's halves note a meeting that ran out.
+                    if let Some(gpu) = crate::pairmiss::address() {
+                        self.set_root_uav(l, compute, param, gpu);
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_MEET {
                     if compute
                         && let Some(gpu) = crate::host::bind_defrag_counter(&list.list)
@@ -5180,10 +5190,23 @@ impl State {
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
-        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
+        if p.is_none() {
             self.batch = None;
+            self.quiet = false;
+            return;
         }
-        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().writes)) {
+        let p = p.unwrap();
+        if p.stages.iter().any(|stage| stage.translated().stores) {
+            if batches() == 3 {
+                // Under `VICTORY_INDIRECT_BATCH=3`, declared UAV writes are tracked in
+                // `list.batch_written` and raw-address stores set `b.anywhere = true`,
+                // so unrelated draw UAV stores do not force mid-pass clamp flushes.
+                self.buffers_written();
+            } else {
+                self.batch = None;
+            }
+        }
+        if p.stages.iter().any(|stage| stage.translated().writes) {
             self.quiet = false;
         }
     }
@@ -5202,6 +5225,22 @@ impl State {
         }
         let needed = !self.quiet;
         self.quiet = true;
+        #[cfg(feature = "diagnostics")]
+        if !needed {
+            crate::copystat::add(crate::copystat::C::WaitsQuiet, 1);
+        }
+        needed || !quiet_waits()
+    }
+
+    /// Whether something that writes was recorded in `list` since its last full
+    /// wait, without marking the list quiet (used by narrowed per-resource clamp
+    /// barriers that flush only the batch's sources and budget).
+    fn wait_pending(&mut self, list: &HostList) -> bool {
+        const QUIET_USE: usize = usize::MAX - 0x79;
+        if list.first_use(QUIET_USE) {
+            self.quiet = false;
+        }
+        let needed = !self.quiet;
         #[cfg(feature = "diagnostics")]
         if !needed {
             crate::copystat::add(crate::copystat::C::WaitsQuiet, 1);
@@ -5259,7 +5298,11 @@ impl State {
         self.batch = None;
         // What is held back runs before the new batch's pass.
         unsettle_indirect(list);
-        let wait = self.wait_needed(list);
+        let wait = if crate::host::place::narrow_groups() {
+            self.wait_pending(list)
+        } else {
+            self.wait_needed(list)
+        };
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), wait)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;

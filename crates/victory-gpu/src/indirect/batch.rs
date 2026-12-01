@@ -18,13 +18,13 @@ use super::{Clamp, uav_barrier};
 use crate::host::transition;
 
 /// The jobs of one pass.
-pub(crate) const JOBS: u32 = 256;
+pub(crate) const JOBS: u32 = 512;
 /// The bytes of its table in upload memory: the count, then the jobs.
 pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
 /// The bytes of a clamped record's place in the scratch buffer.
 pub(crate) const SLOT: u32 = 32;
 /// The source buffers a pass can read.
-pub(crate) const SOURCES: usize = 4;
+pub(crate) const SOURCES: usize = 8;
 /// The most executions charged by one job: the most a record costs (2^26)
 /// as often still fits 32 bits.
 pub(crate) const TIMES: u32 = 31;
@@ -34,10 +34,14 @@ ByteAddressBuffer src0 : register(t0);
 ByteAddressBuffer src1 : register(t1);
 ByteAddressBuffer src2 : register(t2);
 ByteAddressBuffer src3 : register(t3);
-// The count, 12 bytes of nothing, then per job: source (bits 0-1), kind
+ByteAddressBuffer src4 : register(t4);
+ByteAddressBuffer src5 : register(t5);
+ByteAddressBuffer src6 : register(t6);
+ByteAddressBuffer src7 : register(t7);
+// The count, 12 bytes of nothing, then per job: source (bits 0-2), kind
 // (4-7), words (8-11) and the executions that read it (16-31); the
 // record's offset in the source; its place in the scratch buffer; nothing.
-ByteAddressBuffer jobs : register(t4);
+ByteAddressBuffer jobs : register(t8);
 // Written as words: Wine's compiler stores to structured buffers only.
 RWStructuredBuffer<uint> dst_args : register(u0);
 // In words: 0 the budget, 1-4 diagnostics.
@@ -52,7 +56,11 @@ uint load(uint source, uint at) {
     if (source == 0) return src0.Load(at);
     if (source == 1) return src1.Load(at);
     if (source == 2) return src2.Load(at);
-    return src3.Load(at);
+    if (source == 3) return src3.Load(at);
+    if (source == 4) return src4.Load(at);
+    if (source == 5) return src5.Load(at);
+    if (source == 6) return src6.Load(at);
+    return src7.Load(at);
 }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -74,7 +82,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         kind = (job.x >> 4) & 15;
         words = min((job.x >> 8) & 15, 5);
         for (uint w = 0; w < words; w++) {
-            record[w] = load(job.x & 3, job.y + w * 4);
+            record[w] = load(job.x & 7, job.y + w * 4);
         }
         if (kind <= 1) {
             if (record[0] >= 1u << 23) {
@@ -305,7 +313,10 @@ impl WriteLog {
 /// Records the pass over the table at `jobs` (a host address) into `dst`,
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes) if `wait`, before
-/// what reads the clamped records.
+/// what reads the clamped records. When `narrow_uavs` is `Some` and non-empty,
+/// emits per-resource UAV barriers on those exact buffers instead of a global
+/// `UAV(NULL)` barrier.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn record(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
@@ -314,6 +325,7 @@ pub(super) fn record(
     sources: [u64; SOURCES],
     jobs: u64,
     wait: bool,
+    narrow_uavs: Option<&[&ID3D12Resource]>,
 ) {
     let after = transition(
         dst,
@@ -325,7 +337,29 @@ pub(super) fn record(
     unsafe {
         let moved = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if wait {
-            l.ResourceBarrier(&[uav_barrier(), moved]);
+            if let Some(uavs) = narrow_uavs
+                && !uavs.is_empty()
+            {
+                let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(uavs.len() + 1);
+                for &res in uavs {
+                    barriers.push(D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                            }),
+                        },
+                    });
+                }
+                barriers.push(moved);
+                l.ResourceBarrier(&barriers);
+                for b in &mut barriers[..uavs.len()] {
+                    std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
+                }
+            } else {
+                l.ResourceBarrier(&[uav_barrier(), moved]);
+            }
         } else {
             l.ResourceBarrier(&[moved]);
         }

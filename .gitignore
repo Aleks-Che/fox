@@ -80,3 +80,4 @@ validate_*.txt
 *.swp
 Thumbs.db
 .DS_Store
+target-diag/

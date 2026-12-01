@@ -2197,8 +2197,14 @@ impl HostHeap {
             .flatten();
         let addresses = (!sampler)
             .then(|| {
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 8;
-                CardTable::new(host, bytes, "title view addresses by view heap slot")
+                // Header (entry 0: slot count), one 64-bit guest address per slot at `slot + 1`,
+                // and a zero sentinel at `count + 1` (`victory_shader::emit::SLOT_VIEW_ADDRESSES`).
+                let max_slots = victory_shader::emit::SLOT_STRIDES_COUNT;
+                let bytes = (u64::from(max_slots) + 2) * 8;
+                let table = CardTable::new(host, bytes, "title view addresses by view heap slot")?;
+                let header = count.saturating_add(extra).min(max_slots);
+                table.write_u64(0, u64::from(header));
+                Some(table)
             })
             .flatten();
         let queue_marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
@@ -3752,13 +3758,14 @@ impl HostHeap {
         }
     }
 
-    /// Writes a title view address as two dwords at view heap slot `index`.
+    /// Writes a title view address as two dwords at entry `index + 1` of
+    /// [`victory_shader::emit::SLOT_VIEW_ADDRESSES`] (entry 0 holds the slot count).
     #[inline]
     fn write_address(&self, index: u32, addr: u64) {
         if let Some(table) = &self.addresses
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
-            table.write_u64(index, addr);
+            table.write_u64(index + 1, addr);
         }
     }
 
@@ -7552,14 +7559,19 @@ mod tests {
             panic!("view heap should allocate addresses table");
         };
         let addr_data = addresses.data;
-        let read_address = |slot: u32| -> u64 {
-            // SAFETY: inside `SLOT_STRIDES_COUNT` mapping of `heap.addresses`.
+        let read_entry = |entry: usize| -> u64 {
+            // SAFETY: inside `(SLOT_STRIDES_COUNT + 2)` mapping of `heap.addresses`.
             unsafe {
                 let words = addr_data as *const u32;
-                u64::from(*words.add(slot as usize * 2))
-                    | u64::from(*words.add(slot as usize * 2 + 1)) << 32
+                u64::from(*words.add(entry * 2))
+                    | u64::from(*words.add(entry * 2 + 1)) << 32
             }
         };
+        assert_eq!(
+            read_entry(0),
+            u64::from(heap.count.saturating_add(heap.dynamic).min(victory_shader::emit::SLOT_STRIDES_COUNT))
+        );
+        let read_address = |slot: u32| -> u64 { read_entry(slot as usize + 1) };
         let memory = vec![0u64; 1 << 11];
         let addr = (memory.as_ptr() as u64).next_multiple_of(4096);
         let placed_typed = |uav: bool, dxgi_fmt: u32, elems: u32| {

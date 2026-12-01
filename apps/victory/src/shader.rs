@@ -43,10 +43,14 @@ pub(crate) fn sources(data: &[u8]) -> Vec<Source<'_>> {
         out.extend(sgd5::records(data).map(Source::Packed));
     }
     let raw = memchr::memmem::find_iter(data, b"DXBC")
-        .filter(|&offset| Container::parse(&data[offset..]).is_ok())
-        .map(|offset| Source::Raw {
-            offset,
-            data: &data[offset..],
+        .filter_map(|offset| {
+            let tail = &data[offset..];
+            // DXBC total size, validated below. Hash the container, not the
+            // rest of its carrier, so offline warming uses the runtime key.
+            let size = u32::from_le_bytes(tail.get(0x18..0x1c)?.try_into().ok()?) as usize;
+            let data = tail.get(..size)?;
+            Container::parse(data).ok()?;
+            Some(Source::Raw { offset, data })
         });
     out.extend(raw);
     out

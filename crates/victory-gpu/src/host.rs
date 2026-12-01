@@ -1227,7 +1227,6 @@ fn create() -> windows::core::Result<Host> {
             a.GetDesc1()
                 .is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
         });
-        victory_shader::emit::set_host_hardware(hardware);
         tracing::info!(
             allocator = crate::heap::name(),
             "the allocator of our own code (VICTORY_ALLOCATOR=system: the system's heap)"
@@ -1423,7 +1422,50 @@ mod tests {
 
 /// The batches of clamped records in one scratch buffer
 /// ([`HostList::batch_place`]).
-const BATCHES: u32 = 8;
+/// Batched indirect clamp slots per 64 KiB scratch buffer (`4 * 512 * 32 == 64 KiB`).
+const BATCHES: u32 = 4;
+
+/// Maps the `idx`-th batched indirect clamp in a list onto `(buffer_index, slot_in_buffer)`,
+/// ping-ponging across pairs of 64 KiB scratch buffers (`0, 1, 0, 1, ...`) so consecutive
+/// clamp passes avoid back-to-back `INDIRECT_ARGUMENT -> UNORDERED_ACCESS` drains.
+fn batch_ping_pong_slot(idx: u32) -> (usize, u32) {
+    let pair_cap = 2 * BATCHES;
+    let pair = (idx / pair_cap) as usize;
+    let in_pair = idx % pair_cap;
+    (pair * 2 + (in_pair & 1) as usize, in_pair / 2)
+}
+
+/// Number of `batch_args` buffers touched after `count` batches were opened via
+/// [`batch_ping_pong_slot`], for transitioning them back to `COMMON` at list close.
+fn batch_buffers_used(count: u32) -> usize {
+    let pair_cap = (2 * BATCHES) as usize;
+    let n = count as usize;
+    (n / pair_cap) * 2 + (n % pair_cap).min(2)
+}
+
+#[cfg(test)]
+mod batch_ping_pong_tests {
+    use super::{BATCHES, batch_buffers_used, batch_ping_pong_slot};
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn ping_pong_alternates_buffers_and_counts_used_exactly() {
+        let mut seen = BTreeSet::new();
+        assert_eq!(batch_buffers_used(0), 0);
+        for count in 1..=(4 * BATCHES + 3) {
+            let idx = count - 1;
+            let (buf, slot) = batch_ping_pong_slot(idx);
+            assert!(slot < BATCHES);
+            if idx > 0 {
+                let (prev_buf, _) = batch_ping_pong_slot(idx - 1);
+                assert_ne!(buf, prev_buf, "consecutive batches {idx} and {} must use distinct buffers", idx - 1);
+            }
+            seen.insert(buf);
+            assert_eq!(batch_buffers_used(count), seen.len(), "count={count}");
+            assert_eq!(*seen.last().unwrap() + 1, seen.len(), "buffers allocated contiguously");
+        }
+    }
+}
 
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
@@ -2975,13 +3017,16 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     }
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (thread < stride) {
+            uint4 x = (parts[thread] ^ parts[thread + stride]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            parts[thread] = x.yzwx ^ (x >> 15);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
     if (thread != 0u) return;
     h = parts[0];
-    [loop]
-    for (uint i = 1u; i < 64u; ++i) {
-        h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
-        h = h.yzwx ^ (h >> 15);
-    }
     if (compare != 0u) {
         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
         differs.Store(out_at, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
@@ -6171,16 +6216,44 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    // What the submission's shaders wrote, first. With narrow barriers,
+                    // flush only the unique shadow buffers actually read by `compare_runs`
+                    // instead of stalling unrelated render targets and shaders.
+                    if place::narrow_groups() && !compare_runs.is_empty() {
+                        let mut uavs: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(compare_runs.len());
+                        let mut seen: Vec<*mut std::ffi::c_void> = Vec::with_capacity(compare_runs.len());
+                        for r in &compare_runs {
+                            let raw = r.shadow.buffer.as_raw();
+                            if !seen.contains(&raw) {
+                                seen.push(raw);
+                                uavs.push(D3D12_RESOURCE_BARRIER {
+                                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                            pResource: std::mem::ManuallyDrop::new(Some(r.shadow.buffer.clone())),
+                                        }),
+                                    },
+                                });
+                            }
+                        }
+                        if !uavs.is_empty() {
+                            list.ResourceBarrier(&uavs);
+                            for b in &mut uavs {
+                                std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
+                            }
+                        }
+                    } else {
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(None),
+                                }),
+                            },
+                        }]);
+                    }
                     let differs_gpu = work.differs.0.GetGPUVirtualAddress();
                     if card_batch() {
                         #[derive(PartialEq, Eq)]
@@ -9399,7 +9472,31 @@ impl HostList {
         let (buf, offset, gpu, was_in_cbv) = self.card_scratch_at(host, len as u64)?;
         // SAFETY: open list; live buffers; offsets and lengths lie within both buffers.
         unsafe {
-            place::wait_for_all(host, &self.list);
+            let narrowed = place::narrow_place()
+                && place::enhanced_barriers(host)
+                && self.list.cast::<ID3D12GraphicsCommandList7>().is_ok_and(|list7| {
+                    let mut bar = [D3D12_BUFFER_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC_ALL,
+                        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                        AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                        pResource: std::mem::ManuallyDrop::new(Some(shadow.buffer.clone())),
+                        Offset: 0,
+                        Size: u64::MAX,
+                    }];
+                    list7.Barrier(&[D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_BUFFER,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 {
+                            pBufferBarriers: bar.as_ptr(),
+                        },
+                    }]);
+                    std::mem::ManuallyDrop::drop(&mut bar[0].pResource);
+                    true
+                });
+            if !narrowed {
+                place::wait_for_all(host, &self.list);
+            }
             if was_in_cbv {
                 self.list.ResourceBarrier(&[transition(
                     &buf,
@@ -9670,6 +9767,12 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
+        self.budget_with_resource().map(|(gpu, _)| gpu)
+    }
+
+    /// [`HostList::budget`] together with its backing host resource (for
+    /// narrowed per-resource UAV barriers before batched indirect clamps).
+    pub(crate) fn budget_with_resource(&self) -> Option<(u64, ID3D12Resource)> {
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
@@ -9706,8 +9809,9 @@ impl HostList {
                 self.zero_card_budget(card);
             }
         }
+        let res = card.unwrap_or(buffer);
         // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        Some((unsafe { res.GetGPUVirtualAddress() }, res.clone()))
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
@@ -9809,13 +9913,15 @@ impl HostList {
 
     /// Where the next batch of clamped records goes: a device-local buffer
     /// the list keeps from recording to recording, the batch's place in it
-    /// and the state the buffer is in. Every batch of a recording has a place
-    /// of its own: the executions before it may still read theirs.
+    /// and the state the buffer is in. Alternates across pairs of 64 KiB
+    /// buffers (`batch_ping_pong_slot`) so consecutive clamp batches do not
+    /// stall on an `INDIRECT_ARGUMENT -> UNORDERED_ACCESS` transition draining
+    /// the immediately preceding batch's indirect draws.
     pub(crate) fn batch_place(&self) -> Option<(ID3D12Resource, u32, D3D12_RESOURCE_STATES)> {
         use crate::indirect::batch::{JOBS, SLOT};
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let (buffer, i) = ((args.1 / BATCHES) as usize, args.1 % BATCHES);
-        if buffer == args.0.len() {
+        let (buffer, slot) = batch_ping_pong_slot(args.1);
+        while args.0.len() <= buffer {
             let size = uav_pool::BATCH_ARGS_BYTES;
             let made = uav_pool::take_uav(host()?, size)?;
             name(&made, || format!("indirect batches {size:#x}"));
@@ -9824,15 +9930,15 @@ impl HostList {
         args.1 += 1;
         // (Its first batch finds it as the recording before left it:
         // `batches_common`.)
-        let state = if i == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
-        Some((args.0[buffer].clone(), i * JOBS * SLOT, state))
+        let state = if slot == 0 { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT };
+        Some((args.0[buffer].clone(), slot * JOBS * SLOT, state))
     }
 
     /// Before the list closes: the scratch buffers of the batched clamps go
     /// back to the common state, where the next recording expects them.
     fn batches_common(&self) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
-        let used = std::mem::take(&mut args.1).div_ceil(BATCHES) as usize;
+        let used = batch_buffers_used(std::mem::take(&mut args.1));
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
             .iter()
             .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))

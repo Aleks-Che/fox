@@ -52,6 +52,8 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod pairmiss;
+#[cfg(windows)]
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
