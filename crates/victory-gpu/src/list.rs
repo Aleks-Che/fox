@@ -2487,6 +2487,8 @@ pub(crate) struct CompactBarrier {
     kind: u32,
     sync_before: u32,
     sync_after: u32,
+    access_before: u32,
+    access_after: u32,
     _pad: u32,
     resource: This,
 }
@@ -2495,6 +2497,210 @@ pub(crate) enum PackedGroups {
     Skip,
     Global,
     Narrow(Vec<CompactBarrier>),
+}
+
+const BARRIER_ACCESS_COMMON: u32 = 0;
+const BARRIER_ACCESS_NO_ACCESS: u32 = 0x8000_0000;
+const BARRIER_ACCESS_SHADER_RESOURCE: u32 = 0x80;
+const BARRIER_ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
+const BARRIER_ACCESS_CONSTANT_BUFFER: u32 = 0x2;
+const BARRIER_SYNC_COMPUTE_SHADING: u32 = 0x80;
+const BARRIER_SYNC_EXECUTE_INDIRECT: u32 = 0x800;
+
+/// Whether narrowed Enhanced Barriers preserve exact D3D12 `AccessBefore`/`AccessAfter`
+/// masks instead of `COMMON -> COMMON` (opt-in via `VICTORY_NARROW_ACCESS=1`; off by
+/// default because host-injected `CopyResource` / `VICTORY_AMBIENT` / legacy texture
+/// transitions require `COMMON -> COMMON` cache coherence across domains).
+fn narrow_access() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NARROW_ACCESS").is_some_and(|v| v == "1"))
+}
+
+/// Bitmask of standard PC `D3D12_BARRIER_ACCESS` bits compatible with `sync`
+/// according to `d3d12core.dll` Enhanced Barrier validation rules.
+fn allowed_access_for_sync(sync: u32) -> u32 {
+    const ALL_KNOWN: u32 = 0x0001_FFFF;
+    if sync & 0x1 != 0 {
+        return ALL_KNOWN; // SYNC_ALL
+    }
+    let mut allowed = 0u32;
+    if sync & 0x2 != 0 {
+        // SYNC_DRAW: VB|CBV|IB|RTV|UAV|DSV_W|DSV_R|SRV|SO|SHADING_RATE
+        allowed |= 0x0001_01FF;
+    }
+    if sync & 0x4 != 0 {
+        allowed |= 0x4; // SYNC_INDEX_INPUT -> IB
+    }
+    if sync & 0x8 != 0 {
+        // SYNC_VERTEX_SHADING: VB|CBV|UAV|SRV|SO
+        allowed |= 0x0193;
+    }
+    if sync & 0x10 != 0 {
+        // SYNC_PIXEL_SHADING: CBV|UAV|SRV|SHADING_RATE
+        allowed |= 0x0001_0092;
+    }
+    if sync & 0x20 != 0 {
+        // SYNC_DEPTH_STENCIL: DSV_W|DSV_R
+        allowed |= 0x60;
+    }
+    if sync & 0x40 != 0 {
+        // SYNC_RENDER_TARGET: RTV
+        allowed |= 0x8;
+    }
+    if sync & (0x80 | 0x100) != 0 {
+        // SYNC_COMPUTE_SHADING | SYNC_RAYTRACING: CBV|UAV|SRV|RT_AS_R
+        allowed |= 0x4092;
+    }
+    if sync & 0x200 != 0 {
+        // SYNC_COPY: COPY_DEST|COPY_SOURCE
+        allowed |= 0xC00;
+    }
+    if sync & 0x400 != 0 {
+        // SYNC_RESOLVE: RESOLVE_DEST|RESOLVE_SOURCE
+        allowed |= 0x3000;
+    }
+    if sync & 0x800 != 0 {
+        // SYNC_EXECUTE_INDIRECT: INDIRECT_ARGUMENT
+        allowed |= 0x200;
+    }
+    if sync & 0x1000 != 0 {
+        // SYNC_ALL_SHADING: VB|CBV|UAV|SRV|SO|RT_AS_R|SHADING_RATE
+        allowed |= 0x0001_4193;
+    }
+    if sync & 0x2000 != 0 {
+        // SYNC_NON_PIXEL_SHADING: VB|CBV|UAV|SRV|SO|RT_AS_R
+        allowed |= 0x4193;
+    }
+    if sync & (0x4000 | 0x8000) != 0 {
+        // SYNC_EMIT_RT_POSTBUILD | SYNC_CLEAR_UAV: UAV
+        allowed |= 0x10;
+    }
+    if sync & 0x0080_0000 != 0 {
+        // SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE (0x0080_0000): UAV|SRV|RT_AS_R|RT_AS_W
+        allowed |= 0xC090;
+    }
+    if sync & 0x0100_0000 != 0 {
+        // SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE (0x0100_0000): RT_AS_R|RT_AS_W
+        allowed |= 0xC000;
+    }
+    allowed
+}
+
+/// Sanitizes `(sync_before, sync_after, access_before, access_after)` into valid
+/// host Enhanced Barrier sync and access masks verified against `d3d12core.dll`:
+/// - Pure WAR (`read -> write`) and `NO_ACCESS -> *` become zero-cache-flush
+///   execution barriers (`NO_ACCESS -> NO_ACCESS`).
+/// - Indirect-argument reads also include `SYNC_COMPUTE_SHADING` + `SHADER_RESOURCE`
+///   because host indirect clamping reads title argument buffers in compute.
+/// - `D3D12_GLOBAL_BARRIER` forbids `DEPTH_STENCIL_WRITE` in `AccessBefore` and
+///   requires `AccessAfter == COMMON` whenever `AccessBefore == COMMON`.
+/// - `D3D12_BUFFER_BARRIER` on ordinary UAV shadow buffers excludes `RT_AS_*` bits.
+/// - `SYNC_CLEAR_UNORDERED_ACCESS_VIEW (0x8000)` forbids `COMMON` and `NO_ACCESS`,
+///   so non-UAV barriers with `0x8000` widen that sync to `SYNC_ALL (1)`.
+/// - Any unknown or sync-incompatible access mask safely falls back to `COMMON (0)`.
+fn sanitize_barrier(
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+    is_buffer: bool,
+) -> (u32, u32, u32, u32) {
+    const KNOWN_GLOBAL: u32 = 0x0001_FFFF;
+    // Ordinary UAV buffer-valid PC accesses: VB|CBV|IB|UAV|SRV|SO|INDIRECT|COPY_D|COPY_S
+    // (excludes RT_AS_READ/RT_AS_WRITE which d3d12core rejects on non-AS buffers).
+    const KNOWN_BUFFER: u32 = 0x0000_0F97;
+    const WRITE_GLOBAL: u32 = 0x8 | 0x10 | 0x20 | 0x100 | 0x400 | 0x1000 | 0x8000;
+    const WRITE_BUFFER: u32 = 0x10 | 0x100 | 0x400;
+    const SHADING_SYNC: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x80 | 0x100 | 0x1000 | 0x2000;
+    const ACCESS_UAV: u32 = 0x10;
+    const ACCESS_DSV_WRITE: u32 = 0x20;
+    const SYNC_CLEAR_UAV: u32 = 0x8000;
+
+    let mut sb = safe_sync(sync_before);
+    let mut sa = safe_sync(sync_after);
+    let known = if is_buffer { KNOWN_BUFFER } else { KNOWN_GLOBAL };
+    let write_mask = if is_buffer { WRITE_BUFFER } else { WRITE_GLOBAL };
+
+    // Execution-only barrier: prior stage produced no dirty writes.
+    if access_before == BARRIER_ACCESS_NO_ACCESS
+        || (access_before != BARRIER_ACCESS_COMMON
+            && (access_before & !known) == 0
+            && (access_before & write_mask) == 0)
+    {
+        if (sb & SYNC_CLEAR_UAV) != 0 {
+            sb = 1;
+        }
+        if (sa & SYNC_CLEAR_UAV) != 0 {
+            sa = 1;
+        }
+        return (sb, sa, BARRIER_ACCESS_NO_ACCESS, BARRIER_ACCESS_NO_ACCESS);
+    }
+
+    let clean = |sync: u32, access: u32| -> u32 {
+        if access == BARRIER_ACCESS_COMMON || access == BARRIER_ACCESS_NO_ACCESS {
+            return access;
+        }
+        if (access & !known) != 0 {
+            return BARRIER_ACCESS_COMMON;
+        }
+        if (access & !allowed_access_for_sync(sync)) != 0 {
+            return BARRIER_ACCESS_COMMON;
+        }
+        access
+    };
+
+    let mut ab = clean(sb, access_before);
+    let mut aa = clean(sa, access_after);
+
+    if aa != BARRIER_ACCESS_NO_ACCESS && aa != BARRIER_ACCESS_COMMON {
+        // Host indirect clamping reads title argument buffers via compute SRV.
+        if (sa & BARRIER_SYNC_EXECUTE_INDIRECT) != 0 || (aa & BARRIER_ACCESS_INDIRECT_ARGUMENT) != 0 {
+            sa |= BARRIER_SYNC_COMPUTE_SHADING;
+            aa |= BARRIER_ACCESS_SHADER_RESOURCE;
+        }
+        // Translated shaders may read root constant buffers as raw SRVs when a shading sync is present.
+        if (aa & BARRIER_ACCESS_CONSTANT_BUFFER) != 0 && (sa & SHADING_SYNC) != 0 {
+            aa |= BARRIER_ACCESS_SHADER_RESOURCE;
+        }
+        if (aa & !allowed_access_for_sync(sa)) != 0 {
+            aa = BARRIER_ACCESS_COMMON;
+        }
+    }
+
+    if !is_buffer {
+        // d3d12core rejects `DEPTH_STENCIL_WRITE` in `D3D12_GLOBAL_BARRIER::AccessBefore`
+        // and rejects `AccessBefore == COMMON` paired with non-COMMON `AccessAfter`.
+        if ab != BARRIER_ACCESS_NO_ACCESS && (ab & ACCESS_DSV_WRITE) != 0 {
+            ab = BARRIER_ACCESS_COMMON;
+        }
+        if ab == BARRIER_ACCESS_COMMON {
+            aa = BARRIER_ACCESS_COMMON;
+        }
+    }
+
+    // `SYNC_CLEAR_UNORDERED_ACCESS_VIEW` only accepts `ACCESS_UNORDERED_ACCESS`.
+    if (sb & SYNC_CLEAR_UAV) != 0 && (ab == BARRIER_ACCESS_COMMON || ab == BARRIER_ACCESS_NO_ACCESS || (ab & !ACCESS_UAV) != 0) {
+        sb = 1;
+    }
+    if (sa & SYNC_CLEAR_UAV) != 0 && (aa == BARRIER_ACCESS_COMMON || aa == BARRIER_ACCESS_NO_ACCESS || (aa & !ACCESS_UAV) != 0) {
+        sa = 1;
+    }
+
+    (sb, sa, ab, aa)
+}
+
+/// Combines two sanitized access masks sharing the same sync scope.
+/// `COMMON (0)` subsumes everything; any concrete access mask subsumes `NO_ACCESS`.
+fn merge_access(a: u32, b: u32) -> u32 {
+    if a == BARRIER_ACCESS_COMMON || b == BARRIER_ACCESS_COMMON {
+        BARRIER_ACCESS_COMMON
+    } else if a == BARRIER_ACCESS_NO_ACCESS {
+        b
+    } else if b == BARRIER_ACCESS_NO_ACCESS {
+        a
+    } else {
+        a | b
+    }
 }
 
 /// Whether a legacy buffer state transition involves a write state or `COMMON`
@@ -2606,14 +2812,31 @@ fn classify_texture_barrier(
     TextureBarrierKind::Skip
 }
 
-fn push_scoped_global(out: &mut Vec<CompactBarrier>, sync_before: u32, sync_after: u32) {
-    let sb = safe_sync(sync_before);
-    let sa = safe_sync(sync_after);
-    if !out.iter().any(|c| c.kind == 0 && c.sync_before == sb && c.sync_after == sa) {
+fn push_scoped_global(
+    out: &mut Vec<CompactBarrier>,
+    sync_before: u32,
+    sync_after: u32,
+    access_before: u32,
+    access_after: u32,
+) {
+    let (sb, sa, ab, aa) = sanitize_barrier(sync_before, sync_after, access_before, access_after, false);
+    if let Some(existing) = out
+        .iter_mut()
+        .find(|c| c.kind == 0 && c.sync_before == sb && c.sync_after == sa)
+    {
+        existing.access_before = merge_access(existing.access_before, ab);
+        existing.access_after = if existing.access_before == BARRIER_ACCESS_COMMON {
+            BARRIER_ACCESS_COMMON
+        } else {
+            merge_access(existing.access_after, aa)
+        };
+    } else {
         out.push(CompactBarrier {
             kind: 0,
             sync_before: sb,
             sync_after: sa,
+            access_before: ab,
+            access_after: aa,
             _pad: 0,
             resource: std::ptr::null(),
         });
@@ -2648,7 +2871,13 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups
                     // SAFETY: title passed `group.num` global barriers (`<= 4096`, non-null).
                     let b = unsafe { p.add(i).read_unaligned() };
                     if global_barrier_needs_host(b.sync_before, b.sync_after, b.access_before, b.access_after) {
-                        push_scoped_global(&mut out, b.sync_before, b.sync_after);
+                        push_scoped_global(
+                            &mut out,
+                            b.sync_before,
+                            b.sync_after,
+                            b.access_before,
+                            b.access_after,
+                        );
                     }
                 }
             }
@@ -2660,16 +2889,30 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups
                     match classify_texture_barrier(b.sync_before, b.sync_after, b.access_before, b.access_after) {
                         TextureBarrierKind::Skip => {}
                         TextureBarrierKind::ScopedGlobal => {
-                            push_scoped_global(&mut out, b.sync_before, b.sync_after);
+                            push_scoped_global(
+                                &mut out,
+                                b.sync_before,
+                                b.sync_after,
+                                b.access_before,
+                                b.access_after,
+                            );
                         }
                         TextureBarrierKind::UavOnly => {
                             if b.resource.is_null() {
-                                push_scoped_global(&mut out, b.sync_before, b.sync_after);
+                                push_scoped_global(
+                                    &mut out,
+                                    b.sync_before,
+                                    b.sync_after,
+                                    b.access_before,
+                                    b.access_after,
+                                );
                             } else {
                                 out.push(CompactBarrier {
                                     kind: 1,
                                     sync_before: safe_sync(b.sync_before),
                                     sync_after: safe_sync(b.sync_after),
+                                    access_before: 0x10,
+                                    access_after: 0x10,
                                     _pad: 0,
                                     resource: b.resource,
                                 });
@@ -2687,10 +2930,19 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups
                         if b.resource.is_null() {
                             return PackedGroups::Global;
                         }
+                        let (sb, sa, ab, aa) = sanitize_barrier(
+                            b.sync_before,
+                            b.sync_after,
+                            b.access_before,
+                            b.access_after,
+                            true,
+                        );
                         out.push(CompactBarrier {
                             kind: 2,
-                            sync_before: safe_sync(b.sync_before),
-                            sync_after: safe_sync(b.sync_after),
+                            sync_before: sb,
+                            sync_after: sa,
+                            access_before: ab,
+                            access_after: aa,
                             _pad: 0,
                             resource: b.resource,
                         });
@@ -2727,20 +2979,39 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
     // SAFETY: caller passes `count` valid `CompactBarrier` records from the thin tape or pack.
     let slice = unsafe { std::slice::from_raw_parts(items, count) };
     let enhanced = crate::host::host().is_some_and(crate::host::place::enhanced_barriers);
+    let exact_access = narrow_access();
     let mut globals: Vec<D3D12_GLOBAL_BARRIER> = Vec::new();
     let mut buffers: Vec<D3D12_BUFFER_BARRIER> = Vec::new();
-    let mut seen_bufs: Vec<(This, u32, u32)> = Vec::new();
+    let mut seen_bufs: Vec<((This, u32, u32), usize)> = Vec::new();
     let mut legacy_uavs: Vec<Barrier> = Vec::new();
     let mut need_global_uav = false;
+    let safe_common_sync = |sync: u32| -> u32 {
+        if (sync & 0x8000) != 0 { 1 } else { sync }
+    };
     for &b in slice {
         match b.kind {
             0 => {
                 if enhanced {
+                    let (sb, sa, ab, aa) = if exact_access {
+                        (
+                            b.sync_before,
+                            b.sync_after,
+                            D3D12_BARRIER_ACCESS(b.access_before as i32),
+                            D3D12_BARRIER_ACCESS(b.access_after as i32),
+                        )
+                    } else {
+                        (
+                            safe_common_sync(b.sync_before),
+                            safe_common_sync(b.sync_after),
+                            D3D12_BARRIER_ACCESS_COMMON,
+                            D3D12_BARRIER_ACCESS_COMMON,
+                        )
+                    };
                     globals.push(D3D12_GLOBAL_BARRIER {
-                        SyncBefore: D3D12_BARRIER_SYNC(b.sync_before as i32),
-                        SyncAfter: D3D12_BARRIER_SYNC(b.sync_after as i32),
-                        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-                        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                        SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+                        SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+                        AccessBefore: ab,
+                        AccessAfter: aa,
                     });
                 } else {
                     need_global_uav = true;
@@ -2770,18 +3041,37 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                     .map(|(data, size)| crate::shadow::peek_overlapping(data as u64, size))
                     .unwrap_or_default();
                 if !shadows.is_empty() {
+                    let (sb, sa, ab, aa) = if exact_access {
+                        (b.sync_before, b.sync_after, b.access_before, b.access_after)
+                    } else {
+                        (
+                            safe_common_sync(b.sync_before),
+                            safe_common_sync(b.sync_after),
+                            BARRIER_ACCESS_COMMON,
+                            BARRIER_ACCESS_COMMON,
+                        )
+                    };
                     for shadow in shadows {
                         let raw = shadow.buffer.as_raw().cast_const().cast();
                         list.keep(&shadow.buffer);
                         if enhanced {
-                            let key = (raw, b.sync_before, b.sync_after);
-                            if !seen_bufs.contains(&key) {
-                                seen_bufs.push(key);
+                            let key = (raw, sb, sa);
+                            if let Some(&(_, idx)) = seen_bufs.iter().find(|&&(k, _)| k == key) {
+                                let existing = &mut buffers[idx];
+                                existing.AccessBefore = D3D12_BARRIER_ACCESS(
+                                    merge_access(existing.AccessBefore.0 as u32, ab) as i32,
+                                );
+                                existing.AccessAfter = D3D12_BARRIER_ACCESS(
+                                    merge_access(existing.AccessAfter.0 as u32, aa) as i32,
+                                );
+                            } else {
+                                let idx = buffers.len();
+                                seen_bufs.push((key, idx));
                                 buffers.push(D3D12_BUFFER_BARRIER {
-                                    SyncBefore: D3D12_BARRIER_SYNC(b.sync_before as i32),
-                                    SyncAfter: D3D12_BARRIER_SYNC(b.sync_after as i32),
-                                    AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-                                    AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                                    SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+                                    SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+                                    AccessBefore: D3D12_BARRIER_ACCESS(ab as i32),
+                                    AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
                                     pResource: std::mem::ManuallyDrop::new(Some(shadow.buffer.clone())),
                                     Offset: 0,
                                     Size: u64::MAX,
@@ -3326,7 +3616,8 @@ mod tests {
         assert!(sync_flags_need_uav(0x0002_0000)); // CS partial flush
         assert!(!sync_flags_need_uav(0x0000_0080)); // pure front-end/PFP flush
 
-        // Texture RTV -> SRV narrows to a single deduplicated scoped global barrier.
+        // Texture RTV -> SRV narrows to a single deduplicated scoped global barrier
+        // with exact RENDER_TARGET -> SHADER_RESOURCE access bits (not COMMON -> COMMON).
         let tex_rt_to_srv = [
             TitleTextureBarrier {
                 sync_before: 0x40,  // RENDER_TARGET
@@ -3362,8 +3653,68 @@ mod tests {
                 assert_eq!(items[0].kind, 0);
                 assert_eq!(items[0].sync_before, 0x40);
                 assert_eq!(items[0].sync_after, 0x10);
+                assert_eq!(items[0].access_before, 0x8);
+                assert_eq!(items[0].access_after, 0x80);
             }
             _ => panic!("expected deduplicated scoped global barrier for RTV -> SRV"),
+        }
+
+        // Pure WAR texture barrier (SRV -> UAV) becomes a zero-cache-flush execution barrier
+        // (`NO_ACCESS -> NO_ACCESS`), and merges cleanly with a RAW barrier sharing the same sync.
+        let tex_war_and_raw = [
+            TitleTextureBarrier {
+                sync_before: 0x80,  // COMPUTE_SHADING
+                sync_after: 0x80,   // COMPUTE_SHADING
+                access_before: 0x80, // SHADER_RESOURCE (read-only)
+                access_after: 0x10,  // UNORDERED_ACCESS (write)
+                layout_before: 5,
+                layout_after: 7,
+                resource: std::ptr::null(),
+                subresources: [0; 6],
+                flags: 0,
+            },
+        ];
+        let war_group = TitleBarrierGroup {
+            kind: 1,
+            num: 1,
+            ptr: tex_war_and_raw.as_ptr().cast(),
+        };
+        match pack_barrier_groups(1, (&raw const war_group).cast()) {
+            PackedGroups::Narrow(items) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].kind, 0);
+                assert_eq!(items[0].access_before, BARRIER_ACCESS_NO_ACCESS);
+                assert_eq!(items[0].access_after, BARRIER_ACCESS_NO_ACCESS);
+            }
+            _ => panic!("expected execution-only NO_ACCESS barrier for WAR SRV -> UAV"),
+        }
+
+        let tex_merged = [
+            tex_war_and_raw[0],
+            TitleTextureBarrier {
+                sync_before: 0x80,
+                sync_after: 0x80,
+                access_before: 0x10, // UAV write
+                access_after: 0x80,  // SRV read
+                layout_before: 7,
+                layout_after: 5,
+                resource: std::ptr::null(),
+                subresources: [0; 6],
+                flags: 0,
+            },
+        ];
+        let merge_group = TitleBarrierGroup {
+            kind: 1,
+            num: 2,
+            ptr: tex_merged.as_ptr().cast(),
+        };
+        match pack_barrier_groups(1, (&raw const merge_group).cast()) {
+            PackedGroups::Narrow(items) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].access_before, 0x10);
+                assert_eq!(items[0].access_after, 0x80);
+            }
+            _ => panic!("expected WAR + RAW with identical syncs to merge into one UAV -> SRV barrier"),
         }
 
         // Texture read -> read is skipped.
@@ -3412,7 +3763,8 @@ mod tests {
             _ => panic!("expected targeted texture UAV barrier"),
         }
 
-        // Enhanced buffer UAV -> indirect barrier narrows to one CompactBarrier.
+        // Enhanced buffer UAV -> indirect barrier narrows to one CompactBarrier and
+        // widens sync_after/access_after with COMPUTE_SHADING + SHADER_RESOURCE for host clamp.
         let buf_uav = TitleBufferBarrier {
             sync_before: 0x80,
             sync_after: 0x800,
@@ -3432,14 +3784,143 @@ mod tests {
                 assert_eq!(items.len(), 1);
                 assert_eq!(items[0].kind, 2);
                 assert_eq!(items[0].sync_before, 0x80);
-                assert_eq!(items[0].sync_after, 0x800);
+                assert_eq!(items[0].sync_after, 0x800 | 0x80);
+                assert_eq!(items[0].access_before, 0x10);
+                assert_eq!(items[0].access_after, 0x200 | 0x80);
                 assert_eq!(items[0].resource, fake_res);
             }
             _ => panic!("expected narrowed buffer barrier"),
         }
 
+        // Buffer WAR barrier (`SRV -> UAV`) becomes `NO_ACCESS -> NO_ACCESS`.
+        let buf_war = TitleBufferBarrier {
+            sync_before: 0x80,
+            sync_after: 0x80,
+            access_before: 0x80,
+            access_after: 0x10,
+            resource: fake_res,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let war_buf_group = TitleBarrierGroup {
+            kind: 2,
+            num: 1,
+            ptr: (&raw const buf_war).cast(),
+        };
+        match pack_barrier_groups(1, (&raw const war_buf_group).cast()) {
+            PackedGroups::Narrow(items) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].kind, 2);
+                assert_eq!(items[0].access_before, BARRIER_ACCESS_NO_ACCESS);
+                assert_eq!(items[0].access_after, BARRIER_ACCESS_NO_ACCESS);
+            }
+            _ => panic!("expected execution-only NO_ACCESS buffer barrier for WAR"),
+        }
+
+        // Sync-incompatible access falls back cleanly to COMMON (0).
+        let (sb, sa, ab, aa) = sanitize_barrier(0x40, 0x20, 0x10, 0x8, false);
+        assert_eq!((sb, sa, ab, aa), (0x40, 0x20, BARRIER_ACCESS_COMMON, BARRIER_ACCESS_COMMON));
+
         // Split sync flag is stripped; unknown bits fall back to SYNC_ALL (1).
         assert_eq!(safe_sync(0x80 | 0x8000_0000), 0x80);
         assert_eq!(safe_sync(0x0001_0000), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn narrow_access_enhanced_barriers_validate_on_gpu() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if !crate::host::place::enhanced_barriers(host) {
+            return;
+        }
+        let buf = host.uav_buffer(4096).expect("uav buffer");
+        let sync_bits: [u32; 19] = [
+            0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x400, 0x800, 0x1000,
+            0x2000, 0x4000, 0x8000, 0x0080_0000, 0x0100_0000, 0x8000_0080,
+        ];
+        let access_bits: [u32; 20] = [
+            0, 0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x400, 0x800, 0x1000,
+            0x2000, 0x4000, 0x8000, 0x10000, 0x0002_0000, BARRIER_ACCESS_NO_ACCESS,
+        ];
+
+        let mut failures = Vec::new();
+        // Exhaustively verify EVERY (sb, ab) and (sa, aa) through `sanitize_barrier`
+        // for both `D3D12_GLOBAL_BARRIER` and `D3D12_BUFFER_BARRIER` against real d3d12core.
+        for &s in &sync_bits {
+            for &a in &access_bits {
+                for &(sb_in, sa_in, ab_in, aa_in, label) in &[
+                    (s, 0x10, a, 0x80, "before->SRV"),
+                    (s, 0x80, a, 0x10, "before->UAV"),
+                    (s, 0x1, a, 0, "before->COMMON"),
+                    (s, 0x1, a, BARRIER_ACCESS_NO_ACCESS, "before->NO_ACCESS"),
+                    (0x80, s, 0x10, a, "UAV->after"),
+                    (0x40, s, 0x8, a, "RTV->after"),
+                    (0x20, s, 0x20, a, "DSV_W->after"),
+                    (0x1, s, 0, a, "COMMON->after"),
+                    (0x80, s, BARRIER_ACCESS_NO_ACCESS, a, "NO_ACCESS->after"),
+                ] {
+                    // Global barrier
+                    let (sb, sa, ab, aa) = sanitize_barrier(sb_in, sa_in, ab_in, aa_in, false);
+                    let list = host.new_list().unwrap();
+                    let list7 = list.list.cast::<ID3D12GraphicsCommandList7>().unwrap();
+                    let g = D3D12_GLOBAL_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+                        SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+                        AccessBefore: D3D12_BARRIER_ACCESS(ab as i32),
+                        AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
+                    };
+                    let group = D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_GLOBAL,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &g },
+                    };
+                    // SAFETY: open list.
+                    unsafe { list7.Barrier(&[group]) };
+                    if let Err(e) = unsafe { list.list.Close() } {
+                        failures.push(format!(
+                            "GLOBAL {label} in=({sb_in:#x}->{sa_in:#x},{ab_in:#x}->{aa_in:#x}) out=({sb:#x}->{sa:#x},{ab:#x}->{aa:#x}): {e}"
+                        ));
+                    }
+
+                    // Buffer barrier
+                    let (sb, sa, ab, aa) = sanitize_barrier(sb_in, sa_in, ab_in, aa_in, true);
+                    let list = host.new_list().unwrap();
+                    let list7 = list.list.cast::<ID3D12GraphicsCommandList7>().unwrap();
+                    let mut b = D3D12_BUFFER_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+                        SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+                        AccessBefore: D3D12_BARRIER_ACCESS(ab as i32),
+                        AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
+                        pResource: std::mem::ManuallyDrop::new(Some(buf.clone())),
+                        Offset: 0,
+                        Size: u64::MAX,
+                    };
+                    let group = D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_BUFFER,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &b },
+                    };
+                    // SAFETY: open list.
+                    unsafe { list7.Barrier(&[group]) };
+                    unsafe { std::mem::ManuallyDrop::drop(&mut b.pResource) };
+                    if let Err(e) = unsafe { list.list.Close() } {
+                        failures.push(format!(
+                            "BUFFER {label} in=({sb_in:#x}->{sa_in:#x},{ab_in:#x}->{aa_in:#x}) out=({sb:#x}->{sa:#x},{ab:#x}->{aa:#x}): {e}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "Found {} invalid sanitized barriers:\n{}",
+            failures.len(),
+            failures.iter().take(40).cloned().collect::<Vec<_>>().join("\n")
+        );
+        assert_eq!(host.log_messages(), None, "D3D12 Debug Layer reported barrier messages");
     }
 }

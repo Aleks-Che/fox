@@ -641,12 +641,18 @@ pub(crate) struct State {
     /// `(address | (u64::from(srv) << 63)) -> gpu`.
     root_views: std::collections::HashMap<u64, u64, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     root_view_epoch: u64,
+    /// Lowest address already refreshed to the end of each `Shadow` in this
+    /// list epoch (`VICTORY_ROOT_TAILS=1`, `shadow_ptr -> (epoch, low_addr)`).
+    root_tails: std::collections::HashMap<usize, (u64, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
+    /// Cross-list shared dynamic tables held by this list (`VICTORY_SHARED_TABLES=1`):
+    /// `(title heap, host heap id, first dynamic slot)`.
+    shared: Vec<(usize, u64, u32)>,
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
@@ -667,6 +673,9 @@ impl Drop for State {
     fn drop(&mut self) {
         if !self.dynamic.is_empty() {
             crate::descriptor::release_dynamic_many(&self.dynamic);
+        }
+        for (heap, id, first) in self.shared.drain(..) {
+            SharedTables::let_go(heap, id, first);
         }
     }
 }
@@ -707,7 +716,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
-        if self.tables_gone && self.dynamic.is_empty() {
+        if self.tables_gone && self.dynamic.is_empty() && self.shared.is_empty() {
             return;
         }
         if self.tables_gone {
@@ -718,7 +727,13 @@ impl State {
             crate::descriptor::release_dynamic_many(&self.dynamic);
             self.dynamic.clear();
         }
+        if !self.shared.is_empty() {
+            for (heap, id, first) in self.shared.drain(..) {
+                SharedTables::let_go(heap, id, first);
+            }
+        }
         self.fresh_tables.clear();
+        self.root_tails.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -2577,14 +2592,37 @@ impl State {
             }
         };
         // As for root descriptors (`root_view`): all that is left of the
-        // buffer is brought up to date. The first 1 MiB only left what lay
-        // past it stale (most mesh vertex streams reach further).
+        // buffer is brought up to date, skipping tail ranges already covered
+        // by an earlier root SRV in the same list epoch (`VICTORY_ROOT_TAILS=1`).
         if let Some((a, s)) = &shadow {
-            s.refresh(list, *a, s.left(*a));
+            self.refresh_tail(list, s, *a);
         }
         let handle = host.gpu_handle(index);
         self.set_root_table(&list.list, compute, param, handle);
         true
+    }
+
+    /// Brings a host copy up to date from `address` to its end for a root SRV
+    /// table, subtracting any tail already requested in this list epoch
+    /// (`VICTORY_ROOT_TAILS=1`).
+    fn refresh_tail(&mut self, list: &HostList, s: &std::sync::Arc<crate::shadow::Shadow>, address: u64) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let left = s.left(address);
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_ROOT_TAILS").is_some_and(|v| v == "1")) {
+            s.refresh(list, address, left);
+            return;
+        }
+        let epoch = list.epoch();
+        let key = std::sync::Arc::as_ptr(s) as usize;
+        let low = match self.root_tails.get(&key) {
+            Some(&(e, low)) if e == epoch => low,
+            _ => u64::MAX,
+        };
+        let len = left.min(low.saturating_sub(address));
+        if len > 0 {
+            s.refresh(list, address, len);
+            self.root_tails.insert(key, (epoch, address));
+        }
     }
 
     /// For a shader that picks buffers from the view heap by an index it
@@ -4642,6 +4680,17 @@ impl State {
                 stores: STORES.get(),
                 depth: false,
             };
+            let heap_key = (std::ptr::from_ref(heap) as usize, key);
+            if shared_tables()
+                && !self.fresh_tables.contains_key(&key)
+                && let Some(first) = SharedTables::find(heap_key, host.id())
+            {
+                // Another list made it this frame with no constant views in it:
+                // reuse its dynamic GPU descriptor slots and bring resources up
+                // to date for this list's draw below.
+                self.shared.push((heap_key.0, host.id(), first));
+                self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            }
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
@@ -4708,18 +4757,71 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n)
-            }) else {
+            let Some(first) = host
+                .dynamic(n)
+                .or_else(|| unparked_room(heap_key.0, host, n))
+                .or_else(|| {
+                    crate::host::settle_for_fence();
+                    host.dynamic(n)
+                })
+            else {
+                // No room: if another list made a table from the same records
+                // this frame at another table, reuse that run instead of dropping.
+                if shared_tables()
+                    && same_tables()
+                    && let Some(first) = SharedTables::find_same(heap_key.0, host.id(), n, key.2)
+                {
+                    self.shared.push((heap_key.0, host.id(), first));
+                    self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+                    let title_first = heap.index(table).filter(|first| first + own_count <= host.count());
+                    if let Some(title) = title_first {
+                        let frame = crate::frame::current();
+                        for k in (0..own_count).filter(|&k| own_count <= 64 || group.entry(k).is_some()) {
+                            host.slot_tabled_at(title + k, frame);
+                        }
+                    }
+                    for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                        let handle = table + u64::from(u.table_offset_dwords) * 4;
+                        if let Some(view) = crate::descriptor::view(handle) {
+                            readable(list, u.kind, &view);
+                            if let Some(title) = title_first
+                                && crate::descriptor::host::is_texture_view(&view)
+                            {
+                                let k = ((handle - table) / 32) as u32;
+                                host.texture_slot_tabled(title + k, true);
+                                host.mirror_after(list, title + k, handle);
+                            }
+                        }
+                    }
+                    for k in selected {
+                        if group.entry(k).is_some() {
+                            continue;
+                        }
+                        let handle = table + u64::from(k) * 32;
+                        if let Some(view) = crate::descriptor::view(handle)
+                            && let Some(kind) = view_kind(&view)
+                        {
+                            readable(list, kind, &view);
+                            if let Some(title) = title_first
+                                && crate::descriptor::host::is_texture_view(&view)
+                            {
+                                host.texture_slot_tabled(title + k, true);
+                                host.mirror_after(list, title + k, handle);
+                            }
+                        }
+                    }
+                    made.push((slot, first * 32));
+                    continue;
+                }
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
+            // A constant view's bytes are this list's (copied at its submission),
+            // so a table holding any constant view is never shared across lists.
+            let mut constants = false;
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + own_count <= host.count());
@@ -4806,6 +4908,7 @@ impl State {
                 }
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        constants = true;
                         // Renderer port 5: title memory in place is the
                         // card's to read where it is; nothing is copied.
                         if crate::port_cbv::in_place_on() {
@@ -4824,12 +4927,11 @@ impl State {
                             host.constant_at_into(index, &buffer, gpu, size, &mut batch);
                             continue;
                         }
-                        let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                        let slot = (std::ptr::from_ref(heap) as usize, index);
+                        let Some((buffer, gpu)) = list.constants_held(address as *const u8, u64::from(size), slot) else {
                             host.make_null_into(index, &mut batch);
                             continue;
                         };
-                        let slot = (std::ptr::from_ref(heap) as usize, index);
-                        list.defer_constants(to, address as *const u8, size as usize, slot);
                         host.constant_at_into(index, &buffer, gpu, size, &mut batch);
                     }
                     Some(view) => {
@@ -4858,8 +4960,16 @@ impl State {
                     }
                 }
             }
+            // Flush all descriptors into the host heap BEFORE publishing to
+            // `SharedTables` so concurrent lists observe complete descriptors.
             host.flush_table_batch(&mut batch);
             TABLE_BATCH.with(|b| *b.borrow_mut() = batch);
+            if shared_tables() && !constants {
+                SharedTables::add(heap_key, host.id(), first, n);
+                self.shared.push((heap_key.0, host.id(), first));
+            } else {
+                self.dynamic.push((heap_key.0, first, n));
+            }
             made.push((slot, first * 32));
         }
         made
@@ -5948,6 +6058,210 @@ fn ready_once() -> bool {
     crate::toggled!("VICTORY_READY_ONCE")
 }
 
+/// Whether a table made afresh with no constant views in it is shared across
+/// lists of the same frame (`VICTORY_SHARED_TABLES=1`; off, each list makes
+/// its own).
+fn shared_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_TABLES").is_some_and(|v| v == "1"))
+}
+
+/// Whether a shared table whose last list has run stays parked for later lists
+/// of the same frame (`VICTORY_PARK_TABLES=1`, with [`shared_tables`]).
+fn park_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PARK_TABLES").is_some_and(|v| v == "1"))
+}
+
+/// Whether a table that finds no free dynamic slots reuses a shared table made
+/// this frame from identical records at another table (`VICTORY_SAME_TABLES=1`,
+/// with [`shared_tables`]).
+fn same_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SAME_TABLES").is_some_and(|v| v == "1"))
+}
+
+/// Releases parked shared tables belonging to `(heap, host)` and retries
+/// allocating `n` dynamic slots if any were unparked.
+fn unparked_room(heap: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
+    SharedTables::unpark(heap, host).then(|| host.dynamic(n)).flatten()
+}
+
+/// Title heap, then `(table, slot count, record hash)`.
+type FreshKey = (usize, (u64, u32, u64));
+
+/// Tables made afresh this frame with no constant views, shared across command
+/// lists (`VICTORY_SHARED_TABLES=1`). A run of dynamic slots is released once
+/// the last list using it has completed, or parked until the next frame / until
+/// dynamic slots run low when `VICTORY_PARK_TABLES=1`.
+#[derive(Default)]
+struct SharedTables {
+    frame: u64,
+    /// `(FreshKey, host heap id) -> first dynamic slot`, made this frame.
+    made: std::collections::HashMap<(FreshKey, u64), u32>,
+    /// `(title heap, host heap id, first dynamic slot) -> (slot count, users, key)`.
+    /// `users == 0` means the run is parked.
+    held: std::collections::HashMap<(usize, u64, u32), (u32, u32, (u64, u32, u64))>,
+    /// `(title heap, host heap id, slot count, record hash) -> first dynamic slot`
+    /// for `VICTORY_SAME_TABLES=1`.
+    same: std::collections::HashMap<(usize, u64, u32, u64), u32>,
+    /// Count of currently parked runs.
+    parked: u32,
+    /// Parked runs of past frames queued to be released once the lock is dropped:
+    /// `(title heap, host heap id, first dynamic slot, slot count)`.
+    gone: Vec<(usize, u64, u32, u32)>,
+}
+
+static SHARED_TABLES: std::sync::Mutex<Option<SharedTables>> = std::sync::Mutex::new(None);
+
+impl SharedTables {
+    fn this_frame(&mut self, frame: u64) {
+        if self.frame != frame {
+            self.frame = frame;
+            self.made.clear();
+            self.same.clear();
+            self.unparked(None);
+        }
+    }
+
+    /// Moves parked runs of one `(heap, host_id)` (or all if `None`) to `gone`.
+    fn unparked(&mut self, heap: Option<(usize, u64)>) -> bool {
+        if self.parked == 0 {
+            return false;
+        }
+        let before = self.gone.len();
+        let (made, same, gone) = (&mut self.made, &mut self.same, &mut self.gone);
+        self.held.retain(|&(at, id, first), &mut (n, users, key)| {
+            if users > 0 || heap.is_some_and(|h| h != (at, id)) {
+                return true;
+            }
+            if made.get(&((at, key), id)) == Some(&first) {
+                made.remove(&((at, key), id));
+            }
+            if same.get(&(at, id, key.1, key.2)) == Some(&first) {
+                same.remove(&(at, id, key.1, key.2));
+            }
+            gone.push((at, id, first, n));
+            false
+        });
+        let taken = self.gone.len() - before;
+        self.parked -= taken as u32;
+        taken > 0
+    }
+
+    fn found(&mut self, frame: u64, key: FreshKey, id: u64) -> Option<u32> {
+        self.this_frame(frame);
+        let first = *self.made.get(&(key, id))?;
+        self.used(key.0, id, first)
+    }
+
+    fn found_same(&mut self, frame: u64, heap: usize, id: u64, n: u32, contents: u64) -> Option<u32> {
+        self.this_frame(frame);
+        let first = *self.same.get(&(heap, id, n, contents))?;
+        self.used(heap, id, first)
+    }
+
+    fn used(&mut self, heap: usize, id: u64, first: u32) -> Option<u32> {
+        let users = &mut self.held.get_mut(&(heap, id, first))?.1;
+        if *users == 0 {
+            self.parked -= 1;
+        }
+        *users += 1;
+        Some(first)
+    }
+
+    fn added(&mut self, frame: u64, key: FreshKey, id: u64, first: u32, n: u32) {
+        self.this_frame(frame);
+        self.made.insert((key, id), first);
+        self.same.insert((key.0, id, key.1.1, key.1.2), first);
+        self.held.insert((key.0, id, first), (n, 1, key.1));
+    }
+
+    fn dropped(&mut self, heap: usize, id: u64, first: u32, park: bool) -> Option<u32> {
+        let held = self.held.get_mut(&(heap, id, first))?;
+        held.1 -= 1;
+        if held.1 > 0 {
+            return None;
+        }
+        // Still the active run a later list this frame would find.
+        if park && self.made.get(&((heap, held.2), id)) == Some(&first) {
+            self.parked += 1;
+            return None;
+        }
+        let (n, _, key) = self.held.remove(&(heap, id, first))?;
+        if self.made.get(&((heap, key), id)) == Some(&first) {
+            self.made.remove(&((heap, key), id));
+        }
+        if self.same.get(&(heap, id, key.1, key.2)) == Some(&first) {
+            self.same.remove(&(heap, id, key.1, key.2));
+        }
+        Some(n)
+    }
+
+    fn find(key: FreshKey, id: u64) -> Option<u32> {
+        let mut guard = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = guard.get_or_insert_with(Default::default);
+        let found = shared.found(crate::frame::current(), key, id);
+        let gone = std::mem::take(&mut shared.gone);
+        drop(guard);
+        Self::give_back(gone);
+        found
+    }
+
+    fn find_same(heap: usize, id: u64, n: u32, contents: u64) -> Option<u32> {
+        let mut guard = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = guard.get_or_insert_with(Default::default);
+        let found = shared.found_same(crate::frame::current(), heap, id, n, contents);
+        let gone = std::mem::take(&mut shared.gone);
+        drop(guard);
+        Self::give_back(gone);
+        found
+    }
+
+    fn add(key: FreshKey, id: u64, first: u32, n: u32) {
+        let mut guard = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = guard.get_or_insert_with(Default::default);
+        shared.added(crate::frame::current(), key, id, first, n);
+        let gone = std::mem::take(&mut shared.gone);
+        drop(guard);
+        Self::give_back(gone);
+    }
+
+    fn give_back(gone: Vec<(usize, u64, u32, u32)>) {
+        for (heap, id, first, n) in gone {
+            crate::descriptor::release_dynamic_id(heap, id, first, n);
+        }
+    }
+
+    fn unpark(heap: usize, host: &crate::descriptor::host::HostHeap) -> bool {
+        let mut guard = SHARED_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(shared) = guard.as_mut() else {
+            return false;
+        };
+        let before = shared.gone.len();
+        if !shared.unparked(Some((heap, host.id()))) {
+            return false;
+        }
+        let ours = shared.gone.split_off(before);
+        drop(guard);
+        for (_, _, first, n) in ours {
+            host.release(first, n);
+        }
+        true
+    }
+
+    fn let_go(heap: usize, id: u64, first: u32) {
+        let n = SHARED_TABLES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|shared| shared.dropped(heap, id, first, park_tables()));
+        if let Some(n) = n {
+            crate::descriptor::release_dynamic_id(heap, id, first, n);
+        }
+    }
+}
+
 /// A table entry as [`SAME_ENTRIES`] knows it: its handle, the heap, read as
 /// what, the record, and the depth target the draw only tests.
 type SameEntry = (u64, usize, ResourceType, [u64; 4], usize);
@@ -6580,5 +6894,30 @@ void main() { output.Store(0, a); output.Store(4, b); }
         state.clear_root_bindings(false);
         assert!(!state.root_consts_unchanged(false, 0, &[1, 2, 4]));
         assert!(state.root_consts_unchanged(true, 0, &[1, 2, 3]));
+    }
+
+    #[test]
+    fn shared_tables_share_park_unpark_and_find_same() {
+        let mut s = SharedTables::default();
+        let heap = 0x1000usize;
+        let id = 7u64;
+        let key1 = (heap, (0x2000u64, 16u32, 0xAAAAu64));
+        s.added(1, key1, id, 100, 16);
+        assert_eq!(s.found(1, key1, id), Some(100));
+        // Still 2 users: first drop does not release or park.
+        assert_eq!(s.dropped(heap, id, 100, true), None);
+        assert_eq!(s.parked, 0);
+        // Second drop parks it when `park == true`.
+        assert_eq!(s.dropped(heap, id, 100, true), None);
+        assert_eq!(s.parked, 1);
+        // Another list finding it by same records unparks and increments users.
+        assert_eq!(s.found_same(1, heap, id, 16, 0xAAAA), Some(100));
+        assert_eq!(s.parked, 0);
+        // Re-park, then advancing to frame 2 queues it in `gone`.
+        assert_eq!(s.dropped(heap, id, 100, true), None);
+        assert_eq!(s.parked, 1);
+        assert_eq!(s.found(2, key1, id), None);
+        assert_eq!(s.parked, 0);
+        assert_eq!(s.gone, vec![(heap, id, 100, 16)]);
     }
 }

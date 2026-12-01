@@ -824,6 +824,21 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// Gives back dynamic slots of the host heap with identifier `id` behind the
+/// title heap at `heap`, ignoring stale releases if another host heap now sits
+/// at `heap`.
+#[cfg(windows)]
+pub(crate) fn release_dynamic_id(heap: usize, id: u64, first: u32, n: u32) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if heaps.iter().any(|&(_, _, h)| h == heap)
+        // SAFETY: registered heaps are live (removed when dropped).
+        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        && host.id() == id
+    {
+        host.release(first, n);
+    }
+}
+
 /// Gives back a batch of dynamic slot ranges under one `SHADER_HEAPS` read
 /// lock and one `HostHeap::next` lock per contiguous heap run.
 #[cfg(windows)]

@@ -2933,9 +2933,59 @@ fn wc_no_back_min() -> u64 {
     })
 }
 
+/// Active size cutoff for leaving a write-combined copy's shader writes on the card.
+fn wc_no_back_cutoff() -> Option<u64> {
+    wc_no_back().then(wc_no_back_min)
+}
+
 /// Bytes declared written in write-combined card copies left on the card since
 /// the last frame-rate line ([`wc_no_back`]).
 pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a write-combined title buffer gets a single copy in CPU-mapped VRAM
+/// (`D3D12_HEAP_TYPE_GPU_UPLOAD` via Resizable BAR) instead of two sides
+/// (`VICTORY_WC_BAR=1`; off by default; `2` bypasses the size cutoff).
+fn wc_bar(len: u64) -> bool {
+    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let mode = MODE.get_or_init(|| std::env::var("VICTORY_WC_BAR").ok());
+    wc_bar_allowed(mode.as_deref(), wc_no_back_cutoff(), len)
+}
+
+fn wc_bar_allowed(mode: Option<&str>, cutoff: Option<u64>, len: u64) -> bool {
+    match mode {
+        Some("1") => cutoff.is_some_and(|min| len >= min),
+        Some("2") => true,
+        _ => false,
+    }
+}
+
+/// Allocates a `size`-byte CPU-mapped VRAM buffer for [`wc_bar`], accounted
+/// against the card-copy budget ([`card_limits`] / `CARD_BYTES[0]`).
+fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let (_, most) = card_limits();
+    if size >= 1 << 30 {
+        return None;
+    }
+    let host = host()?;
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used + size > budget / 10 * 8
+    {
+        return None;
+    }
+    {
+        let _admission = CARD_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+        let used_card = CARD_BYTES[0].load(Ordering::Relaxed);
+        if size > most.saturating_sub(used_card) {
+            return None;
+        }
+        CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+    }
+    let made = host.mapped_card_buffer(size, true);
+    if made.is_none() {
+        card_release(size, 0);
+    }
+    made
+}
 
 /// Bytes of shader UAV write declarations clipped away as GPU-read-only since
 /// the last frame-rate line.
@@ -3101,8 +3151,11 @@ impl Drop for Shadow {
             KEPT_BYTES.fetch_sub(self.len, Ordering::Relaxed);
         }
         let window = self.window;
-        if self.mapped {
+        if self.mapped && window {
             WINDOW_MAPPED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+        } else if self.mapped {
+            // A write-combined buffer's (`wc_bar`), counted with card sides.
+            card_release(self.width(), 0);
         }
         if let Some(card) = &mut self.card {
             if window {
@@ -3770,7 +3823,9 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
-        if self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() && self.write_combined() {
+        if (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min) || self.mapped && !self.window)
+            && self.write_combined()
+        {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len, Ordering::Relaxed);
             list.note_batch_write(address, len);
@@ -3837,8 +3892,14 @@ impl Shadow {
             }
             if !ranges.is_empty() {
                 self.written.store(true, Ordering::Relaxed);
-                if self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() && self.write_combined() {
+                if (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min)
+                    || self.mapped && !self.window)
+                    && self.write_combined()
+                {
                     WC_LEFT.fetch_add(kept, Ordering::Relaxed);
+                    for (a, b) in ranges {
+                        list.note_batch_write(a, b - a);
+                    }
                     return;
                 }
                 for (a, b) in ranges {
@@ -3850,8 +3911,12 @@ impl Shadow {
             return;
         }
         self.written.store(true, Ordering::Relaxed);
-        if self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() && self.write_combined() {
+        if (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min)
+            || self.mapped && !self.window)
+            && self.write_combined()
+        {
             WC_LEFT.fetch_add(len, Ordering::Relaxed);
+            list.note_batch_write(address, len);
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -6121,6 +6186,27 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
+        // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
+        // memory that the CPU maps (Resizable BAR), no CPU staging side,
+        // nothing sent, and what shaders write stays on the card ([`wc_bar`]).
+        if wc_bar(len)
+            && is_write_combined(key.0, len)
+            && let Some((buffer, data)) = wc_mapped_for(size)
+        {
+            crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} mapped on the card", key.0));
+            tracing::info!(
+                start = format_args!("{:#x}", key.0),
+                len,
+                "a write-combined buffer's host copy is in card memory the CPU maps (VICTORY_WC_BAR)"
+            );
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+            shadow.mapped = true;
+            *shadow.wc.get_mut() = 2;
+            entry.shadow = Some(Arc::new(shadow));
+            return entry.shadow.clone();
+        }
         let (buffer, data) = host()?.shared_buffer(size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
@@ -6969,7 +7055,7 @@ pub(crate) fn near(va: u64) -> String {
 
 #[cfg(test)]
 mod write_combined_tests {
-    use super::{is_write_combined, title_memory_write_combined, write_combined_freed};
+    use super::{is_write_combined, title_memory_write_combined, wc_bar_allowed, write_combined_freed};
 
     #[test]
     fn write_combined_regions() {
@@ -6985,5 +7071,18 @@ mod write_combined_tests {
         title_memory_write_combined(other, 0x10_0000);
         write_combined_freed(other, 0);
         assert!(!is_write_combined(other as u64, 0x1000), "allocation released");
+    }
+
+    #[test]
+    fn wc_bar_policy_respects_cutoff_and_modes() {
+        let min = 1 << 20;
+        assert!(!wc_bar_allowed(None, Some(min), min));
+        assert!(!wc_bar_allowed(Some("0"), Some(min), min));
+        assert!(!wc_bar_allowed(Some("1"), None, min));
+        assert!(!wc_bar_allowed(Some("1"), Some(min), min - 1));
+        assert!(wc_bar_allowed(Some("1"), Some(min), min));
+        assert!(wc_bar_allowed(Some("1"), Some(0), 4));
+        assert!(wc_bar_allowed(Some("2"), None, 4));
+        assert!(wc_bar_allowed(Some("2"), Some(min), 4));
     }
 }

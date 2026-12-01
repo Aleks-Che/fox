@@ -269,8 +269,34 @@ pub(super) enum FillTo {
     /// A descriptor slot that shows the fill's memory, and nothing else does
     /// (title heap, slot): it is made to show our buffer instead.
     Slot(usize, u32),
+    /// Multiple descriptor slots sharing one deduplicated constant-buffer copy
+    /// (`VICTORY_CBV_ONCE=1`): every slot is pointed at the same card buffer slice.
+    Slots(Vec<(usize, u32)>),
     /// A buffer the card can write, filled from its beginning.
     Buffer(ID3D12Resource),
+}
+
+impl FillTo {
+    /// Attaches another sharing CBV descriptor `slot` to this fill target.
+    /// Returns `false` if the target is a `Buffer` fill rather than CBV slots.
+    pub(super) fn add_slot(&mut self, slot: (usize, u32)) -> bool {
+        match self {
+            FillTo::Slot(heap, index) => {
+                let first = (*heap, *index);
+                if first != slot {
+                    *self = FillTo::Slots(vec![first, slot]);
+                }
+                true
+            }
+            FillTo::Slots(slots) => {
+                if !slots.contains(&slot) {
+                    slots.push(slot);
+                }
+                true
+            }
+            FillTo::Buffer(_) => false,
+        }
+    }
 }
 
 /// Title memory something in the air writes: the host copy it goes through
@@ -912,6 +938,8 @@ enum To {
     Copy(Arc<Shadow>, usize),
     /// A descriptor slot (title heap, slot).
     Slot(usize, u32),
+    /// Multiple descriptor slots sharing one deduplicated constant-buffer copy.
+    Slots(Vec<(usize, u32)>),
     /// A buffer's beginning.
     Buffer(ID3D12Resource),
 }
@@ -1019,6 +1047,40 @@ static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::Ato
 /// Coalesced read copies issued into the between-buffer ([`lay_out`]).
 static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Deferred constant-buffer slot writes for a published submission
+/// ([`crate::host::off_line`]), executed on the sender thread after the
+/// submission's heap-sync round completes and before its lists execute.
+pub(super) struct Slots {
+    ops: Vec<(usize, u32, u64, u32)>,
+    between: ID3D12Resource,
+}
+
+// SAFETY: D3D12 resources are free-threaded; each `Slots` value is written
+// once on the sender thread in submission order.
+unsafe impl Send for Slots {}
+
+impl Slots {
+    pub(super) fn write(self) {
+        let Slots { ops, between } = self;
+        if ops.is_empty() {
+            return;
+        }
+        if ops.len() < 256 {
+            crate::descriptor::constant_slots(&between, ops);
+        } else {
+            let mut buckets: [Vec<(usize, u32, u64, u32)>; 8] = Default::default();
+            for (heap, index, gpu, len) in ops {
+                buckets[(index as usize / 4) & 7].push((heap, index, gpu, len));
+            }
+            crate::land::each_view(true, 8, &|part| {
+                if !buckets[part].is_empty() {
+                    crate::descriptor::constant_slots(&between, buckets[part].iter().copied());
+                }
+            });
+        }
+    }
+}
+
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (per
 /// distinct list address, a dense bitmap indexed by step position).
@@ -1026,11 +1088,18 @@ pub(super) struct Taken {
     own: Own,
     steps: Vec<(usize, Vec<bool>)>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
+    slots: Option<Slots>,
 }
 
 impl Taken {
     pub(super) fn list(&self) -> &HostList {
         &self.own.list
+    }
+
+    /// Takes deferred slot writes to be executed on the sender thread
+    /// ([`crate::host::off_line`]).
+    pub(super) fn slots(&mut self) -> Option<Slots> {
+        self.slots.take()
     }
 
     /// Returns the dense taken-step bitmap for `list`, hoisted once per list in
@@ -1073,7 +1142,7 @@ impl Host {
     /// now is reads of title memory that can all be done on the card
     /// ([`stage`]), the list that does them. `None` if nothing is in the
     /// way or the old wait is due. Under the submission lock.
-    pub(super) fn card_steps(&self, runs: &[&HostList]) -> Option<Taken> {
+    pub(super) fn card_steps(&self, runs: &[&HostList], defer_slots: bool) -> Option<Taken> {
         if stage() == 0 || !relay_exact() {
             return None;
         }
@@ -1088,7 +1157,7 @@ impl Host {
         let taken = if !copies.is_empty() && copied_read(&copies, runs) {
             Err("a copy done on the card is read through another host copy")
         } else {
-            self.take_steps(&written, runs)
+            self.take_steps(&written, runs, defer_slots)
         };
         match taken {
             Ok(taken) => taken,
@@ -1102,7 +1171,7 @@ impl Host {
         }
     }
 
-    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
+    fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], defer_slots: bool) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let mut fills: Vec<(usize, FillTo)> = Vec::new();
         let (mut does, steps) = does_of(written, runs, Some(&mut fills));
@@ -1240,6 +1309,7 @@ impl Host {
                     };
                     match found.map(|idx| &fills[idx].1) {
                         Some(&FillTo::Slot(heap, index)) => To::Slot(heap, index),
+                        Some(FillTo::Slots(slots)) => To::Slots(slots.clone()),
                         Some(FillTo::Buffer(buffer)) => To::Buffer(buffer.clone()),
                         None => continue,
                     }
@@ -1254,7 +1324,7 @@ impl Host {
             });
         }
         for op in &ops {
-            if matches!(op.to, To::Slot(..)) {
+            if matches!(op.to, To::Slot(..) | To::Slots(..)) {
                 read_at[op.at as usize].slot = true;
             }
         }
@@ -1327,7 +1397,7 @@ impl Host {
                 match &op.to {
                     To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
                     To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
-                    To::Slot(..) => {}
+                    To::Slot(..) | To::Slots(..) => {}
                 }
             }
             record(level == 0, &own.list.list, &own.between, &reads, &writes);
@@ -1339,28 +1409,70 @@ impl Host {
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order; each worker locks `SHADER_HEAPS` once for its batch.)
-        if ops.len() < 256 {
-            crate::descriptor::constant_slots(
-                &own.between,
-                ops.iter().filter_map(|op| match op.to {
-                    To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
-                    _ => None,
-                }),
-            );
-        } else {
-            let mut buckets: [Vec<(usize, u32, u64, u32)>; 8] = Default::default();
+        let slots = if defer_slots {
+            let mut deferred: Vec<(usize, u32, u64, u32)> = Vec::new();
             for op in &ops {
-                if let To::Slot(heap, index) = op.to {
-                    buckets[(index as usize / 4) & 7].push((heap, index, gpu + op.at, op.len as u32));
+                match &op.to {
+                    To::Slot(heap, index) => deferred.push((*heap, *index, gpu + op.at, op.len as u32)),
+                    To::Slots(list) => {
+                        for &(heap, index) in list {
+                            deferred.push((heap, index, gpu + op.at, op.len as u32));
+                        }
+                    }
+                    _ => {}
                 }
             }
-            crate::land::each_under(8, &|part| {
-                if !buckets[part].is_empty() {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slots(&own.between, buckets[part].iter().copied());
+            (!deferred.is_empty()).then(|| Slots {
+                ops: deferred,
+                between: own.between.clone(),
+            })
+        } else {
+            let total_slots: usize = ops
+                .iter()
+                .map(|op| match &op.to {
+                    To::Slot(..) => 1,
+                    To::Slots(list) => list.len(),
+                    _ => 0,
+                })
+                .sum();
+            if total_slots < 256 {
+                let mut direct: Vec<(usize, u32, u64, u32)> = Vec::with_capacity(total_slots);
+                for op in &ops {
+                    match &op.to {
+                        To::Slot(heap, index) => direct.push((*heap, *index, gpu + op.at, op.len as u32)),
+                        To::Slots(list) => {
+                            for &(heap, index) in list {
+                                direct.push((heap, index, gpu + op.at, op.len as u32));
+                            }
+                        }
+                        _ => {}
+                    }
                 }
-            });
-        }
+                crate::descriptor::constant_slots(&own.between, direct);
+            } else {
+                let mut buckets: [Vec<(usize, u32, u64, u32)>; 8] = Default::default();
+                for op in &ops {
+                    match &op.to {
+                        To::Slot(heap, index) => {
+                            buckets[(*index as usize / 4) & 7].push((*heap, *index, gpu + op.at, op.len as u32));
+                        }
+                        To::Slots(list) => {
+                            for &(heap, index) in list {
+                                buckets[(index as usize / 4) & 7].push((heap, index, gpu + op.at, op.len as u32));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                crate::land::each_under(8, &|part| {
+                    if !buckets[part].is_empty() {
+                        // (A heap that is gone: nothing can read the slot.)
+                        crate::descriptor::constant_slots(&own.between, buckets[part].iter().copied());
+                    }
+                });
+            }
+            None
+        };
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
@@ -1393,6 +1505,7 @@ impl Host {
             own,
             steps: taken_steps,
             copied,
+            slots,
         }))
     }
 
@@ -1425,7 +1538,7 @@ fn noted(ops: &[Op], shadows: &[Arc<Shadow>]) {
     for op in ops {
         let (to, dst) = match &op.to {
             To::Copy(to, dst) => (to.span(), *dst),
-            To::Slot(..) | To::Buffer(_) => ((0, 0), 0),
+            To::Slot(..) | To::Slots(..) | To::Buffer(_) => ((0, 0), 0),
         };
         let e = noted.entry((op.len, shadows[op.from.0 as usize].span(), to)).or_default();
         *e = (e.0 + 1, op.from.1, dst);
@@ -1877,5 +1990,19 @@ mod tests {
         eprintln!("{done} of 48 copies were done on the card, {} submissions waited", DONE[3].load(Ordering::Relaxed));
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
         assert!(done >= 20, "only {done} copies were done on the card");
+    }
+
+    #[test]
+    fn fill_to_add_slot_promotes_and_dedups() {
+        let mut target = FillTo::Slot(0x1000, 10);
+        assert!(target.add_slot((0x1000, 10)));
+        assert!(matches!(target, FillTo::Slot(0x1000, 10)));
+        assert!(target.add_slot((0x1000, 11)));
+        assert!(target.add_slot((0x1000, 11)));
+        assert!(target.add_slot((0x2000, 3)));
+        match target {
+            FillTo::Slots(slots) => assert_eq!(slots, vec![(0x1000, 10), (0x1000, 11), (0x2000, 3)]),
+            _ => panic!("expected FillTo::Slots"),
+        }
     }
 }

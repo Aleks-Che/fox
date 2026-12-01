@@ -596,7 +596,7 @@ impl LauncherConfig {
         env.insert("VICTORY_PIPELINE_WAIT_MS".into(), "0".into());
         env.insert("VICTORY_UPLOAD_AHEAD".into(), "1".into());
         env.insert("VICTORY_STORE_BESIDE".into(), "1".into());
-        env.insert("VICTORY_GUARD_HOT".into(), "0".into());
+        env.insert("VICTORY_GUARD_HOT".into(), "100".into());
         env.insert("VICTORY_HELPER_PRIORITY".into(), "1".into());
         env.insert("VICTORY_PASSES_HOT".into(), "400".into());
         env.insert("VICTORY_PLACED_READS".into(), "1".into());
@@ -690,6 +690,28 @@ impl LauncherConfig {
         env.insert("VICTORY_NARROW_BARRIERS".into(), "1".into());
         env.insert("VICTORY_QUIET_WAITS".into(), "1".into());
 
+        // Package T (dual-wall GPU + CPU submit breakthrough):
+        // - skip dead BVH-only RT compute passes when Full RT is off (ignored if VICTORY_BVH_BUILDER=1)
+        // - lean list close (skip per-list clamp-notes readback & redundant scratch COMMON transitions)
+        // - Resizable BAR direct VRAM heap (`D3D12_HEAP_TYPE_GPU_UPLOAD`) for WC buffers >= 1 MiB
+        // - early overlapped GetWriteWatch (`victory-ask`) + pipelined dual-thread submit (`victory-send` + off-line slots)
+        env.insert("VICTORY_RT_SKIP_DEAD".into(), "1".into());
+        env.insert("VICTORY_CLOSE_LEAN".into(), "2".into());
+        env.insert("VICTORY_ASK_FIRST".into(), "1".into());
+        env.insert("VICTORY_SPLIT_SEND".into(), "1".into());
+        env.insert("VICTORY_OFF_LINE".into(), "1".into());
+
+        // Package U (VirtualProtect/Claims & thin-list CPU walls):
+        // - 100 ms exponential hot-block rest (`VICTORY_GUARD_HOT=100` above) + coalesced alias VirtualProtect
+        // - root SRV tail refresh deduplication (`VICTORY_ROOT_TAILS=1`)
+        // - deduplicated CBV scratch fills with multi-slot card_steps (`VICTORY_CBV_ONCE=1`)
+        // - cross-list shared & parked non-CBV dynamic descriptor tables (`VICTORY_SHARED_TABLES=1`)
+        env.insert("VICTORY_ROOT_TAILS".into(), "1".into());
+        env.insert("VICTORY_CBV_ONCE".into(), "1".into());
+        env.insert("VICTORY_SHARED_TABLES".into(), "1".into());
+        env.insert("VICTORY_PARK_TABLES".into(), "1".into());
+        env.insert("VICTORY_SAME_TABLES".into(), "1".into());
+
         // Toggleable Package F switches
         env.insert(
             "VICTORY_WC_NO_BACK".into(),
@@ -697,6 +719,7 @@ impl LauncherConfig {
         );
         if self.wc_no_back {
             env.insert("VICTORY_WC_NO_BACK_MIN_KB".into(), "1024".into());
+            env.insert("VICTORY_WC_BAR".into(), "1".into());
         }
         env.insert(
             "VICTORY_EARLY_DEPTH".into(),
@@ -1208,6 +1231,19 @@ mod tests {
             def_env.get("VICTORY_DSP_CONVOLVE").map(String::as_str),
             Some("1")
         );
+        assert_eq!(def_env.get("VICTORY_RT_SKIP_DEAD").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_CLOSE_LEAN").map(String::as_str), Some("2"));
+        assert_eq!(def_env.get("VICTORY_ASK_FIRST").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_SPLIT_SEND").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_OFF_LINE").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_WC_BAR").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_GUARD_HOT").map(String::as_str), Some("100"));
+        assert!(!def_env.contains_key("VICTORY_NARROW_ACCESS"));
+        assert_eq!(def_env.get("VICTORY_ROOT_TAILS").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_CBV_ONCE").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_SHARED_TABLES").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_PARK_TABLES").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_SAME_TABLES").map(String::as_str), Some("1"));
         assert!(!def_env.contains_key("VICTORY_CARD_ACCOUNTING"));
     }
 
