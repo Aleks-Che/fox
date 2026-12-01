@@ -585,6 +585,7 @@ impl LauncherConfig {
         env.insert("VICTORY_PORT_RT".into(), "1".into());
         env.insert("VICTORY_ASK_SPREAD".into(), "1".into());
         env.insert("VICTORY_WIDE_SPIN".into(), "200".into());
+        env.insert("VICTORY_WAIT_SPIN".into(), "250".into());
         env.insert("VICTORY_LAND_SKIP".into(), "1".into());
         env.insert("VICTORY_D3D12_BACKGROUND".into(), "0".into());
         env.insert("VICTORY_JOIN_PARTS".into(), "16".into());
@@ -702,7 +703,6 @@ impl LauncherConfig {
         env.insert("VICTORY_OFF_LINE".into(), "1".into());
 
         // Package U (VirtualProtect/Claims & thin-list CPU walls):
-        // - 100 ms exponential hot-block rest (`VICTORY_GUARD_HOT=100` above) + coalesced alias VirtualProtect
         // - root SRV tail refresh deduplication (`VICTORY_ROOT_TAILS=1`)
         // - deduplicated CBV scratch fills with multi-slot card_steps (`VICTORY_CBV_ONCE=1`)
         // - cross-list shared & parked non-CBV dynamic descriptor tables (`VICTORY_SHARED_TABLES=1`)
@@ -711,6 +711,15 @@ impl LauncherConfig {
         env.insert("VICTORY_SHARED_TABLES".into(), "1".into());
         env.insert("VICTORY_PARK_TABLES".into(), "1".into());
         env.insert("VICTORY_SAME_TABLES".into(), "1".into());
+
+        // Packages V + W (CPU submit + GPU barrier/RT breakthrough):
+        // - non-blocking publish/guard_shared + batched protect_here over soft/hole spans
+        // - dedicated submitting-thread spin (`VICTORY_WAIT_SPIN=250`) with full worker spins
+        // - cached close-time `ListFront` (offloads `scan_fronts` to `victory-thin`, 25x faster `card_steps`)
+        // - `victory-send` single-allocator prelude recording, lock-free `wide`/`land::Pool` joins, 16 MiB `GetWriteWatch` fan-out
+        // - safe pure UAV->UAV buffer barrier narrowing (`VICTORY_NARROW_UAV_BUF=1`, no L2 flush)
+        // - skip opaque/alpha `CS_RayMiss` without BVH + complete `bvh_skinning` dead-RT skip
+        env.insert("VICTORY_NARROW_UAV_BUF".into(), "1".into());
 
         // Toggleable Package F switches
         env.insert(
@@ -1237,8 +1246,13 @@ mod tests {
         assert_eq!(def_env.get("VICTORY_SPLIT_SEND").map(String::as_str), Some("1"));
         assert_eq!(def_env.get("VICTORY_OFF_LINE").map(String::as_str), Some("1"));
         assert_eq!(def_env.get("VICTORY_WC_BAR").map(String::as_str), Some("1"));
+        assert!(!def_env.contains_key("VICTORY_GUARD_REST"));
         assert_eq!(def_env.get("VICTORY_GUARD_HOT").map(String::as_str), Some("100"));
+        assert_eq!(def_env.get("VICTORY_WAIT_SPIN").map(String::as_str), Some("250"));
+        assert_eq!(def_env.get("VICTORY_WIDE_SPIN").map(String::as_str), Some("200"));
+        assert_eq!(def_env.get("VICTORY_PASSES_HOT").map(String::as_str), Some("400"));
         assert!(!def_env.contains_key("VICTORY_NARROW_ACCESS"));
+        assert_eq!(def_env.get("VICTORY_NARROW_UAV_BUF").map(String::as_str), Some("1"));
         assert_eq!(def_env.get("VICTORY_ROOT_TAILS").map(String::as_str), Some("1"));
         assert_eq!(def_env.get("VICTORY_CBV_ONCE").map(String::as_str), Some("1"));
         assert_eq!(def_env.get("VICTORY_SHARED_TABLES").map(String::as_str), Some("1"));

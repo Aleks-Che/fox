@@ -1264,15 +1264,28 @@ pub(crate) fn first() -> bool {
 }
 
 /// Handle to an early [`ask_once`] launched by [`ask_first`].
-pub(crate) struct AskedFirst(std::sync::Arc<(Mutex<bool>, std::sync::Condvar)>);
+pub(crate) struct AskedFirst(
+    std::sync::Arc<(std::sync::atomic::AtomicBool, Mutex<bool>, std::sync::Condvar)>,
+);
 
 impl AskedFirst {
-    /// Blocks until the early asking completes.
+    /// Blocks until the early asking completes, spinning briefly under
+    /// `VICTORY_WAIT_SPIN` before sleeping on the Condvar to avoid Windows
+    /// wakeup latency on the submitting thread.
     pub(crate) fn wait(self) {
         let done = &*self.0;
-        let mut made = done.0.lock().unwrap_or_else(|e| e.into_inner());
+        if done.0.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        crate::shadow::spin_for(crate::shadow::wait_spin(), || {
+            done.0.load(std::sync::atomic::Ordering::Acquire)
+        });
+        if done.0.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut made = done.1.lock().unwrap_or_else(|e| e.into_inner());
         while !*made {
-            made = done.1.wait(made).unwrap_or_else(|e| e.into_inner());
+            made = done.2.wait(made).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -1283,12 +1296,17 @@ impl AskedFirst {
 pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
     type Job = Box<dyn FnOnce() + Send>;
     static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
-    let done = std::sync::Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let done = std::sync::Arc::new((
+        std::sync::atomic::AtomicBool::new(false),
+        Mutex::new(false),
+        std::sync::Condvar::new(),
+    ));
     let told = done.clone();
     let job: Job = Box::new(move || {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
-        *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        told.1.notify_all();
+        told.0.store(true, std::sync::atomic::Ordering::Release);
+        *told.1.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        told.2.notify_all();
     });
     let thread = THREAD.get_or_init(|| {
         let (send, jobs) = std::sync::mpsc::channel::<Job>();
@@ -1390,6 +1408,7 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
         let mut j = journal_mut();
         let mut combined = j.ahead.take();
         combined.extend(added);
+        let combined = merged_pages(combined);
         j.ahead_asked = now;
         let kept = !combined.is_empty();
         j.kept = kept;
@@ -1403,6 +1422,7 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
         }
         let mut combined = j.ahead.take();
         combined.extend(added);
+        let combined = merged_pages(combined);
         j.ahead_asked = now;
         let kept = !combined.is_empty();
         j.kept = kept;
@@ -1412,11 +1432,45 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
     true
 }
 
+/// Maximum span (in 64 KiB pages) queried by a single `GetWriteWatch` task
+/// when `VICTORY_ASK_SPREAD=1`, preventing giant contiguous pools (64-174 MiB)
+/// from straggling on one thread while the other `victory-under` workers idle.
+const SPREAD_CHUNK: usize = (16 << 20) / PAGE;
+
 /// Single-pass [`ask_once`] execution on filtered, start-sorted, non-contained
 /// page intervals `pieces` (caller holds `Askings::of(...)`): groups close
 /// ranges into `AHEAD_GAP` runs (including singletons), queries them in ONE
 /// `spread_each` wave, and commits ONE `note_shared` + ONE `journal_mut()`.
 fn ask_once_pieces(pieces: &[(usize, usize)]) {
+    let spread_on = spread();
+    let max_run = if spread_on { SPREAD_CHUNK } else { AHEAD_MAX };
+    // Merge overlapping/adjacent intervals before optional `SPREAD_CHUNK`
+    // splitting so parallel `GetWriteWatch(RESET)` tasks never touch the same page.
+    let mut split_pieces: Vec<(usize, usize)>;
+    let pieces: &[(usize, usize)] = if spread_on {
+        let mut disjoint: Vec<(usize, usize)> = Vec::with_capacity(pieces.len());
+        for &(a, b) in pieces {
+            if a >= b {
+                continue;
+            }
+            match disjoint.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => disjoint.push((a, b)),
+            }
+        }
+        split_pieces = Vec::with_capacity(disjoint.len() + 8);
+        for (a, b) in disjoint {
+            let mut cur = a;
+            while cur < b {
+                let next = (cur + SPREAD_CHUNK).min(b);
+                split_pieces.push((cur, next));
+                cur = next;
+            }
+        }
+        &split_pieces
+    } else {
+        pieces
+    };
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
@@ -1425,13 +1479,22 @@ fn ask_once_pieces(pieces: &[(usize, usize)]) {
         let mut k = i + 1;
         while k < pieces.len()
             && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
+            && last.max(pieces[k].1) - first <= max_run
         {
             last = last.max(pieces[k].1);
             k += 1;
         }
         runs.push(i..k);
         i = k;
+    }
+    // Longest-span-first scheduling avoids late 16 MiB straggler tails.
+    if spread_on && runs.len() > 2 {
+        runs.sort_unstable_by(|a, b| {
+            let span = |r: &std::ops::Range<usize>| {
+                pieces[r.clone()].iter().map(|p| p.1).max().unwrap_or(0) - pieces[r.start].0
+            };
+            span(b).cmp(&span(a))
+        });
     }
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     for (a, w) in spread_each(runs.len(), |r| {
@@ -1442,6 +1505,9 @@ fn ask_once_pieces(pieces: &[(usize, usize)]) {
         asked.extend(a);
         written.extend(w);
     }
+    // Coalesce adjacent `SPREAD_CHUNK` intervals back together so `Ahead::holds`
+    // matches the full original piece span.
+    let asked = merged_pages(asked);
     note_hot(&written);
     if port_journal() {
         let now = note_shared(&written);
@@ -2608,17 +2674,25 @@ fn open_faulted(at: usize) -> (usize, std::time::Duration) {
 /// An asking made blocks of `pages` clean and noted them in the journal.
 fn publish(pages: &[usize]) {
     if port_guard() {
-        // A block's claim while its bit is set: a fault opening it meanwhile
-        // clears the bit after this sets it, never before.
+        // `PUBLISHED` is strictly a fast-path optimization bitmap: skipping a
+        // block that is already published, not clean/held, or currently claimed
+        // by a concurrent fault/protect (which either opens it or publishes it
+        // itself) preserves full correctness while eliminating claim-spin storms.
         let g = guards_shared();
         for &page in pages {
-            let _claim = Claims::wait_for_one(page);
+            if PUBLISHED.any(page, page + 1) || !(g.clean.contains(page) || g.held.contains(page)) {
+                continue;
+            }
+            if !BUSY.try_set(page) {
+                continue;
+            }
             if g.clean.contains(page) || g.held.contains(page) {
                 PUBLISHED.set(page);
                 if BESIDE.any(page, page + 1) {
                     PUBLISHED.clear(page);
                 }
             }
+            BUSY.clear(page);
         }
         return;
     }
@@ -3149,7 +3223,7 @@ impl Guards {
 
     /// A write fault opened `block`.
     fn opened(&self, block: usize) {
-        const MANY: usize = 1 << 13;
+        const MANY: usize = 1 << 14;
         let rest = rest();
         let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
         if opened.len() >= MANY {
@@ -3595,9 +3669,15 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
             if g.clean.contains(block) {
                 continue;
             }
-            // (No other claim is held here.)
-            let mut claims = Claims::wait_for_one(block);
-            if g.protected.contains(block) && !g.clean.contains(block) && cover(&g, block, block + 1, Some(&mut claims)) {
+            // Non-blocking claim (same policy as `protect_claimed`): if a fault
+            // or another worker holds `block`, leave it `!clean` (already in
+            // `written`) instead of spinning on the claim.
+            let mut claims = Claims::none();
+            if claims.try_one(block)
+                && g.protected.contains(block)
+                && !g.clean.contains(block)
+                && cover(&g, block, block + 1, Some(&mut claims))
+            {
                 g.clean.insert(block);
             }
         } else if !g.foreign.contains(block) && !g.left_alone(block) && !g.rests(block, rest) {
@@ -3924,32 +4004,83 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
     // in the books: the host has a placeholder at their addresses.
     let soft = soft_runs(from * BLOCK, (to - from) * BLOCK);
     let in_books = |block: usize| soft.iter().any(|&(at, n)| at <= block * BLOCK && (block + 1) * BLOCK <= at + n);
-    if soft.is_empty() && set(from, to) {
-        note(g, from, to);
+    let protect_non_soft = |run_from: usize, run_to: usize| {
+        if set(run_from, run_to) {
+            note(g, run_from, run_to);
+            return;
+        }
+        // The batched `VirtualProtect` failed (uncommitted hole or foreign-protected
+        // page inside `[run_from, run_to)`): walk region-by-region via `probe_hole_region`
+        // so contiguous committed stretches still use ONE `VirtualProtect` syscall each
+        // instead of falling back to per-block syscalls for the whole range.
+        let mut cur = run_from;
+        while cur < run_to {
+            let (region_end, committed) = probe_hole_region(cur);
+            tally(9, 1);
+            let span_end = region_end.max(cur + 1).min(run_to);
+            if committed.is_none() {
+                for block in cur..span_end {
+                    PROTECTED.clear(block);
+                    g.absent.insert(block);
+                    if known_holes() && placeholder(block) {
+                        g.held.insert(block);
+                    }
+                }
+                cur = span_end;
+                continue;
+            }
+            if cur == run_from && span_end == run_to {
+                // Already tried `set(run_from, run_to)` above and it failed.
+                if span_end - cur == 1 {
+                    PROTECTED.clear(cur);
+                    cur = span_end;
+                    continue;
+                }
+            } else if set(cur, span_end) {
+                note(g, cur, span_end);
+                cur = span_end;
+                continue;
+            }
+            // Sub-block partial commit or concurrent remap: fall back block-by-block.
+            for block in cur..span_end {
+                if set(block, block + 1) {
+                    note(g, block, block + 1);
+                    continue;
+                }
+                PROTECTED.clear(block);
+                let hole_end = uncommitted_end(block);
+                tally(9, 1);
+                if block < hole_end {
+                    g.absent.insert(block);
+                    if known_holes() && placeholder(block) {
+                        g.held.insert(block);
+                    }
+                }
+            }
+            cur = span_end;
+        }
+    };
+    if soft.is_empty() {
+        protect_non_soft(from, to);
         return;
     }
-    let mut uncommitted_until = from;
-    for block in from..to {
-        if in_books(block) {
-            note(g, block, block + 1);
-            SOFT_GUARDS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            continue;
-        }
-        // (Not one question a block of a region that is not there.)
-        if block >= uncommitted_until && set(block, block + 1) {
-            note(g, block, block + 1);
-            continue;
-        }
-        PROTECTED.clear(block);
-        if block >= uncommitted_until {
-            uncommitted_until = uncommitted_end(block);
-            tally(9, 1);
-        }
-        if block < uncommitted_until {
-            g.absent.insert(block);
-            if known_holes() && placeholder(block) {
-                g.held.insert(block);
+    let mut b = from;
+    while b < to {
+        if in_books(b) {
+            let s_from = b;
+            b += 1;
+            while b < to && in_books(b) {
+                b += 1;
             }
+            note(g, s_from, b);
+            SOFT_GUARDS[0].fetch_add((b - s_from) as u64, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            let r_from = b;
+            b += 1;
+            while b < to && !in_books(b) {
+                b += 1;
+            }
+            protect_non_soft(r_from, b);
         }
     }
 }
@@ -7824,6 +7955,106 @@ mod rearm_tests {
             UnmapViewOfFile(view1);
             UnmapViewOfFile(view2);
             CloseHandle(section);
+        }
+    }
+
+    /// `publish()` under `port_guard()` skips blocks already published,
+    /// non-clean blocks, and blocks held by a concurrent claim without
+    /// blocking or incrementing claim spins.
+    #[test]
+    fn publish_skips_claimed_block_without_spinning() {
+        let prev = PORT_GUARD_IN_TEST.replace(true);
+        let b_clean = 0x7_0001usize;
+        let b_claimed = 0x7_0002usize;
+        {
+            let g = super::guards_shared();
+            g.clean.insert(b_clean);
+            g.clean.insert(b_claimed);
+        }
+        PUBLISHED.clear(b_clean);
+        PUBLISHED.clear(b_claimed);
+        let held = Claims::wait_for_one(b_claimed);
+        let spins_before = PORT6[P6_CLAIM_SPINS].load(std::sync::atomic::Ordering::Relaxed);
+        publish(&[b_clean, b_claimed]);
+        let spins_after = PORT6[P6_CLAIM_SPINS].load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(spins_before, spins_after, "publish must never spin on a claimed block");
+        assert!(PUBLISHED.any(b_clean, b_clean + 1), "unclaimed clean block must be published");
+        assert!(!PUBLISHED.any(b_claimed, b_claimed + 1), "claimed block must be skipped cleanly");
+        drop(held);
+        // Once the claim is released, publish sets `PUBLISHED`.
+        publish(&[b_claimed]);
+        assert!(PUBLISHED.any(b_claimed, b_claimed + 1));
+        PUBLISHED.clear(b_clean);
+        PUBLISHED.clear(b_claimed);
+        {
+            let g = super::guards_shared();
+            g.clean.remove(b_clean);
+            g.clean.remove(b_claimed);
+        }
+        PORT_GUARD_IN_TEST.set(prev);
+    }
+
+    #[test]
+    fn ahead_merges_adjacent_chunks_for_holds() {
+        let mut ahead = Ahead::new();
+        // Contiguous 16 MiB chunks in arbitrary order (as produced by parallel
+        // `ask_once_pieces`), coalesced via `merged_pages` before `Ahead::set`.
+        let merged = merged_pages(vec![(356, 612), (100, 356), (612, 700), (900, 950)]);
+        ahead.set(merged);
+        assert!(ahead.holds(100, 700), "adjacent asked chunks must coalesce for Ahead::holds");
+        assert!(ahead.holds(200, 650));
+        assert!(ahead.holds(900, 950));
+        assert!(!ahead.holds(650, 920), "gap between 700 and 900 must not be covered");
+    }
+
+    #[test]
+    fn protect_here_batches_committed_regions_across_holes() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            VirtualQuery, MEMORY_BASIC_INFORMATION,
+        };
+        // Reserve 6 blocks (384 KiB), commit [0..2) and [4..6), leaving [2..4) uncommitted.
+        let bytes = 6 * BLOCK;
+        // SAFETY: reserves anonymous memory for testing.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        let at = base as usize;
+        assert_eq!(at % BLOCK, 0);
+        // SAFETY: commits two disjoint 2-block subranges inside the reservation.
+        unsafe {
+            assert!(!VirtualAlloc(at as *const _, 2 * BLOCK, MEM_COMMIT, PAGE_READWRITE).is_null());
+            assert!(!VirtualAlloc((at + 4 * BLOCK) as *const _, 2 * BLOCK, MEM_COMMIT, PAGE_READWRITE).is_null());
+        }
+        let first = at / BLOCK;
+        {
+            let g = super::guards_shared();
+            super::protect_here(&g, first, first + 6);
+            for k in [0, 1, 4, 5] {
+                assert!(g.protected.contains(first + k), "committed block {k} must be protected");
+                assert!(g.clean.contains(first + k), "committed block {k} must be clean");
+                assert!(PROTECTED.any(first + k, first + k + 1));
+                let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                let n = unsafe { VirtualQuery(((first + k) * BLOCK) as *const _, &mut info, size_of_val(&info)) };
+                assert_eq!(n, size_of_val(&info));
+                assert_eq!(info.Protect, PAGE_READONLY, "block {k} must be PAGE_READONLY");
+            }
+            for k in [2, 3] {
+                assert!(g.absent.contains(first + k), "hole block {k} must be marked absent");
+                assert!(!g.protected.contains(first + k));
+                assert!(!PROTECTED.any(first + k, first + k + 1));
+            }
+            // Clean up guard state before freeing.
+            for k in 0..6 {
+                g.protected.remove(first + k);
+                g.clean.remove(first + k);
+                g.absent.remove(first + k);
+                g.held.remove(first + k);
+                PROTECTED.clear(first + k);
+            }
+        }
+        // SAFETY: releases the test reservation.
+        unsafe {
+            assert_ne!(VirtualFree(base, 0, MEM_RELEASE), 0);
         }
     }
 }

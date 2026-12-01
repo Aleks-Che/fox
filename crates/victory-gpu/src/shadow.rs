@@ -1679,13 +1679,38 @@ fn stay_awake(workers: &Workers) -> bool {
         && now_us().saturating_sub(workers.busy_at.load(Ordering::Relaxed)) < most
 }
 
-/// Waits awake until `there` says so, `VICTORY_WIDE_SPIN` microseconds at
-/// most (0, the default: not at all): asleep, a thread is woken in 50 us and
-/// more, 95 times a frame.
-fn spin(there: impl Fn() -> bool) {
+/// `VICTORY_WIDE_SPIN=<microseconds>` (0, the default): how long background
+/// worker threads spin waiting for the next job before sleeping.
+fn wide_spin() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
-    if most == 0 {
+    *MOST.get_or_init(|| std::env::var("VICTORY_WIDE_SPIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// `VICTORY_WAIT_SPIN=<microseconds>` (0, the default; clamped to 2000): how
+/// long the submitting thread spins waiting for background helpers (`Beside`,
+/// `watch::AskedFirst`) before sleeping on a Condvar. Unlike `VICTORY_WIDE_SPIN`,
+/// this only keeps the single latency-critical waiting thread awake.
+pub(crate) fn wait_spin() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let most = std::env::var("VICTORY_WAIT_SPIN")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0u64)
+            .min(2000);
+        if most > 0 {
+            tracing::info!(
+                micros = most,
+                "the thread that spreads work over helpers waits awake for the last of it (VICTORY_WAIT_SPIN)"
+            );
+        }
+        most
+    })
+}
+
+/// Waits awake until `there` returns true, up to `most` microseconds.
+pub(crate) fn spin_for(most: u64, there: impl Fn() -> bool) {
+    if most == 0 || there() {
         return;
     }
     let began = std::time::Instant::now();
@@ -1694,6 +1719,13 @@ fn spin(there: impl Fn() -> bool) {
             std::hint::spin_loop();
         }
     }
+}
+
+/// Waits awake until `there` says so, `VICTORY_WIDE_SPIN` microseconds at
+/// most (0, the default: not at all): asleep, a thread is woken in 50 us and
+/// more, 95 times a frame.
+fn spin(there: impl Fn() -> bool) {
+    spin_for(wide_spin(), there);
 }
 
 /// How many threads are kept for [`wide`]: three eighths of logical processors,
@@ -1763,7 +1795,13 @@ fn workers() -> &'static Workers {
     workers
 }
 
-type Left = Arc<(Mutex<usize>, std::sync::Condvar)>;
+struct LeftState {
+    remaining: AtomicUsize,
+    wait: Mutex<bool>,
+    done: std::sync::Condvar,
+}
+
+type Left = Arc<LeftState>;
 
 /// Puts `jobs` on the kept threads' queue and returns the completion counter;
 /// `skip` jobs are left for the caller (`wide` runs them inline; `Beside` runs
@@ -1771,7 +1809,11 @@ type Left = Arc<(Mutex<usize>, std::sync::Condvar)>;
 fn queued(jobs: Vec<Job>, skip: usize) -> Left {
     let workers = workers();
     let wake = jobs.len().saturating_sub(skip).min(wide_threads());
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let left = Arc::new(LeftState {
+        remaining: AtomicUsize::new(jobs.len()),
+        wait: Mutex::new(jobs.is_empty()),
+        done: std::sync::Condvar::new(),
+    });
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
@@ -1779,10 +1821,10 @@ fn queued(jobs: Vec<Job>, skip: usize) -> Left {
             workers.there.fetch_add(1, Ordering::AcqRel);
             queue.push_back(Box::new(move || {
                 job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
+                if left.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let mut done = left.wait.lock().unwrap_or_else(|e| e.into_inner());
+                    *done = true;
+                    left.done.notify_all();
                 }
             }));
         }
@@ -1812,8 +1854,14 @@ impl Drop for Beside {
         let Some(left) = self.0.take() else {
             return;
         };
+        if left.remaining.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let workers = workers();
         loop {
+            if left.remaining.load(Ordering::Acquire) == 0 {
+                return;
+            }
             let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
             match job {
                 Some(job) => {
@@ -1823,10 +1871,15 @@ impl Drop for Beside {
                 None => break,
             }
         }
-        spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-        let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-        while *n > 0 {
-            n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+        spin_for(wait_spin().max(wide_spin()), || {
+            left.remaining.load(Ordering::Acquire) == 0
+        });
+        if left.remaining.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut done = left.wait.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = left.done.wait(done).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -1855,10 +1908,18 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
-    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        work(0);
+        return;
+    }
+    let _wide = crate::timeline::span("work spread over threads");
+    let next = Arc::new(AtomicUsize::new(0));
     let work = Arc::new(work);
-    let threads = (wide_threads() + 1).min(n);
-    let jobs = (0..threads)
+    let helpers = wide_threads().min(n - 1);
+    let jobs: Vec<Job> = (0..helpers)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
@@ -1872,7 +1933,16 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
             }) as Job
         })
         .collect();
-    wide(jobs);
+    let left = queued(jobs, 0);
+    // Run the caller's own worker loop inline without boxing or touching `workers.jobs`.
+    loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        if i >= n {
+            break;
+        }
+        work(i);
+    }
+    Beside(Some(left)).join();
 }
 
 /// About this many bytes to a piece of work for [`wide`].

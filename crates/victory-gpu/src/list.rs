@@ -2959,6 +2959,17 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups
     }
 }
 
+/// Whether pure UAV-to-UAV (`0x10 -> 0x10`) buffer barriers in
+/// [`replay_narrow_barrier_groups`] keep `UNORDERED_ACCESS -> UNORDERED_ACCESS`
+/// instead of widening to `COMMON -> COMMON` (which forces a full L2 flush on
+/// NVIDIA GPUs). Safe because only explicit `Shadow` UAV->UAV buffer barriers
+/// are narrowed (never `NO_ACCESS`, never globals/textures, never UAV->SRV).
+/// Default on (`VICTORY_NARROW_UAV_BUF=0` disables).
+fn narrow_uav_buf() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NARROW_UAV_BUF").is_none_or(|v| v != "0"))
+}
+
 /// Replays compact narrowed enhanced barriers on `this`.
 #[cfg(windows)]
 pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *const CompactBarrier) {
@@ -2980,6 +2991,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
     let slice = unsafe { std::slice::from_raw_parts(items, count) };
     let enhanced = crate::host::host().is_some_and(crate::host::place::enhanced_barriers);
     let exact_access = narrow_access();
+    let uav_buf = narrow_uav_buf();
     let mut globals: Vec<D3D12_GLOBAL_BARRIER> = Vec::new();
     let mut buffers: Vec<D3D12_BUFFER_BARRIER> = Vec::new();
     let mut seen_bufs: Vec<((This, u32, u32), usize)> = Vec::new();
@@ -3041,8 +3053,11 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
                     .map(|(data, size)| crate::shadow::peek_overlapping(data as u64, size))
                     .unwrap_or_default();
                 if !shadows.is_empty() {
+                    const ACCESS_UAV: u32 = 0x10;
                     let (sb, sa, ab, aa) = if exact_access {
                         (b.sync_before, b.sync_after, b.access_before, b.access_after)
+                    } else if uav_buf && b.access_before == ACCESS_UAV && b.access_after == ACCESS_UAV {
+                        (b.sync_before, b.sync_after, ACCESS_UAV, ACCESS_UAV)
                     } else {
                         (
                             safe_common_sync(b.sync_before),
@@ -3113,7 +3128,7 @@ pub(crate) fn replay_narrow_barrier_groups(this: This, count: usize, items: *con
     }
     let mut emitted_enhanced = false;
     if (!globals.is_empty() || !buffers.is_empty())
-        && let Ok(list7) = list.list.cast::<ID3D12GraphicsCommandList7>()
+        && let Some(list7) = list.list7.as_ref()
     {
         let mut groups = Vec::with_capacity(2);
         if !globals.is_empty() {

@@ -96,9 +96,17 @@ enum DeadRtKind {
 
 fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
     let has = |needle: &[u8]| container.windows(needle.len()).any(|w| w == needle);
-    if has(b"CSComputeSkinning") {
+    if has(b"CSComputeSkinning")
+        || has(b"CSComputeCable")
+        || has(b"CSComputeRope")
+        || has(b"CSComputeCrossCardTree")
+        || has(b"CSComputeTreeAnim")
+        || has(b"CSComputeVSplitTree")
+        || has(b"CSUnpackIB")
+        || has(b"CSUnpackVB")
+    {
         Some(DeadRtKind::Skin)
-    } else if has(b"CSGenerateHairVB") {
+    } else if has(b"CSGenerateHairVB") || has(b"CSGenerateHairIB") {
         Some(DeadRtKind::Hair)
     } else if has(b"CS_ScreenProbes_TraceRays")
         && has(b"_BVH")
@@ -1036,7 +1044,23 @@ mod tests {
             Some(DeadRtKind::Skin)
         );
         assert_eq!(
+            dead_rt_kind(b"..\0bvh_skinning:CSComputeTreeAnim_a94c1bf5_Wrapped\0.."),
+            Some(DeadRtKind::Skin)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0bvh_skinning:CSComputeCable_7ee38556_Wrapped\0.."),
+            Some(DeadRtKind::Skin)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0bvh_skinning:CSUnpackVB_a833fd7f_Wrapped\0.."),
+            Some(DeadRtKind::Skin)
+        );
+        assert_eq!(
             dead_rt_kind(b"..\0CSGenerateHairVB_c88a8f19_Wrapped\0.."),
+            Some(DeadRtKind::Hair)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0bvh_skinning_smh:CSGenerateHairIB_6b167b2c_Wrapped\0.."),
             Some(DeadRtKind::Hair)
         );
         assert_eq!(

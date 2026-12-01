@@ -200,6 +200,10 @@ struct Pool {
     state: Mutex<State>,
     /// Next item index claimed lock-free by workers and the caller.
     next: std::sync::atomic::AtomicUsize,
+    /// Active helpers currently executing a batch (lock-free fast check + caller spin).
+    running: std::sync::atomic::AtomicUsize,
+    /// Set atomically before `running.fetch_sub(1)` if any helper panicked.
+    panicked: std::sync::atomic::AtomicBool,
     more: Condvar,
     idle: Condvar,
     /// One batch at a time.
@@ -211,9 +215,6 @@ struct State {
     /// What to do with each number below `count`.
     work: Option<Work>,
     count: usize,
-    /// Helpers inside a call.
-    running: usize,
-    panicked: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -230,8 +231,10 @@ impl Pool {
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(State { work: None, count: 0, running: 0, panicked: false }),
+            state: Mutex::new(State { work: None, count: 0 }),
             next: std::sync::atomic::AtomicUsize::new(0),
+            running: std::sync::atomic::AtomicUsize::new(0),
+            panicked: std::sync::atomic::AtomicBool::new(false),
             more: Condvar::new(),
             idle: Condvar::new(),
             turn: Mutex::new(()),
@@ -264,7 +267,7 @@ impl Pool {
                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
             }
-            state.running += 1;
+            self.running.fetch_add(1, Ordering::AcqRel);
             drop(state);
             let mut panicked = false;
             let mut i = first;
@@ -279,10 +282,14 @@ impl Pool {
                 }
                 i = self.next.fetch_add(1, Ordering::Relaxed);
             }
+            // Record any panic BEFORE releasing our running slot so the caller
+            // always observes it once `running` reaches 0.
+            if panicked {
+                self.panicked.store(true, Ordering::Release);
+            }
+            let was = self.running.fetch_sub(1, Ordering::AcqRel);
             state = self.state();
-            state.running -= 1;
-            state.panicked |= panicked;
-            if state.running == 0 {
+            if was == 1 {
                 self.idle.notify_all();
             }
         }
@@ -302,7 +309,8 @@ impl Pool {
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
         let mut state = self.state();
         self.next.store(0, Ordering::Relaxed);
-        (state.work, state.count, state.panicked) = (Some(work), count, false);
+        self.panicked.store(false, Ordering::Relaxed);
+        (state.work, state.count) = (Some(work), count);
         drop(state);
         if count > self.threads {
             self.more.notify_all();
@@ -321,14 +329,24 @@ impl Pool {
         if ran.is_err() {
             self.next.store(count, Ordering::Relaxed);
         }
-        let mut state = self.state();
-        // (After a panic here: nothing more is begun.)
-        state.work = None;
-        while state.running > 0 {
-            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+        {
+            let mut state = self.state();
+            // (After a panic here: nothing more is begun.)
+            state.work = None;
+            if self.running.load(Ordering::Acquire) > 0 {
+                drop(state);
+                crate::shadow::spin_for(crate::shadow::wait_spin(), || {
+                    self.running.load(Ordering::Acquire) == 0
+                });
+                if self.running.load(Ordering::Acquire) > 0 {
+                    state = self.state();
+                    while self.running.load(Ordering::Acquire) > 0 {
+                        state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+            }
         }
-        let panicked = state.panicked;
-        drop(state);
+        let panicked = self.panicked.load(Ordering::Acquire);
         if let Err(panic) = ran {
             std::panic::resume_unwind(panic);
         }
