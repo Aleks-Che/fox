@@ -231,19 +231,31 @@ struct Span {
 /// Lays out places in the between-buffer (setting each `Place::at`) and merges
 /// runs of the same host copy & level separated by at most `gap` bytes while
 /// preserving 256-byte CBV slot alignment.
+///
+/// Constant-buffer slots (`p.slot == true`) are grouped by `p.src % 256` phase
+/// so 16/64/128-byte-aligned Xbox CBV rings coalesce into a handful of spans
+/// instead of thousands of individual `CopyBufferRegion` commands while every
+/// CBV `Place::at` remains strictly 256-byte aligned.
 fn lay_out(places: &mut [Place], gap: usize) -> Vec<Span> {
     let mut order: Vec<usize> = (0..places.len()).collect();
-    order.sort_by_key(|&i| (places[i].from, places[i].level, places[i].src));
+    order.sort_by_key(|&i| {
+        let p = places[i];
+        let phase = if gap > 0 && p.slot { (p.src % 256) as u16 } else { 0x100 };
+        (p.from, p.level, phase, p.src)
+    });
     let mut spans: Vec<Span> = Vec::new();
     let mut open = false;
     let mut end = 0u64;
     for i in order {
         let p = places[i];
-        let mirrored = gap > 0 && (!p.slot || p.src.is_multiple_of(256));
         let joins = open
-            && mirrored
+            && gap > 0
             && spans.last().is_some_and(|s| {
-                places[s.first].from == p.from && s.level == p.level && p.src <= s.src + s.len + gap
+                places[s.first].from == p.from
+                    && s.level == p.level
+                    && p.src >= s.src
+                    && p.src <= s.src + s.len + gap
+                    && (!p.slot || (s.at + (p.src - s.src) as u64).is_multiple_of(256))
             });
         if joins {
             let s = spans.last_mut().unwrap_or_else(|| unreachable!());
@@ -252,14 +264,33 @@ fn lay_out(places: &mut [Place], gap: usize) -> Vec<Span> {
             end = end.max(s.at + s.len as u64);
         } else {
             let base = end.next_multiple_of(256);
-            let at = if mirrored { base + (p.src % 256) as u64 } else { base };
+            // Slot spans start at a 256-byte boundary so every same-phase slot
+            // joined into them lands at a 256-byte boundary too; non-slot spans
+            // mirror `src % 256` so any 256-aligned slot joined later stays aligned.
+            let at = if p.slot || gap == 0 { base } else { base + (p.src % 256) as u64 };
             places[i].at = at;
             spans.push(Span { first: i, src: p.src, len: p.len, level: p.level, at });
             end = at + p.len as u64;
-            open = mirrored;
+            open = gap > 0;
         }
     }
     spans
+}
+
+/// Runs [`lay_out`] with `gap`, stepping down to tighter gaps (`512`, `0`) if
+/// phase-grouped coalescing would exceed `limit` bytes in the between-buffer.
+fn lay_out_bounded(places: &mut [Place], gap: usize, limit: u64) -> (Vec<Span>, u64) {
+    let mut spans = lay_out(places, gap);
+    let mut end = spans.iter().map(|s| s.at + s.len as u64).max().unwrap_or(0);
+    if end > limit && gap > 512 {
+        spans = lay_out(places, 512);
+        end = spans.iter().map(|s| s.at + s.len as u64).max().unwrap_or(0);
+    }
+    if end > limit && gap > 0 {
+        spans = lay_out(places, 0);
+        end = spans.iter().map(|s| s.at + s.len as u64).max().unwrap_or(0);
+    }
+    (spans, end)
 }
 
 /// How a fill's bytes get where its list reads them, if the card brings
@@ -1054,6 +1085,9 @@ fn record(
 struct Own {
     list: HostList,
     between: ID3D12Resource,
+    /// True while `list` is still freshly open and unrecorded since creation
+    /// (e.g. when deferred submissions record via `SendPreludeBundle` instead).
+    fresh_open: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the list is touched by one
@@ -1061,7 +1095,7 @@ struct Own {
 // lands it, then nobody until it is taken out of `POOL`).
 unsafe impl Send for Own {}
 
-/// Those that have landed: closed, their steps dropped.
+/// Those that have landed: closed (or still freshly open), their steps dropped.
 static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 
 /// Since the last frame-rate line: fills and copies done on the card, their
@@ -1104,6 +1138,42 @@ impl Slots {
     }
 }
 
+struct RecordLevel {
+    reads: Vec<(u32, u64, u64, u64)>,
+    writes: Vec<(u32, u64, u64, u64)>,
+}
+
+/// Owned GPU copy plan for [`Host::card_steps`], recorded on `victory-send`
+/// inside `SendPreludeBundle` when `VICTORY_SPLIT_SEND=1` + `VICTORY_OFF_LINE=1`
+/// so D3D12 allocator/list `Reset`, `CopyBufferRegion`, and `Close` stay off
+/// `victory-submit`.
+pub(super) struct RecordPlan {
+    between: ID3D12Resource,
+    buffers: Vec<ID3D12Resource>,
+    levels: Vec<RecordLevel>,
+}
+
+// SAFETY: D3D12 resources are free-threaded; all COM references are owned
+// inside `RecordPlan` and kept alive through GPU execution by `SendPreludeBundle`.
+unsafe impl Send for RecordPlan {}
+
+/// Records `plan` into an open D3D12 graphics command list.
+pub(super) fn record_plan(list: &ID3D12GraphicsCommandList, plan: &RecordPlan) {
+    for (idx, level) in plan.levels.iter().enumerate() {
+        let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = level
+            .reads
+            .iter()
+            .map(|&(buf, offset, at, len)| (&plan.buffers[buf as usize], offset, at, len))
+            .collect();
+        let writes: Vec<(&ID3D12Resource, u64, u64, u64)> = level
+            .writes
+            .iter()
+            .map(|&(buf, offset, at, len)| (&plan.buffers[buf as usize], offset, at, len))
+            .collect();
+        record(idx == 0, list, &plan.between, &reads, &writes);
+    }
+}
+
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (per
 /// distinct list address, a dense bitmap indexed by step position).
@@ -1112,6 +1182,7 @@ pub(super) struct Taken {
     steps: Vec<(usize, Vec<bool>)>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
     slots: Option<Slots>,
+    record: Option<RecordPlan>,
 }
 
 impl Taken {
@@ -1123,6 +1194,12 @@ impl Taken {
     /// ([`crate::host::off_line`]).
     pub(super) fn slots(&mut self) -> Option<Slots> {
         self.slots.take()
+    }
+
+    /// Takes the deferred D3D12 copy plan to be recorded on `victory-send`
+    /// ([`crate::host::off_line`]).
+    pub(super) fn record(&mut self) -> Option<RecordPlan> {
+        self.record.take()
     }
 
     /// Returns the dense taken-step bitmap for `list`, hoisted once per list in
@@ -1351,9 +1428,8 @@ impl Host {
                 read_at[op.at as usize].slot = true;
             }
         }
-        let read_spans = lay_out(&mut read_at, join_gap());
+        let (read_spans, end) = lay_out_bounded(&mut read_at, join_gap(), BETWEEN);
         READS.fetch_add(read_spans.len() as u64, Ordering::Relaxed);
-        let end = read_spans.iter().map(|s| s.at + s.len as u64).max().unwrap_or(0);
         if end > BETWEEN {
             return Err("too much at once");
         }
@@ -1361,7 +1437,7 @@ impl Host {
             op.at = read_at[op.at as usize].at;
         }
         spent.next("steps on the card: the list");
-        let Some(own) = self.own_list() else {
+        let Some(own) = self.own_list_for(!defer_slots) else {
             return Err("no host list or buffer for it");
         };
         // First every refresh, then the writes: the bytes compared with are
@@ -1405,27 +1481,75 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
-        for level in 0..=levels {
-            let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = read_spans
-                .iter()
-                .filter(|s| s.level == level)
-                .map(|s| {
-                    let from = &shadows[read_from[s.first] as usize];
-                    (&from.buffer, from.offset(s.src as u64), s.at, s.len as u64)
-                })
-                .collect();
-            let mut writes = Vec::new();
-            for op in ops.iter().filter(|op| op.level == level) {
-                let len = op.len as u64;
-                match &op.to {
-                    To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
-                    To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
-                    To::Slot(..) | To::Slots(..) => {}
+        let deferred_record = if defer_slots {
+            let mut buffers: Vec<ID3D12Resource> = shadows.iter().map(|s| s.buffer.clone()).collect();
+            let mut intern_buf = |res: &ID3D12Resource| -> u32 {
+                let raw = res.as_raw();
+                if let Some(pos) = buffers.iter().position(|existing| existing.as_raw() == raw) {
+                    pos as u32
+                } else {
+                    let idx = buffers.len() as u32;
+                    buffers.push(res.clone());
+                    idx
                 }
+            };
+            let mut plan_levels = Vec::with_capacity(levels as usize + 1);
+            for level in 0..=levels {
+                let reads: Vec<(u32, u64, u64, u64)> = read_spans
+                    .iter()
+                    .filter(|s| s.level == level)
+                    .map(|s| {
+                        let buf_idx = read_from[s.first];
+                        let from = &shadows[buf_idx as usize];
+                        (buf_idx, from.offset(s.src as u64), s.at, s.len as u64)
+                    })
+                    .collect();
+                let mut writes = Vec::new();
+                for op in ops.iter().filter(|op| op.level == level) {
+                    let len = op.len as u64;
+                    match &op.to {
+                        To::Copy(to, dst) => {
+                            let idx = intern_buf(&to.buffer);
+                            writes.push((idx, to.offset(*dst as u64), op.at, len));
+                        }
+                        To::Buffer(buffer) => {
+                            let idx = intern_buf(buffer);
+                            writes.push((idx, 0, op.at, len));
+                        }
+                        To::Slot(..) | To::Slots(..) => {}
+                    }
+                }
+                plan_levels.push(RecordLevel { reads, writes });
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
-        }
-        own.list.close();
+            Some(RecordPlan {
+                between: own.between.clone(),
+                buffers,
+                levels: plan_levels,
+            })
+        } else {
+            for level in 0..=levels {
+                let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = read_spans
+                    .iter()
+                    .filter(|s| s.level == level)
+                    .map(|s| {
+                        let from = &shadows[read_from[s.first] as usize];
+                        (&from.buffer, from.offset(s.src as u64), s.at, s.len as u64)
+                    })
+                    .collect();
+                let mut writes = Vec::new();
+                for op in ops.iter().filter(|op| op.level == level) {
+                    let len = op.len as u64;
+                    match &op.to {
+                        To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
+                        To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
+                        To::Slot(..) | To::Slots(..) => {}
+                    }
+                }
+                record(level == 0, &own.list.list, &own.between, &reads, &writes);
+            }
+            own.list.close();
+            None
+        };
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
@@ -1529,20 +1653,39 @@ impl Host {
             steps: taken_steps,
             copied,
             slots,
+            record: deferred_record,
         }))
     }
 
-    /// A list of ours open for recording, and its buffer.
-    fn own_list(&self) -> Option<Own> {
+    /// A list of ours and its between-buffer; resets the D3D12 command list
+    /// only when `need_open` is true and the pooled list is closed.
+    fn own_list_for(&self, need_open: bool) -> Option<Own> {
         let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
-        if let Some(own) = pooled {
-            own.list.reset();
+        if let Some(mut own) = pooled {
+            if need_open {
+                if !own.fresh_open {
+                    own.list.reset();
+                }
+                // Caller records and closes `own.list`, so the next `need_open`
+                // caller after landing must reset it.
+                own.fresh_open = false;
+            }
             return Some(own);
         }
         let between = self.uav_buffer(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
-        Some(Own { list, between })
+        Some(Own {
+            list,
+            between,
+            fresh_open: !need_open,
+        })
+    }
+
+    /// A list of ours open for recording, and its buffer (used by tests).
+    #[cfg(test)]
+    fn own_list(&self) -> Option<Own> {
+        self.own_list_for(true)
     }
 }
 
@@ -2027,5 +2170,49 @@ mod tests {
             FillTo::Slots(slots) => assert_eq!(slots, vec![(0x1000, 10), (0x1000, 11), (0x2000, 3)]),
             _ => panic!("expected FillTo::Slots"),
         }
+    }
+
+    #[test]
+    fn phase_grouped_lay_out_coalesces_unaligned_cbv_rings_with_256_alignment() {
+        // Simulate 40 Xbox CBV fills packed every 64 bytes (4 distinct mod-256 phases:
+        // 0x00, 0x40, 0x80, 0xc0). Previously only phase 0x00 coalesced (31 separate spans);
+        // phase grouping collapses all 40 fills into exactly 4 spans while keeping every
+        // CBV `at` strictly 256-byte aligned and mapping every byte identically.
+        let mut places: Vec<Place> = (0..40)
+            .map(|i| Place {
+                from: 1,
+                src: 0x1000 + i * 64,
+                len: 48,
+                level: 0,
+                slot: true,
+                at: 0,
+            })
+            .collect();
+        let spans = lay_out(&mut places, 4096);
+        assert_eq!(spans.len(), 4, "expected 1 coalesced span per mod-256 phase");
+        for p in &places {
+            assert!(p.at.is_multiple_of(256), "CBV offset {} must be 256-aligned", p.at);
+            let covered = spans.iter().any(|s| {
+                p.src >= s.src
+                    && p.src + p.len <= s.src + s.len
+                    && p.at == s.at + (p.src - s.src) as u64
+            });
+            assert!(covered, "place {p:?} not covered by spans {spans:?}");
+        }
+        // Verify bounded fallback steps down gap when coalesced layout exceeds `limit`.
+        let mut wide: Vec<Place> = (0..16)
+            .map(|i| Place {
+                from: 1,
+                src: 0x1000 + i * 2048 + (i % 4) * 64,
+                len: 64,
+                level: 0,
+                slot: true,
+                at: 0,
+            })
+            .collect();
+        let (bounded_spans, bounded_end) = lay_out_bounded(&mut wide, 4096, 4096);
+        assert!(bounded_end <= 4096, "bounded end {bounded_end} exceeded 4096");
+        assert!(bounded_spans.len() >= 16);
+        assert!(wide.iter().all(|p| p.at.is_multiple_of(256)));
     }
 }

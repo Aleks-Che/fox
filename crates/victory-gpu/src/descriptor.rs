@@ -489,109 +489,125 @@ pub(crate) fn sync_heaps() {
         }
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
-        // thread at 160 pages, run faults-6).
+        // thread at 160 pages, run faults-6). Uses worker-scoped accumulators,
+        // an atomic chunk cursor, and thread-local scratch buffers so 1,000+
+        // changed city heap pages never allocate hundreds of Mutex/Vec pairs.
         let began = std::time::Instant::now();
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
-        let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
-        crate::land::each_view(true, found.len(), &|n| {
-            let mut out = SyncPart::default();
-            let mut page_bytes: Vec<u8> = Vec::new();
-            let mut changed: Vec<u32> = Vec::new();
-            let mut bits: Vec<u64> = Vec::new();
-            for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
-                let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                // A record that straddles the range's ends is left
-                // to the range that holds its first byte.
-                let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
-                let lead = (start + first * step) as usize;
-                let records: &[u8] = if in_place {
-                    // Read where they are, each record once, and compared as it
-                    // is read (`host::Copied::changes_in_place`), avoiding
-                    // per-page kernel copies (`ReadProcessMemory`).
-                    let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
-                    changed.clear();
-                    // SAFETY: parts are disjoint; title memory is read via
-                    // fault-recovering `safecopy::changed`.
-                    let whole = unsafe {
-                        copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed)
-                    };
-                    out.pages += 1;
-                    out.views += u64::from(crate::watch::guarded(from, to));
-                    out.bytes += (to - from) as u64;
-                    out.looked += count;
-                    out.short += u64::from(!whole);
-                    // SAFETY: this part's records alone, updated in place above.
-                    unsafe { copied.seen(first as u32, count as usize) }
-                } else {
-                    // The page's records are read through the kernel, into a
-                    // copy: a page the title unmaps meanwhile fails the read
-                    // where 2,048 reads in place would fault.
-                    page_bytes.resize(to - from, 0);
-                    if !crate::host::read_into(from as *const u8, &mut page_bytes) {
-                        continue;
-                    }
-                    out.pages += 1;
-                    out.views += u64::from(crate::watch::guarded(from, to));
-                    out.bytes += (to - from) as u64;
-                    let Some(records) = page_bytes.get(lead.wrapping_sub(from)..) else {
-                        continue;
-                    };
-                    let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
-                    out.looked += count;
-                    // Only the records that are not the ones last seen
-                    // there (`host::Copied::changes`).
-                    changed.clear();
-                    // SAFETY: the parts are ranges of the heap apart from one
-                    // another, and only records that lie whole in one are its.
-                    unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
-                    records
-                };
-                for &index in &changed {
-                    let at = (u64::from(index) - first) as usize * step as usize;
-                    let word = |n: usize| {
-                        records
-                            .get(at + 4 * n..at + 4 * n + 4)
-                            .and_then(|b| b.try_into().ok())
-                            .map_or(0, u32::from_le_bytes)
-                    };
-                    if !samplers && word(0) == VIEW_TAG {
-                        // A draw's own table: the draw makes what it
-                        // reads of it (`draw.rs` `tables`).
-                        if host.copied_tabled(index, frame) {
-                            out.tabled += 1;
-                            continue;
-                        }
-                        // Buffer views and placed textures get no host
-                        // slot from this anyway, they wait for a draw
-                        // or a pass: noted some frames on, unless a
-                        // draw's table turns out to hold them.
-                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
-                            out.wait.push(index);
-                            continue;
-                        }
-                    }
-                    // No view, in a slot that shows none: nothing to make or
-                    // unmake (32,000 of 41,000 a frame on the water, run
-                    // b2-water).
-                    if word(0) != VIEW_TAG && host.shows_none(index) {
-                        out.nothing += 1;
-                        continue;
-                    }
-                    out.make.push(index);
-                    out.kinds[if samplers {
-                        3
-                    } else if word(0) != VIEW_TAG {
-                        0
-                    } else if word(2) >> KIND_SHIFT == 0 {
-                        1
-                    } else {
-                        2
-                    }] += 1;
-                }
+        let chunks = parts.len().div_ceil(pages_a_job);
+        let workers = chunks.min(16);
+        let cursor = std::sync::atomic::AtomicUsize::new(0);
+        let found: Vec<std::sync::Mutex<SyncPart>> = (0..workers).map(|_| Default::default()).collect();
+        crate::land::each_view(true, workers, &|worker_idx| {
+            thread_local! {
+                static SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u32>, Vec<u64>)> =
+                    const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
             }
-            *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
+            let mut out = SyncPart::default();
+            SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                let (page_bytes, changed, bits) = &mut *scratch;
+                loop {
+                    let n = cursor.fetch_add(1, Relaxed);
+                    if n >= chunks {
+                        break;
+                    }
+                    for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
+                        let slots = changed_slots(from, to, start as usize, step, mirrored_count);
+                        // A record that straddles the range's ends is left
+                        // to the range that holds its first byte.
+                        let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
+                        let lead = (start + first * step) as usize;
+                        let records: &[u8] = if in_place {
+                            // Read where they are, each record once, and compared as it
+                            // is read (`host::Copied::changes_in_place`), avoiding
+                            // per-page kernel copies (`ReadProcessMemory`).
+                            let count = (to.saturating_sub(lead) as u64 / step).min(slots.end.saturating_sub(first));
+                            changed.clear();
+                            // SAFETY: parts are disjoint; title memory is read via
+                            // fault-recovering `safecopy::changed`.
+                            let whole = unsafe {
+                                copied.changes_in_place(first as u32, lead as *const u8, count as usize, bits, changed)
+                            };
+                            out.pages += 1;
+                            out.views += u64::from(crate::watch::guards_any(from, to.saturating_sub(from).max(1)));
+                            out.bytes += (to - from) as u64;
+                            out.looked += count;
+                            out.short += u64::from(!whole);
+                            // SAFETY: this part's records alone, updated in place above.
+                            unsafe { copied.seen(first as u32, count as usize) }
+                        } else {
+                            // The page's records are read through the kernel, into a
+                            // copy: a page the title unmaps meanwhile fails the read
+                            // where 2,048 reads in place would fault.
+                            page_bytes.resize(to - from, 0);
+                            if !crate::host::read_into(from as *const u8, page_bytes) {
+                                continue;
+                            }
+                            out.pages += 1;
+                            out.views += u64::from(crate::watch::guards_any(from, to.saturating_sub(from).max(1)));
+                            out.bytes += (to - from) as u64;
+                            let Some(records) = page_bytes.get(lead.wrapping_sub(from)..) else {
+                                continue;
+                            };
+                            let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
+                            out.looked += count;
+                            // Only the records that are not the ones last seen
+                            // there (`host::Copied::changes`).
+                            changed.clear();
+                            // SAFETY: the parts are ranges of the heap apart from one
+                            // another, and only records that lie whole in one are its.
+                            unsafe { copied.changes(first as u32, &records[..(count * step) as usize], changed) };
+                            records
+                        };
+                        for &index in changed.iter() {
+                            let at = (u64::from(index) - first) as usize * step as usize;
+                            let word = |w: usize| {
+                                records
+                                    .get(at + 4 * w..at + 4 * w + 4)
+                                    .and_then(|b| b.try_into().ok())
+                                    .map_or(0, u32::from_le_bytes)
+                            };
+                            if !samplers && word(0) == VIEW_TAG {
+                                // A draw's own table: the draw makes what it
+                                // reads of it (`draw.rs` `tables`).
+                                if host.copied_tabled(index, frame) {
+                                    out.tabled += 1;
+                                    continue;
+                                }
+                                // Buffer views and placed textures get no host
+                                // slot from this anyway, they wait for a draw
+                                // or a pass: noted some frames on, unless a
+                                // draw's table turns out to hold them.
+                                if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                                    out.wait.push(index);
+                                    continue;
+                                }
+                            }
+                            // No view, in a slot that shows none: nothing to make or
+                            // unmake (32,000 of 41,000 a frame on the water, run
+                            // b2-water).
+                            if word(0) != VIEW_TAG && host.shows_none(index) {
+                                out.nothing += 1;
+                                continue;
+                            }
+                            out.make.push(index);
+                            out.kinds[if samplers {
+                                3
+                            } else if word(0) != VIEW_TAG {
+                                0
+                            } else if word(2) >> KIND_SHIFT == 0 {
+                                1
+                            } else {
+                                2
+                            }] += 1;
+                        }
+                    }
+                }
+            });
+            *found[worker_idx].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
         drop(copied);
         for part in found {

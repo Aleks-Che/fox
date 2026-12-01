@@ -1221,36 +1221,120 @@ pub(crate) fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// Whether guarded view ranges are coalesced and checked alongside kernel
+/// `GetWriteWatch` ranges inside [`ask_once_all`] (`VICTORY_ASK_VIEWS=0` disables).
+pub(crate) fn ask_views_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    once()
+        && port_guard()
+        && light()
+        && *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_VIEWS").is_none_or(|v| v != "0"))
+}
+
 /// With [`once`]: asks about `ranges` (everything a submission's lists
 /// refresh) in a single `spread_each` + journal commit pass, and lets that
 /// asking stand until [`ask_once_end`].
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
+    ask_once_all(ranges, &[]);
+}
+
+/// Filters unpublished guarded view ranges into sorted unique page intervals
+/// (`raw`) and their merged disjoint super-intervals (`merged`).
+fn prepare_view_pieces(view_ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    if view_ranges.is_empty() || !ask_views_on() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut raw: Vec<(usize, usize)> = view_ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    if raw.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    raw.sort_unstable();
+    raw.dedup();
+    let merged = merged_pages(raw.clone());
+    (raw, merged)
+}
+
+/// Checks a batch of coalesced view intervals on one thread so `VirtualProtect`
+/// calls never serialize across 12 `victory-wide` workers on the kernel
+/// address-space lock, falling back to constituent sub-intervals if a merged
+/// span straddles non-view memory.
+fn guard_view_batch(
+    merged_views: &[(usize, usize)],
+    raw_views: &[(usize, usize)],
+) -> (Vec<(usize, usize)>, Vec<(usize, u16)>, Vec<usize>) {
+    let mut asked = Vec::with_capacity(merged_views.len());
+    let mut written = Vec::new();
+    let mut written_pages = Vec::new();
+    for &(v_first, v_last) in merged_views {
+        if let Some(pages) = guard(v_first * PAGE, v_last * PAGE) {
+            asked.push((v_first, v_last));
+            for p in pages {
+                written.push((p, WHOLE));
+                written_pages.push(p);
+            }
+        } else {
+            for &(sub_first, sub_last) in raw_views.iter().filter(|&&(a, b)| a >= v_first && b <= v_last) {
+                if let Some(pages) = guard(sub_first * PAGE, sub_last * PAGE) {
+                    asked.push((sub_first, sub_last));
+                    for p in pages {
+                        written.push((p, WHOLE));
+                        written_pages.push(p);
+                    }
+                }
+            }
+        }
+    }
+    (asked, written, written_pages)
+}
+
+/// With [`once`]: asks about both write-watched kernel `ranges` and guarded
+/// `view_ranges` in a single overlapped `spread_each` + journal commit pass,
+/// letting the resulting asking stand until [`ask_once_end`].
+pub(crate) fn ask_once_all(ranges: &[(usize, usize)], view_ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
     let spent = crate::timeline::span("asking: once");
     ask_once_end();
+    let (raw_views, merged_views) = prepare_view_pieces(view_ranges);
     // Filter `published` / `refused_as_view` ONCE, sort by `(first, Reverse(last))`,
     // and drop contained intervals so every surviving piece has strictly increasing
     // end and is asked at most once.
     let mut pieces = filter_ask_pieces(ranges);
-    if pieces.is_empty() {
-        spent.end();
-        return;
-    }
     pieces.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
     let mut deduped = Vec::with_capacity(pieces.len());
     let mut max_end = 0usize;
     for &(first, last) in &pieces {
         if last > max_end {
-            deduped.push((first, last));
-            max_end = last;
+            // Keep kernel and view tasks strictly disjoint even if two shadows
+            // overlap the same 64 KiB block with different cached watch states.
+            let overlaps_view = if merged_views.is_empty() {
+                false
+            } else {
+                let idx = merged_views.partition_point(|v| v.1 <= first);
+                merged_views.get(idx).is_some_and(|v| v.0 < last)
+            };
+            if !overlaps_view {
+                deduped.push((first, last));
+                max_end = last;
+            }
         }
+    }
+    if deduped.is_empty() && merged_views.is_empty() {
+        spent.end();
+        return;
     }
     // Hold only the merged page ranges this submission asks about (`hold_pages`),
     // letting descriptor-heap sync and texture threads ask about other pages in parallel.
-    let _all = Askings::of(merged_pages(deduped.clone()));
-    ask_once_pieces(&deduped);
+    let mut hold = Vec::with_capacity(deduped.len() + merged_views.len());
+    hold.extend_from_slice(&deduped);
+    hold.extend_from_slice(&merged_views);
+    let _all = Askings::of(merged_pages(hold));
+    ask_once_pieces_all(&deduped, &merged_views, &raw_views);
     spent.end();
 }
 
@@ -1293,7 +1377,15 @@ impl AskedFirst {
 /// Launches [`ask_once`] on a dedicated `victory-ask` thread (or inline if
 /// thread creation fails) so the submitting thread overlaps `GetWriteWatch`
 /// with `card_steps` planning.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
+    ask_first_all(ranges, Vec::new())
+}
+
+/// Launches [`ask_once_all`] on the dedicated `victory-ask` thread so both
+/// kernel `GetWriteWatch` and coalesced view-guard checks overlap with
+/// `card_steps` planning.
+pub(crate) fn ask_first_all(ranges: Vec<(usize, usize)>, view_ranges: Vec<(usize, usize)>) -> AskedFirst {
     type Job = Box<dyn FnOnce() + Send>;
     static THREAD: std::sync::OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = std::sync::OnceLock::new();
     let done = std::sync::Arc::new((
@@ -1303,7 +1395,7 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
     ));
     let told = done.clone();
     let job: Job = Box::new(move || {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once(&ranges)));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ask_once_all(&ranges, &view_ranges)));
         told.0.store(true, std::sync::atomic::Ordering::Release);
         *told.1.lock().unwrap_or_else(|e| e.into_inner()) = true;
         told.2.notify_all();
@@ -1341,7 +1433,15 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>) -> AskedFirst {
 /// the standing `ask_once` journal (for example, ranges added by `card_steps`'
 /// synthetic list), or runs full [`ask_once`] if no asking stands. Returns
 /// whether any kernel queries were performed.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
+    ask_more_all(ranges, &[])
+}
+
+/// After [`ask_first_all`] was waited for: queries any uncovered kernel or
+/// guarded view ranges (such as `card_steps`' synthetic list), or runs full
+/// [`ask_once_all`] if no asking stands.
+pub(crate) fn ask_more_all(ranges: &[(usize, usize)], view_ranges: &[(usize, usize)]) -> bool {
     if !once() {
         return false;
     }
@@ -1350,16 +1450,20 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
         j.kept
     };
     if !kept {
-        ask_once(ranges);
+        ask_once_all(ranges, view_ranges);
         return true;
     }
+    let (raw_views, merged_views_all) = prepare_view_pieces(view_ranges);
     let mut pieces = filter_ask_pieces(ranges);
-    if pieces.is_empty() {
-        return false;
-    }
     pieces.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-    let missing: Vec<(usize, usize)> = {
+    let (missing, missing_views): (Vec<(usize, usize)>, Vec<(usize, usize)>) = {
         let j = journal();
+        let mut out_views = Vec::new();
+        for &(first, last) in &merged_views_all {
+            if !j.ahead.holds(first, last) {
+                out_views.push((first, last));
+            }
+        }
         let mut out = Vec::new();
         let mut max_end = 0usize;
         for &(first, last) in &pieces {
@@ -1367,17 +1471,27 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
                 continue;
             }
             if !j.ahead.holds(first, last) {
-                out.push((first, last));
-                max_end = last;
+                let overlaps_view = if out_views.is_empty() {
+                    false
+                } else {
+                    let idx = out_views.partition_point(|v| v.1 <= first);
+                    out_views.get(idx).is_some_and(|v| v.0 < last)
+                };
+                if !overlaps_view {
+                    out.push((first, last));
+                    max_end = last;
+                }
             }
         }
-        out
+        (out, out_views)
     };
-    if missing.is_empty() {
+    if missing.is_empty() && missing_views.is_empty() {
         return false;
     }
-    let _held = Askings::of(merged_pages(missing.clone()));
-    let (mut added, mut written) = (Vec::new(), Vec::new());
+    let mut hold = Vec::with_capacity(missing.len() + missing_views.len());
+    hold.extend_from_slice(&missing);
+    hold.extend_from_slice(&missing_views);
+    let _held = Askings::of(merged_pages(hold));
     let mut runs = Vec::new();
     let mut i = 0;
     while i < missing.len() {
@@ -1394,17 +1508,36 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
         runs.push(i..k);
         i = k;
     }
-    for (a, w) in spread_each(runs.len(), |r| {
-        let (mut a, mut w) = (Vec::new(), Vec::new());
-        ask_run_once(&missing[runs[r].clone()], &mut a, &mut w);
-        (a, w)
+    let has_views = !missing_views.is_empty();
+    let total_tasks = runs.len() + usize::from(has_views);
+    let (mut added, mut written, mut kernel_written_pages, mut view_written_pages) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (is_view, a, w, vp) in spread_each(total_tasks, |idx| {
+        if has_views && idx == 0 {
+            let (va, vw, vp) = guard_view_batch(&missing_views, &raw_views);
+            (true, va, vw, vp)
+        } else {
+            let r = idx - usize::from(has_views);
+            let (mut a, mut w) = (Vec::new(), Vec::new());
+            ask_run_once(&missing[runs[r].clone()], &mut a, &mut w);
+            (false, a, w, Vec::new())
+        }
     }) {
         added.extend(a);
+        if !is_view {
+            kernel_written_pages.extend_from_slice(&w);
+        }
         written.extend(w);
+        view_written_pages.extend(vp);
     }
-    note_hot(&written);
+    if !kernel_written_pages.is_empty() {
+        note_hot(&kernel_written_pages);
+    }
     if port_journal() {
-        let now = note_shared(&written);
+        let now = if written.is_empty() { next_asking() } else { note_shared(&written) };
+        if !view_written_pages.is_empty() && light() {
+            publish(&view_written_pages);
+        }
         let mut j = journal_mut();
         let mut combined = j.ahead.take();
         combined.extend(added);
@@ -1415,39 +1548,51 @@ pub(crate) fn ask_more(ranges: &[(usize, usize)]) -> bool {
         ASK_ONCE_KEPT.store(kept, std::sync::atomic::Ordering::Release);
         j.ahead.set(combined);
     } else {
-        let mut j = journal_mut();
-        let now = next_asking();
-        for (page, parts) in written {
-            j.notes.note(page, parts, now);
+        {
+            let mut j = journal_mut();
+            let now = next_asking();
+            for (page, parts) in written {
+                j.notes.note(page, parts, now);
+            }
+            let mut combined = j.ahead.take();
+            combined.extend(added);
+            let combined = merged_pages(combined);
+            j.ahead_asked = now;
+            let kept = !combined.is_empty();
+            j.kept = kept;
+            ASK_ONCE_KEPT.store(kept, std::sync::atomic::Ordering::Release);
+            j.ahead.set(combined);
         }
-        let mut combined = j.ahead.take();
-        combined.extend(added);
-        let combined = merged_pages(combined);
-        j.ahead_asked = now;
-        let kept = !combined.is_empty();
-        j.kept = kept;
-        ASK_ONCE_KEPT.store(kept, std::sync::atomic::Ordering::Release);
-        j.ahead.set(combined);
+        if !view_written_pages.is_empty() && light() {
+            publish(&view_written_pages);
+        }
     }
     true
 }
 
 /// Maximum span (in 64 KiB pages) queried by a single `GetWriteWatch` task
-/// when `VICTORY_ASK_SPREAD=1`, preventing giant contiguous pools (64-174 MiB)
-/// from straggling on one thread while the other `victory-under` workers idle.
-const SPREAD_CHUNK: usize = (16 << 20) / PAGE;
+/// when `VICTORY_ASK_SPREAD=1`: splits giant contiguous pools (e.g. the 174 MiB
+/// main heap) into ~3 parallel tasks while keeping <=64 MiB streaming buffers
+/// in a single syscall (16 MiB chunking added +91 extra syscalls/frame).
+const SPREAD_CHUNK: usize = (64 << 20) / PAGE;
 
-/// Single-pass [`ask_once`] execution on filtered, start-sorted, non-contained
-/// page intervals `pieces` (caller holds `Askings::of(...)`): groups close
-/// ranges into `AHEAD_GAP` runs (including singletons), queries them in ONE
-/// `spread_each` wave, and commits ONE `note_shared` + ONE `journal_mut()`.
-fn ask_once_pieces(pieces: &[(usize, usize)]) {
+/// Single-pass [`ask_once_all`] execution on filtered, start-sorted, non-contained
+/// kernel page intervals `pieces` and disjoint coalesced view intervals
+/// `merged_views` (caller holds `Askings::of(...)`): groups close kernel ranges
+/// into `AHEAD_GAP` runs, runs the coalesced view-guard batch alongside the
+/// kernel `GetWriteWatch` runs in ONE `spread_each` wave, and commits ONE
+/// `note_shared` + ONE `publish` + ONE `journal_mut()`.
+fn ask_once_pieces_all(
+    pieces: &[(usize, usize)],
+    merged_views: &[(usize, usize)],
+    raw_views: &[(usize, usize)],
+) {
     let spread_on = spread();
     let max_run = if spread_on { SPREAD_CHUNK } else { AHEAD_MAX };
     // Merge overlapping/adjacent intervals before optional `SPREAD_CHUNK`
     // splitting so parallel `GetWriteWatch(RESET)` tasks never touch the same page.
     let mut split_pieces: Vec<(usize, usize)>;
-    let pieces: &[(usize, usize)] = if spread_on {
+    let pieces: &[(usize, usize)] = if spread_on && !pieces.is_empty() {
         let mut disjoint: Vec<(usize, usize)> = Vec::with_capacity(pieces.len());
         for &(a, b) in pieces {
             if a >= b {
@@ -1487,7 +1632,7 @@ fn ask_once_pieces(pieces: &[(usize, usize)]) {
         runs.push(i..k);
         i = k;
     }
-    // Longest-span-first scheduling avoids late 16 MiB straggler tails.
+    // Longest-span-first scheduling avoids late straggler tails.
     if spread_on && runs.len() > 2 {
         runs.sort_unstable_by(|a, b| {
             let span = |r: &std::ops::Range<usize>| {
@@ -1496,21 +1641,39 @@ fn ask_once_pieces(pieces: &[(usize, usize)]) {
             span(b).cmp(&span(a))
         });
     }
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
-    for (a, w) in spread_each(runs.len(), |r| {
-        let (mut a, mut w) = (Vec::new(), Vec::new());
-        ask_run_once(&pieces[runs[r].clone()], &mut a, &mut w);
-        (a, w)
+    let has_views = !merged_views.is_empty();
+    let total_tasks = runs.len() + usize::from(has_views);
+    let (mut asked, mut written, mut kernel_written_pages, mut view_written_pages) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (is_view, a, w, vp) in spread_each(total_tasks, |idx| {
+        if has_views && idx == 0 {
+            let (va, vw, vp) = guard_view_batch(merged_views, raw_views);
+            (true, va, vw, vp)
+        } else {
+            let r = idx - usize::from(has_views);
+            let (mut a, mut w) = (Vec::new(), Vec::new());
+            ask_run_once(&pieces[runs[r].clone()], &mut a, &mut w);
+            (false, a, w, Vec::new())
+        }
     }) {
         asked.extend(a);
+        if !is_view {
+            kernel_written_pages.extend_from_slice(&w);
+        }
         written.extend(w);
+        view_written_pages.extend(vp);
     }
-    // Coalesce adjacent `SPREAD_CHUNK` intervals back together so `Ahead::holds`
-    // matches the full original piece span.
+    // Coalesce adjacent `SPREAD_CHUNK` and view intervals back together so
+    // `Ahead::holds` matches the full original piece span.
     let asked = merged_pages(asked);
-    note_hot(&written);
+    if !kernel_written_pages.is_empty() {
+        note_hot(&kernel_written_pages);
+    }
     if port_journal() {
-        let now = note_shared(&written);
+        let now = if written.is_empty() { next_asking() } else { note_shared(&written) };
+        if !view_written_pages.is_empty() && light() {
+            publish(&view_written_pages);
+        }
         let mut j = journal_mut();
         j.ahead_asked = now;
         let kept = !asked.is_empty();
@@ -1519,16 +1682,21 @@ fn ask_once_pieces(pieces: &[(usize, usize)]) {
         j.ahead.set(asked);
         return;
     }
-    let mut j = journal_mut();
-    let now = next_asking();
-    j.ahead_asked = now;
-    for (page, parts) in written {
-        j.notes.note(page, parts, now);
+    {
+        let mut j = journal_mut();
+        let now = next_asking();
+        j.ahead_asked = now;
+        for (page, parts) in written {
+            j.notes.note(page, parts, now);
+        }
+        let kept = !asked.is_empty();
+        j.kept = kept;
+        ASK_ONCE_KEPT.store(kept, std::sync::atomic::Ordering::Release);
+        j.ahead.set(asked);
     }
-    let kept = !asked.is_empty();
-    j.kept = kept;
-    ASK_ONCE_KEPT.store(kept, std::sync::atomic::Ordering::Release);
-    j.ahead.set(asked);
+    if !view_written_pages.is_empty() && light() {
+        publish(&view_written_pages);
+    }
 }
 
 /// Like [`ask_run`], but also queries surviving single-piece ranges in the same
@@ -3211,14 +3379,38 @@ impl Guards {
             return false;
         }
         let opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        Self::is_resting_in(&opened, block, rest, std::time::Instant::now())
+    }
+
+    #[inline]
+    fn is_resting_in(
+        opened: &std::collections::HashMap<usize, Opened, std::hash::BuildHasherDefault<PageHash>>,
+        block: usize,
+        rest: std::time::Duration,
+        now: std::time::Instant,
+    ) -> bool {
         opened.get(&block).is_some_and(|o| {
-            let elapsed = o.at.elapsed();
+            let elapsed = now.saturating_duration_since(o.at);
             let longer = o.rest(rest);
             if elapsed >= rest && elapsed < longer {
                 port6_count(P6_RESTED_HOT, 1);
             }
             elapsed < longer
         })
+    }
+
+    /// Checks a slice of candidate blocks under a single `self.opened` lock,
+    /// returning a boolean mask parallel to `blocks` (`true` = still resting).
+    fn rests_many(&self, blocks: &[usize], rest: std::time::Duration) -> Vec<bool> {
+        if rest.is_zero() || blocks.is_empty() {
+            return vec![false; blocks.len()];
+        }
+        let now = std::time::Instant::now();
+        let opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        blocks
+            .iter()
+            .map(|&block| Self::is_resting_in(&opened, block, rest, now))
+            .collect()
     }
 
     /// A write fault opened `block`.
@@ -3650,8 +3842,13 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
         let known = g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
+    let resting = if !rest.is_zero() && written.len() > 1 {
+        Some(g.rests_many(&written, rest))
+    } else {
+        None
+    };
     let mut run: Option<(usize, usize)> = None;
-    for &block in &written {
+    for (idx, &block) in written.iter().enumerate() {
         if let Some((from, to)) = run
             && to != block
         {
@@ -3680,7 +3877,10 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
             {
                 g.clean.insert(block);
             }
-        } else if !g.foreign.contains(block) && !g.left_alone(block) && !g.rests(block, rest) {
+        } else if !g.foreign.contains(block)
+            && !g.left_alone(block)
+            && !resting.as_ref().map_or_else(|| g.rests(block, rest), |r| r[idx])
+        {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
             protect_claimed(&g, from, to);
@@ -3856,7 +4056,7 @@ fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) ->
                 SOFT_GUARDS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 continue;
             }
-            if g.left_alone(other) || g.rests(other, rest_dur) {
+            if g.left_alone(other) {
                 uncovered_aliases.push(other);
                 continue;
             }
@@ -3867,7 +4067,21 @@ fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) ->
     if !to_protect.is_empty() {
         to_protect.sort_unstable();
         to_protect.dedup();
-        protect_alias_runs(g, &to_protect, &mut uncovered_aliases);
+        if !rest_dur.is_zero() {
+            let resting = g.rests_many(&to_protect, rest_dur);
+            let mut keep = Vec::with_capacity(to_protect.len());
+            for (block, is_resting) in to_protect.into_iter().zip(resting) {
+                if is_resting {
+                    uncovered_aliases.push(block);
+                } else {
+                    keep.push(block);
+                }
+            }
+            to_protect = keep;
+        }
+        if !to_protect.is_empty() {
+            protect_alias_runs(g, &to_protect, &mut uncovered_aliases);
+        }
     }
 
     if uncovered_aliases.is_empty() {
@@ -8055,6 +8269,116 @@ mod rearm_tests {
         // SAFETY: releases the test reservation.
         unsafe {
             assert_ne!(VirtualFree(base, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn ask_once_all_coalesces_guarded_views_and_detects_subsequent_faults() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+            MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let prev_port = PORT_GUARD_IN_TEST.replace(true);
+        let prev_rest = REST_IN_TEST.replace(std::time::Duration::ZERO);
+        let view_bytes = 4 * BLOCK;
+        // SAFETY: anonymous pagefile section backed by 4 contiguous 64 KiB blocks.
+        let section = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                view_bytes as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!section.is_null());
+        // SAFETY: maps 4 blocks of view memory.
+        let view = unsafe { MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, view_bytes) };
+        assert!(!view.Value.is_null());
+        let va = view.Value as usize;
+        // SAFETY: write-watched allocation to test mixed kernel + view `ask_once_all`.
+        let kmem = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                2 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!kmem.is_null());
+        let ka = kmem as usize;
+
+        // First `ask_once_all` with overlapping/adjacent view slices + kernel range.
+        // Coalesces [0..2), [1..3), [3..4) into [0..4), guards and publishes them,
+        // and places both view and kernel spans in `j.ahead`.
+        super::ask_once_all(
+            &[(ka, ka + 2 * PAGE)],
+            &[
+                (va, va + 2 * BLOCK),
+                (va + BLOCK, va + 3 * BLOCK),
+                (va + 3 * BLOCK, va + 4 * BLOCK),
+            ],
+        );
+        let (now1, w_view1) = writes(va, va + view_bytes, true).expect("view covered by ask_once_all");
+        assert!(w_view1.len() >= 4, "initial view check must report all 4 blocks written");
+        let (_, w_kern1) = writes(ka, ka + 2 * PAGE, false).expect("kernel range covered");
+        let _ = w_kern1;
+        assert!(
+            super::published(va, va + view_bytes),
+            "clean guarded view blocks must be published after ask_once_all"
+        );
+        super::ask_once_end();
+
+        // Write into block 2 of the view (faults open, clearing `PUBLISHED` & `clean`)
+        // and into page 1 of the kernel buffer.
+        // SAFETY: valid test mappings; VEH handler opens the guarded block on write.
+        unsafe {
+            ((va + 2 * BLOCK + 16) as *mut u32).write_volatile(0x1234_5678);
+            ((ka + PAGE + 8) as *mut u32).write_volatile(0xdead_beef);
+        }
+        assert!(
+            !super::published(va + 2 * BLOCK, va + 3 * BLOCK),
+            "faulted block must clear PUBLISHED"
+        );
+
+        // Next `ask_once_all` detects both the faulted view block and dirty kernel page.
+        super::ask_once_all(&[(ka, ka + 2 * PAGE)], &[(va, va + view_bytes)]);
+        let (now2, w_view2) = writes(va, va + view_bytes, true).expect("view covered again");
+        assert!(now2 > now1);
+        let block2 = (va + 2 * BLOCK) / PAGE;
+        assert!(
+            w_view2.iter().any(|&(p, t)| p == block2 && t > now1),
+            "block 2 write must be visible in journal after ask_once_all"
+        );
+        let block0 = va / PAGE;
+        assert!(
+            w_view2.iter().all(|&(p, t)| p != block0 || t <= now1),
+            "untouched block 0 must not have a fresh write timestamp"
+        );
+        let (_, w_kern2) = writes(ka, ka + 2 * PAGE, false).expect("kernel covered again");
+        let kpage1 = (ka + PAGE) / PAGE;
+        assert!(
+            w_kern2.iter().any(|&(p, t)| p == kpage1 && t > now1),
+            "dirty kernel page 1 must be visible in journal after ask_once_all"
+        );
+        super::ask_once_end();
+
+        // Clean up guarded view before unmapping.
+        {
+            let remap = super::title_memory_remapping();
+            super::title_memory_unmapping(va, view_bytes);
+            drop(remap);
+        }
+        PORT_GUARD_IN_TEST.set(prev_port);
+        REST_IN_TEST.set(prev_rest);
+        // SAFETY: unmapping and freeing test allocations.
+        unsafe {
+            UnmapViewOfFile(view);
+            CloseHandle(section);
+            assert_ne!(VirtualFree(kmem, 0, MEM_RELEASE), 0);
         }
     }
 }

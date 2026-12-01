@@ -84,13 +84,19 @@ pub(crate) struct Host {
     send_preludes: Mutex<Vec<SendPreludeBundle>>,
 }
 
+/// Deferred command list recorded on [`sender`] inside [`SendPreludeBundle`].
+enum SendWork {
+    Prelude(PreludePlan),
+    CardSteps(card_steps::RecordPlan),
+}
+
 /// One submission's prelude allocator, command lists, and live plans retired
 /// behind a GPU fence on [`sender`].
 struct SendPreludeBundle {
     fence: u64,
     allocator: ID3D12CommandAllocator,
     lists: Vec<ID3D12GraphicsCommandList>,
-    plans: Vec<PreludePlan>,
+    plans: Vec<SendWork>,
 }
 
 // SAFETY: D3D12 command allocators and command lists are free-threaded; each
@@ -4077,9 +4083,10 @@ struct Handoff {
     number: u64,
     fence: u64,
     lists: Vec<Option<ID3D12CommandList>>,
-    /// State/upload preludes planned sequentially on `victory-submit` and
-    /// recorded on [`sender`] into one shared allocator (`(slot_idx, plan)`).
-    preludes: Vec<(usize, PreludePlan)>,
+    /// State/upload preludes and deferred `card_steps` copy lists planned on
+    /// `victory-submit` and recorded on [`sender`] into one shared allocator
+    /// (`(slot_idx, work)`).
+    preludes: Vec<(usize, SendWork)>,
     firsts: Vec<usize>,
     parts: Vec<usize>,
     take: Option<CardTake>,
@@ -7763,13 +7770,14 @@ impl Host {
         runs: &[&HostList],
         mut stale: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
         ranges: &[(usize, usize)],
+        view_ranges: &[(usize, usize)],
     ) {
         if relay_exact() && card_steps::stage() > 0 {
             for _ in 0..3 {
                 #[cfg(feature = "diagnostics")]
                 blame_stale(&stale);
                 relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)));
-                crate::watch::ask_once(ranges);
+                crate::watch::ask_once_all(ranges, view_ranges);
                 stale = stale_under_flights(runs);
                 if stale.is_empty() {
                     return;
@@ -7779,7 +7787,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         blame_stale(&stale);
         self.settle(submitted, WHY_STALE);
-        crate::watch::ask_once(ranges);
+        crate::watch::ask_once_all(ranges, view_ranges);
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -7822,20 +7830,20 @@ impl Host {
         let heaps_mark = if late { crate::port_journal::needed() } else { 0 };
         let first_heaps = (late && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        // Overlap kernel `GetWriteWatch` (`victory-ask`) with `card_steps`
-        // planning and flight checks (`VICTORY_ASK_FIRST=1`). Each closed
-        // `HostList` already holds a pre-computed `Arc<ListFront>` built on
-        // `victory-thin` worker threads at `HostList::close()`, so collecting
-        // `orig_fronts` and launching `victory-ask` takes <0.05 ms on the
-        // submitting thread.
+        // Overlap kernel `GetWriteWatch` and coalesced view-guard checks
+        // (`victory-ask`) with `card_steps` planning and flight checks
+        // (`VICTORY_ASK_FIRST=1`). Each closed `HostList` already holds a
+        // pre-computed `Arc<ListFront>` built on `victory-thin` worker threads
+        // at `HostList::close()`, so collecting `orig_fronts` and launching
+        // `victory-ask` takes <0.05 ms on the submitting thread.
         let scan_began = std::time::Instant::now();
         let orig_fronts = scan_fronts(runs, wide_textures());
         let mut early_scan_ns = scan_began.elapsed().as_nanos() as u64;
         let mut early_ask = (late && crate::watch::first()).then(|| {
             let ask_began = std::time::Instant::now();
-            let (ranges, _) = extract_ask_and_pending(&orig_fronts, false);
+            let (ranges, view_ranges, _) = extract_ask_and_pending(&orig_fronts, false);
             early_scan_ns += ask_began.elapsed().as_nanos() as u64;
-            crate::watch::ask_first(ranges)
+            crate::watch::ask_first_all(ranges, view_ranges)
         });
         let ahead = Split::begin();
         stage.next("submit: steps given to the card");
@@ -7845,6 +7853,7 @@ impl Host {
         // Or the reads are done on the card, behind the flights.
         let mut own = if late { self.card_steps(runs, publish && off_line()) } else { None };
         let mut own_slots = own.as_mut().and_then(card_steps::Taken::slots);
+        let mut own_record = own.as_mut().and_then(card_steps::Taken::record);
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
         let mut waited_for_flights = false;
@@ -7953,31 +7962,35 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
-        // One write-watch asking for everything the submission refreshes
-        // (`VICTORY_ASK_ONCE`), reusing the cached `ListFront`s built at
-        // `HostList::close()`.
+        // One write-watch + view-guard asking for everything the submission
+        // refreshes (`VICTORY_ASK_ONCE`), reusing the cached `ListFront`s built
+        // at `HostList::close()`.
         let declared = declared_writes_from(&all_fronts);
         if crate::watch::once() {
-            let own_ask_ranges: Vec<(usize, usize)> = if own.is_some() {
-                all_fronts[0]
-                    .refreshes
-                    .iter()
-                    .filter(|r| r.4)
-                    .map(|r| (r.2, r.3))
-                    .collect()
+            let (own_ask_ranges, own_view_ranges): (Vec<(usize, usize)>, Vec<(usize, usize)>) = if own.is_some() {
+                let mut k = Vec::new();
+                let mut v = Vec::new();
+                for r in &all_fronts[0].refreshes {
+                    if r.4 {
+                        k.push((r.2, r.3));
+                    } else if r.1.is_guarded() {
+                        v.push((r.2, r.3));
+                    }
+                }
+                (k, v)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
-            let (ranges, pending) = extract_ask_and_pending(&all_fronts, behind);
+            let (ranges, view_ranges, pending) = extract_ask_and_pending(&all_fronts, behind);
             SPLIT[8].fetch_add(split.so_far() + early_scan_ns, Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             if let Some(first) = early_ask.take() {
                 first.wait();
-                if !own_ask_ranges.is_empty() {
-                    crate::watch::ask_more(&own_ask_ranges);
+                if !own_ask_ranges.is_empty() || !own_view_ranges.is_empty() {
+                    crate::watch::ask_more_all(&own_ask_ranges, &own_view_ranges);
                 }
             } else {
-                crate::watch::ask_once(&ranges);
+                crate::watch::ask_once_all(&ranges, &view_ranges);
             }
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
@@ -7994,7 +8007,7 @@ impl Host {
             let stale = if behind { filter_stale_under_flights(pending) } else { Vec::new() };
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
-                self.settle_stale(&mut submitted, runs, stale, &ranges);
+                self.settle_stale(&mut submitted, runs, stale, &ranges, &view_ranges);
                 settled += settling.elapsed();
             }
         } else if behind && !stale_under_flights(runs).is_empty() {
@@ -8014,6 +8027,7 @@ impl Host {
         stage.next("submit: the lists' steps");
         let mut prelude_ns = 0u64;
         let mut planned_preludes: Vec<(usize, usize, Option<PreludePlan>)> = Vec::new();
+        let mut deferred_preludes: Vec<(usize, SendWork)> = Vec::new();
         let mut prelude_seen = std::collections::HashSet::<usize, std::hash::BuildHasherDefault<AddressHash>>::default();
         let mut distinct_preludes = true;
         for (run_idx, list) in runs.iter().enumerate() {
@@ -8036,9 +8050,16 @@ impl Host {
                 planned_preludes.push((slot_idx, run_idx, Some(plan)));
             }
             prelude_ns += prelude_began.elapsed().as_nanos() as u64;
-            lists.push(list.list.cast().ok());
+            if run_idx == 0
+                && let Some(rec) = own_record.take()
+            {
+                let slot_idx = lists.len();
+                lists.push(None);
+                deferred_preludes.push((slot_idx, SendWork::CardSteps(rec)));
+            } else {
+                lists.push(list.list.cast().ok());
+            }
         }
-        let mut deferred_preludes: Vec<(usize, PreludePlan)> = Vec::new();
         if !planned_preludes.is_empty() {
             if publish {
                 // Hand off D3D12 prelude recording to `victory-send` so the
@@ -8046,7 +8067,7 @@ impl Host {
                 deferred_preludes.reserve(planned_preludes.len());
                 for (slot_idx, _, plan) in planned_preludes {
                     if let Some(plan) = plan {
-                        deferred_preludes.push((slot_idx, plan));
+                        deferred_preludes.push((slot_idx, SendWork::Prelude(plan)));
                     }
                 }
             } else {
@@ -11312,20 +11333,30 @@ fn scan_fronts(runs: &[&HostList], textures: bool) -> Vec<std::sync::Arc<ListFro
     runs.iter().map(|list| list.front_summary(textures)).collect()
 }
 
-/// Extracts `ask_once` ranges and in-flight `pending` shadow spans from
-/// pre-scanned [`ListFront`]s without touching `list.deferred()` again.
+/// Extracts `ask_once_all` kernel ranges, guarded view ranges, and in-flight
+/// `pending` shadow spans from pre-scanned [`ListFront`]s without touching
+/// `list.deferred()` again.
+#[allow(clippy::type_complexity)]
 fn extract_ask_and_pending(
     fronts: &[std::sync::Arc<ListFront>],
     behind: bool,
-) -> (Vec<(usize, usize)>, Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>) {
+) -> (
+    Vec<(usize, usize)>,
+    Vec<(usize, usize)>,
+    Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+) {
     let cap = fronts.iter().map(|f| f.refreshes.len()).max().unwrap_or(0);
     let mut spans: ByCopy<(usize, usize)> = ByCopy::with_capacity_and_hasher(cap, Default::default());
+    let mut view_spans: ByCopy<(usize, usize)> = ByCopy::default();
     let mut pending: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     let mut pending_places: ByCopy<usize> = ByCopy::default();
     for front in fronts {
         for &(key, ref shadow, from, to, asked_ahead) in &front.refreshes {
             if asked_ahead {
                 let span = spans.entry(key).or_insert((from, to));
+                *span = (span.0.min(from), span.1.max(to));
+            } else if shadow.is_guarded() {
+                let span = view_spans.entry(key).or_insert((from, to));
                 *span = (span.0.min(from), span.1.max(to));
             }
             if behind && shadow.writes_pending() {
@@ -11343,7 +11374,7 @@ fn extract_ask_and_pending(
             }
         }
     }
-    (spans.into_values().collect(), pending)
+    (spans.into_values().collect(), view_spans.into_values().collect(), pending)
 }
 
 /// Merges pre-scanned [`ListFront::gpu_writes`] into the exact same [`Declared`]
@@ -11523,7 +11554,8 @@ mod front_tests {
             Arc::new(list_front(&steps0, false)),
             Arc::new(list_front(&steps1, false)),
         ];
-        let (mut ranges, pending) = extract_ask_and_pending(&fronts, false);
+        let (mut ranges, view_ranges, pending) = extract_ask_and_pending(&fronts, false);
+        assert!(view_ranges.is_empty());
         assert!(pending.is_empty());
         ranges.sort_unstable();
         assert_eq!(
@@ -13892,14 +13924,14 @@ impl Host {
         }
     }
 
-    /// Records all deferred state/upload preludes of a published submission
-    /// (`VICTORY_SPLIT_SEND=1`) on [`sender`] sequentially into ONE fence-tracked
-    /// `ID3D12CommandAllocator`, inserting each closed prelude command list into
-    /// `lists[slot_idx]`.
+    /// Records all deferred state/upload preludes and `card_steps` copy lists of
+    /// a published submission (`VICTORY_SPLIT_SEND=1`) on [`sender`] sequentially
+    /// into ONE fence-tracked `ID3D12CommandAllocator`, inserting each closed
+    /// command list into `lists[slot_idx]`.
     fn record_send_preludes(
         &self,
         lists: &mut [Option<ID3D12CommandList>],
-        preludes: &mut Vec<(usize, PreludePlan)>,
+        preludes: &mut Vec<(usize, SendWork)>,
     ) -> Option<SendPreludeBundle> {
         if preludes.is_empty() {
             return None;
@@ -13933,14 +13965,21 @@ impl Host {
             fail(format_args!("a send prelude allocator did not reset ({e})"));
         }
         bundle.plans.reserve(preludes.len());
-        for (idx, (slot_idx, plan)) in preludes.into_iter().enumerate() {
+        let record_work = |list: &ID3D12GraphicsCommandList, work: &SendWork| match work {
+            SendWork::Prelude(plan) => {
+                // SAFETY: `list` is open; `plan` owns all referenced COM resources.
+                unsafe { record_prelude_into(list, plan) };
+            }
+            SendWork::CardSteps(plan) => card_steps::record_plan(list, plan),
+        };
+        for (idx, (slot_idx, work)) in preludes.into_iter().enumerate() {
             let cmd = if idx < bundle.lists.len() {
                 let list = &bundle.lists[idx];
                 // SAFETY: `bundle.allocator` was just reset; lists are recorded
                 // strictly sequentially on `sender`, one open at a time.
                 let recorded = unsafe {
                     list.Reset(&bundle.allocator, None).and_then(|()| {
-                        record_prelude_into(list, &plan);
+                        record_work(list, &work);
                         list.Close()
                     })
                 };
@@ -13957,9 +13996,9 @@ impl Host {
                 }
                 .unwrap_or_else(|e| fail(format_args!("no host list for a send prelude ({e})")));
                 LISTS[1].fetch_add(1, Ordering::Relaxed);
-                // SAFETY: `list` is open; `plan` owns all referenced COM resources.
+                // SAFETY: `list` is open; `work` owns all referenced COM resources.
                 let recorded = unsafe {
-                    record_prelude_into(&list, &plan);
+                    record_work(&list, &work);
                     list.Close()
                 };
                 if let Err(e) = recorded {
@@ -13970,7 +14009,7 @@ impl Host {
                 cmd
             };
             lists[slot_idx] = cmd;
-            bundle.plans.push(plan);
+            bundle.plans.push(work);
         }
         Some(bundle)
     }
@@ -15475,7 +15514,11 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
                 uploads: Vec::new(),
             };
             let mut lists = vec![None, None, None];
-            let mut preludes = vec![(0, plan0), (1, plan1), (2, plan2)];
+            let mut preludes = vec![
+                (0, super::SendWork::Prelude(plan0)),
+                (1, super::SendWork::Prelude(plan1)),
+                (2, super::SendWork::Prelude(plan2)),
+            ];
             let bundle = host
                 .record_send_preludes(&mut lists, &mut preludes)
                 .expect("bundle recorded");

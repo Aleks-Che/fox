@@ -638,7 +638,13 @@ impl LauncherConfig {
         env.insert("VICTORY_QUEUE_MARKS".into(), "1".into());
         env.insert("VICTORY_QUEUE_HOST_TEXTURES".into(), "0".into());
         env.insert("VICTORY_TABLED_REREAD".into(), "1".into());
-        env.insert("VICTORY_TEXSPK_PASS_MS".into(), "8".into());
+        // 2 ms baseline doubles to 4 ms normally (6 ms in city catch-up bursts)
+        // on >12 GiB VRAM GPUs (`texspk_cap_ms`), preventing 8-12 ms render-thread
+        // stalls while streaming textures smoothly in dense city zones.
+        env.insert("VICTORY_TEXSPK_PASS_MS".into(), "2".into());
+        // Heavy city frames submit 210-268 lists per frame; 512 keeps 2 frames in
+        // flight without hitting `"256 lists in the air"` blocking settles.
+        env.insert("VICTORY_LATE_WAIT_LISTS".into(), "512".into());
         if self.skip_defrag_haze {
             env.insert(
                 "VICTORY_SKIP_PIPELINES".into(),
@@ -1207,7 +1213,8 @@ mod tests {
             Some("0")
         );
         assert_eq!(def_env.get("VICTORY_TABLED_REREAD").map(String::as_str), Some("1"));
-        assert_eq!(def_env.get("VICTORY_TEXSPK_PASS_MS").map(String::as_str), Some("8"));
+        assert_eq!(def_env.get("VICTORY_TEXSPK_PASS_MS").map(String::as_str), Some("2"));
+        assert_eq!(def_env.get("VICTORY_LATE_WAIT_LISTS").map(String::as_str), Some("512"));
         assert_eq!(
             def_env.get("VICTORY_SKIP_PIPELINES").map(String::as_str),
             Some("02384a60fda6f2d0,731a39171b568298")
