@@ -142,6 +142,19 @@ pub(crate) fn narrow_sync() -> bool {
     narrow_mask() & NARROW_SYNC != 0
 }
 
+/// Whether indirect argument clamp barriers (`indirect.rs`, `indirect/batch.rs`,
+/// `card_budget`) use Enhanced `D3D12_BUFFER_BARRIER`s instead of legacy UAV/transition
+/// barriers (`VICTORY_NARROW_INDIRECT=0` disables; on whenever `narrow_groups()` and
+/// host Enhanced Barriers are both active).
+pub(crate) fn enhanced_batch_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        narrow_groups()
+            && std::env::var_os("VICTORY_NARROW_INDIRECT").is_none_or(|v| v != "0")
+            && host().is_some_and(enhanced_barriers)
+    })
+}
+
 /// Since the last frame-rate line (when `VICTORY_NARROW_BARRIERS` is enabled):
 /// `[0]` place buffer barriers narrowed,
 /// `[1..4]` enhanced barrier groups (skipped, narrowed, global fallback),
@@ -149,19 +162,35 @@ pub(crate) fn narrow_sync() -> bool {
 /// `[7..9]` pipeline syncs (skipped, global).
 pub(crate) static NARROW_STATS: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 
+/// Detailed per-kind breakdown of narrowed enhanced barriers (`replay_narrow_barrier_groups`):
+/// `[0]` tex_trans (legacy per-texture transition), `[1]` tex_prelude (deferred/no-op),
+/// `[2]` tex_uav (per-texture UAV), `[3]` buf_uav (`UAV->UAV`), `[4]` buf_war (`NO_ACCESS`),
+/// `[5]` buf_common (`COMMON`), `[6]` global_war (`NO_ACCESS`), `[7]` global_common (`COMMON`).
+pub(crate) static NARROW_DETAIL: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
 pub(super) fn log_narrow(frames: f64) {
     let mask = narrow_mask();
     if mask == 0 {
         return;
     }
     let s: Vec<f64> = NARROW_STATS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let d: Vec<f64> = NARROW_DETAIL.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "narrow barriers per frame (VICTORY_NARROW_BARRIERS mask={mask:#x}): place {:.1} narrowed; groups {:.1} skipped, {:.1} narrowed, {:.1} global; \
+        "narrow barriers per frame (VICTORY_NARROW_BARRIERS mask={mask:#x}): place {:.1} narrowed; groups {:.1} skipped, {:.1} narrowed, {:.1} global \
+         [tex_tr={:.1} tex_pre={:.1} tex_uav={:.1} buf_uav={:.1} buf_war={:.1} buf_com={:.1} glb_war={:.1} glb_com={:.1}]; \
          legacy_buf {:.1} skipped, {:.1} narrowed, {:.1} global; sync {:.1} skipped, {:.1} global",
         s[0],
         s[1],
         s[2],
         s[3],
+        d[0],
+        d[1],
+        d[2],
+        d[3],
+        d[4],
+        d[5],
+        d[6],
+        d[7],
         s[4],
         s[5],
         s[6],
@@ -505,16 +534,22 @@ impl HostList {
                 D3D12_BARRIER_ACCESS_COPY_DEST,
                 D3D12_BARRIER_ACCESS_COMMON,
             ));
-            // Order subsequent writes to `from.buffer` after this copy finishes reading it (WAR).
+            // Order subsequent writes to `from.buffer` after this copy finishes reading it
+            // (pure WAR: execution-only NO_ACCESS when `narrow_war()` is enabled).
             if let Some(from) = &own
                 && from.buffer.as_raw() != to.buffer.as_raw()
             {
+                let (ab, aa) = if crate::list::narrow_war() {
+                    (D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_NO_ACCESS)
+                } else {
+                    (D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_COMMON)
+                };
                 post.push(buf_barrier(
                     &from.buffer,
                     D3D12_BARRIER_SYNC_COPY,
                     D3D12_BARRIER_SYNC_ALL,
-                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
-                    D3D12_BARRIER_ACCESS_COMMON,
+                    ab,
+                    aa,
                 ));
             }
             // SAFETY: an open list; live destination (and source) buffers.

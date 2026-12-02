@@ -37,8 +37,9 @@ pub(crate) enum Kind {
 /// every other host list.
 static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
-/// Pairs of timestamps in the ring.
+/// Pairs of timestamps in the ring (scaled up when per-pipeline profiling is enabled).
 const PAIRS: u32 = 32768;
+const PIPELINE_PAIRS: u32 = 262_144;
 /// A pair is read this long after it was recorded.
 const AFTER: std::time::Duration = std::time::Duration::from_millis(1000);
 
@@ -64,6 +65,8 @@ struct Meter {
     mapped: usize,
     /// Ticks a second of the queue's clock.
     frequency: u64,
+    /// Capacity of this ring in timestamp pairs.
+    pairs: u32,
     next: u32,
     /// Pairs recorded and not read yet: place, kind, when recorded.
     pending: std::collections::VecDeque<(u32, Kind, std::time::Instant)>,
@@ -101,6 +104,7 @@ pub(crate) fn on() -> bool {
 fn make() -> Option<Meter> {
     let host = crate::host::host()?;
     let device = &host.device;
+    let pairs = if pipelines() { PIPELINE_PAIRS } else { PAIRS };
     let mut heap: Option<ID3D12QueryHeap> = None;
     let mut back: Option<ID3D12Resource> = None;
     let readback = D3D12_HEAP_PROPERTIES {
@@ -109,7 +113,7 @@ fn make() -> Option<Meter> {
     };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: u64::from(PAIRS) * 16,
+        Width: u64::from(pairs) * 16,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -123,7 +127,7 @@ fn make() -> Option<Meter> {
             .CreateQueryHeap(
                 &D3D12_QUERY_HEAP_DESC {
                     Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-                    Count: PAIRS * 2,
+                    Count: pairs * 2,
                     NodeMask: 0,
                 },
                 &mut heap,
@@ -147,6 +151,8 @@ fn make() -> Option<Meter> {
             return None;
         }
         tracing::info!(
+            pairs,
+            per_pipeline = pipelines(),
             "the card's time is measured by kind of list, a timestamp where each list begins and ends (VICTORY_CARD_METER=0: not)"
         );
         Some(Meter {
@@ -154,13 +160,14 @@ fn make() -> Option<Meter> {
             back,
             mapped: mapped as usize,
             frequency,
+            pairs,
             next: 0,
             pending: Default::default(),
             names: Default::default(),
             by_name: Default::default(),
             by_pipeline: Default::default(),
             frames: 0,
-            seen: vec![(0, 0); PAIRS as usize],
+            seen: vec![(0, 0); pairs as usize],
         })
     }
 }
@@ -196,11 +203,11 @@ pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
         return Span::NONE;
     };
     // The ring must not come round to pairs that were not read yet.
-    if m.pending.len() as u32 >= PAIRS - 64 {
+    if m.pending.len() as u32 >= m.pairs - 64 {
         return Span::NONE;
     }
     let pair = m.next;
-    m.next = (m.next + 1) % PAIRS;
+    m.next = (m.next + 1) % m.pairs;
     m.pending.push_back((pair, kind, std::time::Instant::now()));
     // SAFETY: an open list and our query heap.
     unsafe { list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2) };
@@ -344,7 +351,8 @@ pub(crate) fn collect() {
         }
     }
     m.frames += 1;
-    if m.frames >= 256 {
+    let period = if pipelines() { 64 } else { 256 };
+    if m.frames >= period {
         let frames = m.frames as f64;
         let mut table: Vec<(String, (u64, u64))> = m.by_name.drain().collect();
         table.sort_by_key(|&(_, (_, us))| std::cmp::Reverse(us));

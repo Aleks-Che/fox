@@ -154,6 +154,7 @@ fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
         || has(b"CS_IrradianceCache_GatherCopy")
         || has(b"CS_Alpha_GenerateShaderBins")
         || has(b"CS_ShadeAlpha_")
+        || has(b"CS_ScreenProbes_GenerateShaderBins")
     {
         Some(DeadRtKind::ProbeHitShade)
     } else if has(b"CS_Primary_ShadeCopy")
@@ -183,7 +184,6 @@ fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
     } else if has(b"CS_ScreenProbes_ActivateProbes")
         || has(b"CS_ScreenProbes_EvaluateRayRequests")
         || has(b"CS_ScreenProbes_GenerateRayBins")
-        || has(b"CS_ScreenProbes_GenerateShaderBins")
         || has(b"CS_ScreenProbes_TraceRays_Fallback")
         || has(b"CS_ScreenProbes_TraceRays_Voxels")
         || has(b"CS_ScreenProbe_RayMiss")
@@ -1210,6 +1210,10 @@ mod tests {
         );
         assert_eq!(
             dead_rt_kind(b"..\0indirect_light_probes:CS_ShadeAlpha_68a7b5b7_Wrapped\0.."),
+            Some(DeadRtKind::ProbeHitShade)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0indirect_diffuse_lighting:CS_ScreenProbes_GenerateShaderBins_f54cc70b_Wrapped\0.."),
             Some(DeadRtKind::ProbeHitShade)
         );
         assert_eq!(

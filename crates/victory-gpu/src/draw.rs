@@ -605,6 +605,10 @@ pub(crate) struct State {
     /// Nothing that writes through shaders, copies or clears was recorded
     /// in this host list since its last full wait ([`quiet_waits`]).
     quiet: bool,
+    /// A graphics draw whose shaders can store to buffers ran since the last
+    /// sync/barrier (used to narrow indirect clamp `SyncBefore` to `COMPUTE_SHADING`
+    /// when only compute dispatches wrote argument buffers).
+    graphics_stored: bool,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -2116,13 +2120,37 @@ impl State {
             || self.host_targets_ready_epoch != target_epoch
             || self.host_depth_ready_state != depth_state
         {
+            let mut barriers: Vec<D3D12_RESOURCE_BARRIER> =
+                Vec::with_capacity(self.targets.len() + usize::from(self.depth != 0));
             for &t in &self.targets {
-                crate::list::ensure_state(list, t as This, RENDER_TARGET);
+                if let Some((texture, before)) = list.transition(t as This, RENDER_TARGET) {
+                    let after = crate::host::legal_state(texture, RENDER_TARGET);
+                    if before != after {
+                        barriers.push(crate::host::transition(
+                            texture,
+                            D3D12_RESOURCE_STATES(before as i32),
+                            D3D12_RESOURCE_STATES(after as i32),
+                        ));
+                    }
+                }
             }
             if self.depth != 0 {
                 // A depth texture shaders also write: what they wrote, first.
                 list.twin_use(self.depth as This, false, true);
-                crate::list::ensure_state(list, self.depth as This, depth_state);
+                if let Some((texture, before)) = list.transition(self.depth as This, depth_state) {
+                    let after = crate::host::legal_state(texture, depth_state);
+                    if before != after {
+                        barriers.push(crate::host::transition(
+                            texture,
+                            D3D12_RESOURCE_STATES(before as i32),
+                            D3D12_RESOURCE_STATES(after as i32),
+                        ));
+                    }
+                }
+            }
+            if !barriers.is_empty() {
+                // SAFETY: an open list and live host textures tracked by `list.states`.
+                unsafe { list.list.ResourceBarrier(&barriers) };
             }
             self.host_targets_ready_epoch = list.epoch();
             self.host_depth_ready_state = depth_state;
@@ -3847,10 +3875,10 @@ impl State {
     /// it and gets bright sky light (grazing-angle white grain on floors); leaving it out keeps
     /// what screen-space passes found and saves both `CS_RayMiss` and specular stand-in GPU work.
     /// Water's layer is always kept so water reflections do not hold stale earlier frames.
+    /// Whether opaque/alpha `CS_RayMiss` is skipped (when BVH is off and
+    /// `VICTORY_RAYMISS_KEEP != 1`).
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
-        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*KEEP.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_KEEP").is_some_and(|v| v == "1"))
-            && !crate::pipeline::builder_runs()
+        raymiss_left_out()
             && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
             && matches!(
                 self.miss_layer(p),
@@ -3907,7 +3935,7 @@ impl State {
             let host = crate::resource::host_resource(resource as This)?;
             // SAFETY: a live resource.
             let desc = unsafe { host.GetDesc() };
-            Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
+            Some((desc, heap.gpu_handle((start + offset * 4) / 32), host.clone()))
         };
         let at = match role {
             Role::Resolve => LIGHT,
@@ -3957,7 +3985,7 @@ impl State {
                 .filter(|u| u.kind == kind && u.root == RootType::Table)
                 .filter(|u| kind != ResourceType::Srv || !stencil_at((u.slot, u.table_offset_dwords)))
                 .filter_map(|u| entry(kind, (u.slot, u.table_offset_dwords)))
-                .find(|(desc, _)| fits(desc))
+                .find(|(desc, _, _)| fits(desc))
         };
         let image = match role {
             Role::Miss => entry(ResourceType::Uav, at).or_else(|| {
@@ -3980,17 +4008,17 @@ impl State {
         };
         let depth = match role {
             Role::Resolve => usual_depth(DEPTH).or_else(|| {
-                let size = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                let size = image.as_ref().map(|(d, _, _)| (d.Width, d.Height));
                 scan(ResourceType::Srv, &|d| depth_like(d) && size == Some((d.Width, d.Height)))
             }),
             Role::Miss => usual_depth(MISS_DEPTH)
-                .filter(|(d, _)| {
-                    image.as_ref().is_some_and(|(i, _)| {
+                .filter(|(d, _, _)| {
+                    image.as_ref().is_some_and(|(i, _, _)| {
                         d.Width.abs_diff(i.Width * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(i.Height) * 2) <= 1
                     })
                 })
                 .or_else(|| {
-                    let half = image.as_ref().map(|(d, _)| (d.Width, d.Height));
+                    let half = image.as_ref().map(|(d, _, _)| (d.Width, d.Height));
                     scan(ResourceType::Srv, &|d| {
                         use windows::Win32::Graphics::Dxgi::Common::{
                             DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
@@ -4015,7 +4043,7 @@ impl State {
                         DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_TYPELESS,
                         DXGI_FORMAT_R32G8X24_TYPELESS,
                     };
-                    let (w, h) = image.as_ref().map(|(d, _)| (d.Width, d.Height))?;
+                    let (w, h) = image.as_ref().map(|(d, _, _)| (d.Width, d.Height))?;
                     let Some(Root::Table(table)) = self.roots_ref(true).first() else {
                         return None;
                     };
@@ -4042,7 +4070,7 @@ impl State {
                         if !fits {
                             continue;
                         }
-                        let found = (d, heap.gpu_handle((start + offset * 4) / 32));
+                        let found = (d, heap.gpu_handle((start + offset * 4) / 32), host.clone());
                         match d.Format {
                             DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT => {
                                 static WIDE: AtomicU64 = AtomicU64::new(0);
@@ -4057,9 +4085,9 @@ impl State {
                     }
                     plain
                 }),
-            Role::Radiance | Role::Air | Role::March => image,
+            Role::Radiance | Role::Air | Role::March => image.clone(),
         };
-        let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
+        let (Some((of, image, image_res)), Some((seen, depth, _))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
             if role == Role::Miss {
                 crate::ambient::note_miss(MissNote::NotReady);
@@ -4074,7 +4102,7 @@ impl State {
                         .map(|u| {
                             let at = (u.slot, u.table_offset_dwords);
                             match entry(u.kind, at) {
-                                Some((d, _)) => format!(
+                                Some((d, _, _)) => format!(
                                     "{:?}{:?} {}x{} f{} dim{}{}",
                                     u.kind,
                                     at,
@@ -4126,6 +4154,7 @@ impl State {
         }
         let ran = crate::ambient::after(list, role, &Views {
             image,
+            resource: Some(image_res),
             depth,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
@@ -5326,10 +5355,12 @@ impl State {
         if p.is_none() {
             self.batch = None;
             self.quiet = false;
+            self.graphics_stored = true;
             return;
         }
         let p = p.unwrap();
         if p.stages.iter().any(|stage| stage.translated().stores) {
+            self.graphics_stored = true;
             if batches() == 3 {
                 // Under `VICTORY_INDIRECT_BATCH=3`, declared UAV writes are tracked in
                 // `list.batch_written` and raw-address stores set `b.anywhere = true`,
@@ -5358,6 +5389,7 @@ impl State {
         }
         let needed = !self.quiet;
         self.quiet = true;
+        self.graphics_stored = false;
         #[cfg(feature = "diagnostics")]
         if !needed {
             crate::copystat::add(crate::copystat::C::WaitsQuiet, 1);
@@ -5436,7 +5468,13 @@ impl State {
         } else {
             self.wait_needed(list)
         };
-        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args), wait)?;
+        let (mut table, scratch) = crate::indirect::open_batch(
+            list,
+            (id, &args.buffer),
+            &argument_copies(args),
+            wait,
+            self.graphics_stored,
+        )?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         self.clear_root_bindings(true);
@@ -5835,6 +5873,14 @@ impl State {
         }
         true
     }
+}
+
+/// Whether opaque and alpha `CS_RayMiss` dispatches are skipped when BVH is
+/// off (`VICTORY_RAYMISS_KEEP=1` restores them).
+pub(crate) fn raymiss_left_out() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !*KEEP.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_KEEP").is_some_and(|v| v == "1"))
+        && !crate::pipeline::builder_runs()
 }
 
 /// Before something is recorded into `list` for an indirect execution (a

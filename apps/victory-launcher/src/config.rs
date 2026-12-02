@@ -864,8 +864,9 @@ impl LauncherConfig {
             env.insert("VICTORY_SCREEN_WAIT_MS".into(), "2000".into());
         }
 
-        // User overrides (`KEY=VAL` separated by `;` or newline; prefixes `VICTORY_` if no `_`?)
-        for token in self.extra_env.split([';', '\n', '\r']) {
+        // User overrides (`KEY=VAL` separated by `;`, newline, or `, KEY=VAL` while
+        // preserving commas inside values such as `VICTORY_SKIP_PIPELINES=a,b`).
+        for token in split_extra_env(&self.extra_env) {
             let trimmed = token.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
@@ -888,6 +889,37 @@ impl LauncherConfig {
 
         env
     }
+}
+
+/// Splits `extra_env` into `KEY=VAL` tokens on `;`, `\n`, `\r`, and also on
+/// `,` whenever the next comma-separated segment begins a new `KEY=VAL` pair
+/// (leaving value-internal commas like `0.6,0.25` or `hash1,hash2` intact).
+fn split_extra_env(raw: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    for line in raw.split([';', '\n', '\r']) {
+        let mut start = 0usize;
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b',' {
+                let rest = line[i + 1..].trim_start();
+                let next_seg = rest.split(',').next().unwrap_or("");
+                let starts_kv = next_seg.split_once('=').is_some_and(|(k, _)| {
+                    let k = k.trim();
+                    !k.is_empty()
+                        && k.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                });
+                if starts_kv {
+                    out.push(&line[start..i]);
+                    start = i + 1;
+                }
+            }
+            i += 1;
+        }
+        out.push(&line[start..]);
+    }
+    out
 }
 
 /// Returns `Some(true)` if Windows Hardware-Accelerated GPU Scheduling (HAGS)
@@ -1178,6 +1210,25 @@ mod tests {
             Some("constant:0.7")
         );
         assert_eq!(env.get("VICTORY_CUSTOM").map(String::as_str), Some("42"));
+
+        // Comma-separated `KEY=VAL` entries split cleanly while preserving
+        // commas inside values (`VICTORY_SKIP_PIPELINES=a,b`, `0.6,0.25`).
+        let comma_cfg = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            extra_env: "VICTORY_NARROW_TEX=0, VICTORY_NARROW_WAR=0, VICTORY_SKIP_PIPELINES=aa,bb, VICTORY_AMBIENT_SPECULAR=0.6,0.25".into(),
+            ..LauncherConfig::default()
+        };
+        let comma_env = comma_cfg.build_env(Path::new("."));
+        assert_eq!(comma_env.get("VICTORY_NARROW_TEX").map(String::as_str), Some("0"));
+        assert_eq!(comma_env.get("VICTORY_NARROW_WAR").map(String::as_str), Some("0"));
+        assert_eq!(
+            comma_env.get("VICTORY_SKIP_PIPELINES").map(String::as_str),
+            Some("aa,bb")
+        );
+        assert_eq!(
+            comma_env.get("VICTORY_AMBIENT_SPECULAR").map(String::as_str),
+            Some("0.6,0.25")
+        );
 
         // Default config keeps profile logging, strict per-frame texture rehash,
         // and experimental upload queue off, and enables Package H/I/J CPU/GPU

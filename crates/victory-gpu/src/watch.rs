@@ -226,7 +226,13 @@ impl Notes {
                 if min_taken != 0 && self.max_written[shard].load(std::sync::atomic::Ordering::Acquire) <= min_taken {
                     continue;
                 }
-                all.extend(self.read(shard).written.range(first..last).map(|(&p, &w)| (p, w)));
+                all.extend(
+                    self.read(shard)
+                        .written
+                        .range(first..last)
+                        .filter(|&(_, &w)| min_taken == 0 || w > min_taken)
+                        .map(|(&p, &w)| (p, w)),
+                );
             }
             all.sort_unstable();
             all.into_iter().all(|(p, w)| each(p, w))
@@ -234,10 +240,20 @@ impl Notes {
     }
 
     /// The notes of pages `[first, last)` in page order. A part at a time.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        self.range_since(first, last, 0)
+    }
+
+    /// The notes of pages `[first, last)` in page order, omitting pages with
+    /// `write <= min_taken` when `min_taken != 0` and skipping shards whose
+    /// `max_written <= min_taken` without locking them.
+    fn range_since(&self, first: usize, last: usize, min_taken: u64) -> Vec<(usize, u64)> {
         let mut out = Vec::new();
-        self.each(first, last, |p, w| {
-            out.push((p, w));
+        self.each_since(first, last, min_taken, |p, w| {
+            if min_taken == 0 || w > min_taken {
+                out.push((p, w));
+            }
             true
         });
         out
@@ -323,7 +339,14 @@ impl Held<'_> {
     }
 
     /// The notes of pages `[first, last)` in page order; their parts held.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        self.range_since(first, last, 0)
+    }
+
+    /// The notes of pages `[first, last)` in page order, omitting pages with
+    /// `write <= min_taken` when `min_taken != 0`; their parts held.
+    fn range_since(&self, first: usize, last: usize, min_taken: u64) -> Vec<(usize, u64)> {
         if first >= last {
             return Vec::new();
         }
@@ -333,24 +356,47 @@ impl Held<'_> {
             for piece in a..=b {
                 let from = first.max(piece << SHARD_SHIFT);
                 let to = last.min((piece + 1) << SHARD_SHIFT);
+                let shard = shard_of(from);
+                if min_taken != 0 && self.max_written[shard].load(std::sync::atomic::Ordering::Acquire) <= min_taken {
+                    continue;
+                }
                 let s = self.shard(from);
                 if to - from <= 4 {
                     for p in from..to {
-                        if let Some(&w) = s.written_fast.get(&p) {
+                        if let Some(&w) = s.written_fast.get(&p)
+                            && (min_taken == 0 || w > min_taken)
+                        {
                             out.push((p, w));
                         }
                     }
                 } else {
-                    out.extend(s.written.range(from..to).map(|(&p, &w)| (p, w)));
+                    out.extend(
+                        s.written
+                            .range(from..to)
+                            .filter(|&(_, &w)| min_taken == 0 || w > min_taken)
+                            .map(|(&p, &w)| (p, w)),
+                    );
                 }
             }
             out
         } else {
-            let mut all = if self.write.is_empty() {
-                self.read.iter().flat_map(|s| s.written.range(first..last)).map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
-            } else {
-                self.write.iter().flat_map(|s| s.written.range(first..last)).map(|(&p, &w)| (p, w)).collect::<Vec<_>>()
-            };
+            let mut all = Vec::new();
+            let mut m = self.shards;
+            let mut idx = 0usize;
+            while m != 0 {
+                let shard = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if min_taken == 0 || self.max_written[shard].load(std::sync::atomic::Ordering::Acquire) > min_taken {
+                    let s = if self.write.is_empty() { &*self.read[idx] } else { &*self.write[idx] };
+                    all.extend(
+                        s.written
+                            .range(first..last)
+                            .filter(|&(_, &w)| min_taken == 0 || w > min_taken)
+                            .map(|(&p, &w)| (p, w)),
+                    );
+                }
+                idx += 1;
+            }
             all.sort_unstable();
             all
         }
@@ -392,7 +438,8 @@ fn next_asking() -> u64 {
 pub(crate) struct Tracked {
     start: usize,
     end: usize,
-    seen: Mutex<BTreeMap<usize, u64>>,
+    /// `(per-page seen asking, full_taken watermark after a full-range take)`.
+    seen: Mutex<(BTreeMap<usize, u64>, u64)>,
 }
 
 /// Tracks a runtime GPU-memory range, including physical-page views when
@@ -1258,10 +1305,45 @@ fn prepare_view_pieces(view_ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, 
     (raw, merged)
 }
 
-/// Checks a batch of coalesced view intervals on one thread so `VirtualProtect`
-/// calls never serialize across 12 `victory-wide` workers on the kernel
-/// address-space lock, falling back to constituent sub-intervals if a merged
-/// span straddles non-view memory.
+/// Maximum parallel view-guard buckets spawned in one `ask_once_all` /
+/// `ask_more_all` wave: eliminates single-thread stragglers on 300+ view ranges
+/// while bounding concurrent `VirtualProtect` calls on the kernel VAD lock.
+const MAX_VIEW_BUCKETS: usize = 4;
+
+/// Partitions disjoint coalesced view intervals into up to [`MAX_VIEW_BUCKETS`]
+/// block-balanced disjoint buckets so `guard_view_batch` runs in parallel
+/// alongside `GetWriteWatch` without serializing all view ranges on one thread.
+fn split_view_buckets(merged_views: &[(usize, usize)], spread_on: bool) -> Vec<Vec<(usize, usize)>> {
+    if merged_views.is_empty() {
+        return Vec::new();
+    }
+    if !spread_on || !port_guard() || merged_views.len() < 2 {
+        return vec![merged_views.to_vec()];
+    }
+    let k = merged_views.len().min(MAX_VIEW_BUCKETS);
+    let mut order: Vec<usize> = (0..merged_views.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        let sa = merged_views[a].1 - merged_views[a].0;
+        let sb = merged_views[b].1 - merged_views[b].0;
+        sb.cmp(&sa)
+    });
+    let mut buckets: Vec<Vec<(usize, usize)>> = (0..k).map(|_| Vec::new()).collect();
+    let mut loads = [0usize; MAX_VIEW_BUCKETS];
+    for idx in order {
+        let span = merged_views[idx];
+        let best = (0..k).min_by_key(|&b| loads[b]).unwrap_or(0);
+        buckets[best].push(span);
+        loads[best] += span.1 - span.0;
+    }
+    for bucket in &mut buckets {
+        bucket.sort_unstable();
+    }
+    buckets.retain(|b| !b.is_empty());
+    buckets
+}
+
+/// Checks a bucket of disjoint coalesced view intervals, falling back to
+/// constituent sub-intervals if a merged span straddles non-view memory.
 fn guard_view_batch(
     merged_views: &[(usize, usize)],
     raw_views: &[(usize, usize)],
@@ -1277,8 +1359,14 @@ fn guard_view_batch(
                 written_pages.push(p);
             }
         } else {
-            for &(sub_first, sub_last) in raw_views.iter().filter(|&&(a, b)| a >= v_first && b <= v_last) {
-                if let Some(pages) = guard(sub_first * PAGE, sub_last * PAGE) {
+            let start = raw_views.partition_point(|r| r.0 < v_first);
+            for &(sub_first, sub_last) in &raw_views[start..] {
+                if sub_first >= v_last {
+                    break;
+                }
+                if sub_last <= v_last
+                    && let Some(pages) = guard(sub_first * PAGE, sub_last * PAGE)
+                {
                     asked.push((sub_first, sub_last));
                     for p in pages {
                         written.push((p, WHOLE));
@@ -1508,16 +1596,17 @@ pub(crate) fn ask_more_all(ranges: &[(usize, usize)], view_ranges: &[(usize, usi
         runs.push(i..k);
         i = k;
     }
-    let has_views = !missing_views.is_empty();
-    let total_tasks = runs.len() + usize::from(has_views);
+    let view_buckets = split_view_buckets(&missing_views, spread());
+    let view_tasks = view_buckets.len();
+    let total_tasks = runs.len() + view_tasks;
     let (mut added, mut written, mut kernel_written_pages, mut view_written_pages) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (is_view, a, w, vp) in spread_each(total_tasks, |idx| {
-        if has_views && idx == 0 {
-            let (va, vw, vp) = guard_view_batch(&missing_views, &raw_views);
+        if idx < view_tasks {
+            let (va, vw, vp) = guard_view_batch(&view_buckets[idx], &raw_views);
             (true, va, vw, vp)
         } else {
-            let r = idx - usize::from(has_views);
+            let r = idx - view_tasks;
             let (mut a, mut w) = (Vec::new(), Vec::new());
             ask_run_once(&missing[runs[r].clone()], &mut a, &mut w);
             (false, a, w, Vec::new())
@@ -1589,8 +1678,10 @@ fn ask_once_pieces_all(
 ) {
     let spread_on = spread();
     let max_run = if spread_on { SPREAD_CHUNK } else { AHEAD_MAX };
-    // Merge overlapping/adjacent intervals before optional `SPREAD_CHUNK`
-    // splitting so parallel `GetWriteWatch(RESET)` tasks never touch the same page.
+    // Merge only strictly overlapping intervals (`a < last.1`) before optional
+    // `SPREAD_CHUNK` splitting so parallel `GetWriteWatch(RESET)` tasks never
+    // touch the same page, while keeping adjacent intervals from separate
+    // `VirtualAlloc` reservations splittable by `ask_run_once`.
     let mut split_pieces: Vec<(usize, usize)>;
     let pieces: &[(usize, usize)] = if spread_on && !pieces.is_empty() {
         let mut disjoint: Vec<(usize, usize)> = Vec::with_capacity(pieces.len());
@@ -1599,7 +1690,7 @@ fn ask_once_pieces_all(
                 continue;
             }
             match disjoint.last_mut() {
-                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                Some(last) if a < last.1 => last.1 = last.1.max(b),
                 _ => disjoint.push((a, b)),
             }
         }
@@ -1641,16 +1732,17 @@ fn ask_once_pieces_all(
             span(b).cmp(&span(a))
         });
     }
-    let has_views = !merged_views.is_empty();
-    let total_tasks = runs.len() + usize::from(has_views);
+    let view_buckets = split_view_buckets(merged_views, spread_on);
+    let view_tasks = view_buckets.len();
+    let total_tasks = runs.len() + view_tasks;
     let (mut asked, mut written, mut kernel_written_pages, mut view_written_pages) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (is_view, a, w, vp) in spread_each(total_tasks, |idx| {
-        if has_views && idx == 0 {
-            let (va, vw, vp) = guard_view_batch(merged_views, raw_views);
+        if idx < view_tasks {
+            let (va, vw, vp) = guard_view_batch(&view_buckets[idx], raw_views);
             (true, va, vw, vp)
         } else {
-            let r = idx - usize::from(has_views);
+            let r = idx - view_tasks;
             let (mut a, mut w) = (Vec::new(), Vec::new());
             ask_run_once(&pieces[runs[r].clone()], &mut a, &mut w);
             (false, a, w, Vec::new())
@@ -1962,10 +2054,19 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 /// pages written since tracking began and the asking that last found each
 /// written, with the number of the asking that stands (as [`writes`] gives
 /// it). `None` if the kernel would have to be asked.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+    asked_since(start, end, 0)
+}
+
+/// Like [`asked`], omitting pages whose last write is `<= min_taken` when
+/// `min_taken != 0` and skipping untouched shards lock-free.
+pub(crate) fn asked_since(start: usize, end: usize, min_taken: u64) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)))
+    j.ahead
+        .holds(first, last)
+        .then(|| (j.ahead_asked, j.notes.range_since(first, last, min_taken)))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -1974,6 +2075,18 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_since(start, end, guarded, 0)
+}
+
+/// Like [`writes`], omitting pages whose last write is `<= min_taken` when
+/// `min_taken != 0` so refreshes of large buffers do not allocate, clone, or
+/// sort thousands of historical journal entries that are already copied.
+pub(crate) fn writes_since(
+    start: usize,
+    end: usize,
+    guarded: bool,
+    min_taken: u64,
+) -> Option<(u64, Vec<(usize, u64)>)> {
     if guarded && soft().is_none() {
         materialize(start, end.saturating_sub(start));
     }
@@ -1981,14 +2094,18 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
     // notes are all in: a part at a time will do.)
-    let ahead = |j: &Journal| j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)));
+    let ahead = |j: &Journal| {
+        j.ahead
+            .holds(first, last)
+            .then(|| (j.ahead_asked, j.notes.range_since(first, last, min_taken)))
+    };
     // A fresh number and the notes of the range, its parts held meanwhile
     // (renderer port #7, switch or not: who notes shared takes its number
     // holding the parts it notes in).
     let fresh = || {
         let j = journal();
         let held = j.notes.hold(shards_of(first, last), false);
-        (next_asking(), held.range(first, last))
+        (next_asking(), held.range_since(first, last, min_taken))
     };
     if let Some(known) = ahead(&journal()) {
         return Some(known);
@@ -2068,14 +2185,14 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             held.note(page, parts, now);
         }
         port7_count(P7_SHARED_NOTES, 1);
-        (now, held.range(first, last))
+        (now, held.range_since(first, last, min_taken))
     } else {
         let mut j = journal_mut();
         let now = next_asking();
         for &(page, parts) in &pages {
             j.notes.note(page, parts, now);
         }
-        (now, j.notes.range(first, last))
+        (now, j.notes.range_since(first, last, min_taken))
     };
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
@@ -2156,14 +2273,18 @@ impl Tracked {
         if from >= to {
             return Vec::new();
         }
-        let Some((_, pages)) = writes(from, to, true) else {
+        let min_taken = self.seen.lock().unwrap_or_else(|e| e.into_inner()).1;
+        let Some((now, pages)) = writes_since(from, to, true, min_taken) else {
             return Vec::new();
         };
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let full = from == self.start && to == self.end;
+        let mut state = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let (seen, full_taken) = &mut *state;
+        let floor = *full_taken;
         let mut new: Vec<(usize, u64)> = Vec::new();
         for (page, write) in pages {
-            let last = seen.get(&page).copied();
-            if last.is_some_and(|last| last >= write) || (page * PAGE).max(from) >= ((page + 1) * PAGE).min(to) {
+            let last = seen.get(&page).copied().unwrap_or(floor);
+            if last >= write || (page * PAGE).max(from) >= ((page + 1) * PAGE).min(to) {
                 continue;
             }
             // Keep partial pages dirty: the caller has not taken the rest.
@@ -2172,7 +2293,18 @@ impl Tracked {
             {
                 seen.insert(page, write);
             }
-            new.push((page, last.unwrap_or(0)));
+            new.push((page, last));
+        }
+        if full {
+            *full_taken = (*full_taken).max(now);
+            if seen.len() > 256 {
+                let cutoff = *full_taken;
+                seen.retain(|_, &mut w| w > cutoff);
+            }
+        }
+        drop(state);
+        if new.is_empty() {
+            return Vec::new();
         }
         // Of a page taken before, the parts written since, where they are
         // known (`VICTORY_TAKE_PARTS=0`: the page).
@@ -2483,6 +2615,12 @@ static VIEWS: Bits = Bits::new();
 /// need not be asked ([`VIEWS`]).
 fn known_views(first: usize, last: usize) -> bool {
     port_guard() && light() && VIEWS.any(first, last)
+}
+
+/// Whether every block in `[start, end)` is already known as guarded view
+/// memory ([`VIEWS`]), even while blocks are resting or absent.
+pub(crate) fn known_views_all(start: usize, end: usize) -> bool {
+    port_guard() && light() && VIEWS.all(start / BLOCK, end.div_ceil(BLOCK))
 }
 
 /// A bit per block of the address space, in pieces made when first needed
@@ -8379,6 +8517,147 @@ mod rearm_tests {
             UnmapViewOfFile(view);
             CloseHandle(section);
             assert_ne!(VirtualFree(kmem, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn writes_since_filters_stale_history_and_reports_fresh_writes() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        // SAFETY: write-watched 4-page allocation owned by this test.
+        let mem = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!mem.is_null());
+        let base = mem as usize;
+        // Touch pages 0 and 2 initially.
+        // SAFETY: inside the test allocation.
+        unsafe {
+            (base as *mut u32).write_volatile(1);
+            ((base + 2 * PAGE) as *mut u32).write_volatile(2);
+        }
+        let (now1, w1) = super::writes_since(base, base + 4 * PAGE, false, 0).expect("write-watched");
+        assert!(w1.iter().any(|&(p, _)| p == base / PAGE));
+        assert!(w1.iter().any(|&(p, _)| p == (base + 2 * PAGE) / PAGE));
+
+        // With `min_taken = now1` and no new writes, `writes_since` returns empty (direct & ask_once).
+        let (now2, w2) = super::writes_since(base, base + 4 * PAGE, false, now1).expect("clean direct");
+        assert!(now2 > now1);
+        assert!(w2.is_empty(), "historical writes <= min_taken must be filtered out: {w2:?}");
+
+        // Touch only page 3 and query via `ask_once_all` + `writes_since(..., now2)`.
+        // SAFETY: inside the test allocation.
+        unsafe {
+            ((base + 3 * PAGE) as *mut u32).write_volatile(3);
+        }
+        super::ask_once_all(&[(base, base + 4 * PAGE)], &[]);
+        let (now3, w3) = super::writes_since(base, base + 4 * PAGE, false, now2).expect("ahead filtered");
+        assert!(now3 > now2);
+        assert_eq!(w3.len(), 1, "only page 3 was written after now2: {w3:?}");
+        assert_eq!(w3[0].0, (base + 3 * PAGE) / PAGE);
+        assert!(w3[0].1 > now2);
+        let (_, w_asked) = super::asked_since(base, base + 4 * PAGE, now2).expect("asked_since");
+        assert_eq!(w_asked, w3);
+        super::ask_once_end();
+
+        // SAFETY: release test allocation.
+        unsafe {
+            assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn split_view_buckets_balances_disjoint_view_intervals() {
+        let prev_port = PORT_GUARD_IN_TEST.replace(true);
+        let merged = vec![
+            (10, 12),
+            (20, 120),
+            (130, 140),
+            (150, 200),
+            (210, 230),
+            (250, 265),
+            (280, 285),
+        ];
+        let buckets = super::split_view_buckets(&merged, true);
+        PORT_GUARD_IN_TEST.set(prev_port);
+        assert_eq!(buckets.len(), super::MAX_VIEW_BUCKETS);
+        let mut flat: Vec<(usize, usize)> = Vec::new();
+        for bucket in &buckets {
+            assert!(bucket.windows(2).all(|w| w[0].1 < w[1].0), "bucket must be sorted and disjoint");
+            flat.extend_from_slice(bucket);
+        }
+        flat.sort_unstable();
+        assert_eq!(flat, merged);
+    }
+
+    #[test]
+    fn tracked_take_uses_full_taken_watermark_and_preserves_partial_takes() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        // SAFETY: 4-page write-watched allocation owned by this test.
+        let mem = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!mem.is_null());
+        let base = mem as usize;
+        // Clear any stale notes left by an earlier test at a reused address.
+        super::title_memory_freed(base, 4 * PAGE);
+        // Write page 0 before tracking starts so initial full take sees it.
+        // SAFETY: inside test allocation.
+        unsafe { (base as *mut u32).write_volatile(0x11) };
+        let tracked = super::track(base, 4 * PAGE, false).expect("trackable");
+
+        // Initial full take sees page 0 (and any prior reused-address notes) and advances `full_taken`.
+        let r1 = tracked.take(base, base + 4 * PAGE);
+        assert!(
+            r1.iter().any(|&(a, b)| a <= base && b >= base + PAGE),
+            "initial full take must include page 0: {r1:?}"
+        );
+
+        // Second full take with no writes returns empty via `writes_since(full_taken)`.
+        let r2 = tracked.take(base, base + 4 * PAGE);
+        assert!(r2.is_empty(), "clean full take must be empty: {r2:?}");
+
+        // Write only 4 KiB offset in page 2; full take reports just that 4 KiB part.
+        // SAFETY: inside test allocation.
+        unsafe { ((base + 2 * PAGE + super::KERNEL_PAGE) as *mut u32).write_volatile(0x22) };
+        let r3 = tracked.take(base, base + 4 * PAGE);
+        assert_eq!(
+            r3,
+            vec![(base + 2 * PAGE + super::KERNEL_PAGE, base + 2 * PAGE + 2 * super::KERNEL_PAGE)]
+        );
+        assert!(tracked.take(base, base + 4 * PAGE).is_empty());
+
+        // Partial sub-range take across half of page 3 keeps page 3 dirty for the other half.
+        // SAFETY: inside test allocation.
+        unsafe {
+            ((base + 3 * PAGE) as *mut u32).write_volatile(0x33);
+            ((base + 3 * PAGE + 8 * super::KERNEL_PAGE) as *mut u32).write_volatile(0x44);
+        }
+        let half = base + 3 * PAGE + 8 * super::KERNEL_PAGE;
+        let r4a = tracked.take(base + 3 * PAGE, half);
+        assert!(!r4a.is_empty());
+        let r4b = tracked.take(half, base + 4 * PAGE);
+        assert!(!r4b.is_empty(), "second half of partial page must still be reported");
+
+        super::title_memory_freed(base, 4 * PAGE);
+        // SAFETY: release test allocation.
+        unsafe {
+            assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
         }
     }
 }

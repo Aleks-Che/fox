@@ -1493,6 +1493,18 @@ mod batch_ping_pong_tests {
 }
 
 /// A host command list and its allocator, always used together.
+/// Result of attempting to narrow an Enhanced `D3D12_TEXTURE_BARRIER` onto
+/// `HostList`'s legacy per-texture state tracker.
+pub(crate) enum BarrierTexTransition {
+    /// Texture was tracked in a state matching `AccessBefore` (`before != after`)
+    /// and updated to `after`.
+    Transition(&'static ID3D12Resource, u32, u32),
+    /// Texture was already tracked in `state == after`.
+    Same(&'static ID3D12Resource, u32),
+    /// Cannot safely narrow (untracked, mismatched state, aliased, depth twin, or partial mip).
+    Fallback,
+}
+
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
@@ -7971,17 +7983,21 @@ impl Host {
                 let mut k = Vec::new();
                 let mut v = Vec::new();
                 for r in &all_fronts[0].refreshes {
-                    if r.4 {
-                        k.push((r.2, r.3));
-                    } else if r.1.is_guarded() {
+                    if r.1.is_guarded() {
                         v.push((r.2, r.3));
+                    } else if r.4 {
+                        k.push((r.2, r.3));
                     }
                 }
                 (k, v)
             } else {
                 (Vec::new(), Vec::new())
             };
-            let (ranges, view_ranges, pending) = extract_ask_and_pending(&all_fronts, behind);
+            let (mut ranges, mut view_ranges, pending) = if early_ask.is_some() {
+                (Vec::new(), Vec::new(), if behind { extract_pending(&all_fronts) } else { Vec::new() })
+            } else {
+                extract_ask_and_pending(&all_fronts, behind)
+            };
             SPLIT[8].fetch_add(split.so_far() + early_scan_ns, Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             if let Some(first) = early_ask.take() {
@@ -8006,6 +8022,9 @@ impl Host {
             }
             let stale = if behind { filter_stale_under_flights(pending) } else { Vec::new() };
             if !stale.is_empty() {
+                if ranges.is_empty() && view_ranges.is_empty() {
+                    (ranges, view_ranges, _) = extract_ask_and_pending(&all_fronts, false);
+                }
                 let settling = std::time::Instant::now();
                 self.settle_stale(&mut submitted, runs, stale, &ranges, &view_ranges);
                 settled += settling.elapsed();
@@ -9265,6 +9284,64 @@ impl HostList {
         }
     }
 
+    /// Narrows an Enhanced `D3D12_TEXTURE_BARRIER` onto this list's per-texture
+    /// legacy state tracker when safe (already tracked in a state matching
+    /// `expected_before`, non-aliased, non-twin, whole-resource or single
+    /// colour subresource). Returns [`BarrierTexTransition::Fallback`] whenever
+    /// a `D3D12_GLOBAL_BARRIER` is required for safety — never hoists to the
+    /// list prelude so earlier bindless accesses in this list stay ordered.
+    pub(crate) fn try_transition_for_barrier(
+        &self,
+        resource: crate::object::This,
+        expected_before: u32,
+        wanted_after: u32,
+        whole_subresource: bool,
+    ) -> BarrierTexTransition {
+        if expected_before == 0
+            || wanted_after == 0
+            || crate::resource::alias_of(resource).is_some()
+            || crate::resource::twin_resource(resource).is_some()
+        {
+            return BarrierTexTransition::Fallback;
+        }
+        let Some(copy) = crate::resource::made_copy(resource) else {
+            return BarrierTexTransition::Fallback;
+        };
+        if !whole_subresource && !copy.single_subresource() {
+            return BarrierTexTransition::Fallback;
+        }
+        let legal_before = legal_for(copy.flags(), expected_before);
+        let legal_after = legal_for(copy.flags(), wanted_after);
+        if legal_before == 0 || legal_after == 0 {
+            return BarrierTexTransition::Fallback;
+        }
+        // SAFETY: as in `HostList::transition`; the list's `states` map holds `copy` alive.
+        let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+            std::collections::hash_map::Entry::Occupied(mut o) => {
+                let tracked = o.get().1;
+                if tracked == legal_after {
+                    return BarrierTexTransition::Same(texture, tracked);
+                }
+                // Only narrow onto a legacy per-texture transition when our
+                // tracked state agrees with the title's `AccessBefore` (proving
+                // no untracked bindless state divergence occurred in between).
+                // Allow combined `DEPTH_READ | SRV` (0xE0) to match either read bit.
+                let matches_before = tracked == legal_before
+                    || (tracked == (0x20 | 0x40 | 0x80)
+                        && (legal_before == (0x40 | 0x80) || legal_before == 0x20));
+                if !matches_before {
+                    return BarrierTexTransition::Fallback;
+                }
+                o.get_mut().1 = legal_after;
+                self.changed_something();
+                BarrierTexTransition::Transition(texture, tracked, legal_after)
+            }
+            std::collections::hash_map::Entry::Vacant(_) => BarrierTexTransition::Fallback,
+        }
+    }
+
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
@@ -9847,6 +9924,15 @@ impl HostList {
 
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
+        self.rotate_pipeline_meter(name);
+        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        if !pipelines.contains(name) {
+            pipelines.insert(name.to_owned());
+        }
+    }
+
+    #[inline]
+    fn rotate_pipeline_meter(&self, name: &str) {
         if crate::cardmeter::pipelines() {
             crate::cardmeter::end(
                 &self.list,
@@ -9854,10 +9940,6 @@ impl HostList {
             );
             self.pipeline_meter
                 .store(crate::cardmeter::begin_named(&self.list, name).raw(), Ordering::Relaxed);
-        }
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
         }
     }
 
@@ -9868,6 +9950,8 @@ impl HostList {
         {
             let mut deferred = self.deferred();
             if !deferred.bound.insert(pso.as_raw() as usize) {
+                drop(deferred);
+                self.rotate_pipeline_meter(name);
                 return;
             }
             deferred.kept.push(pso.clone().into());
@@ -10340,12 +10424,13 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        self.budget_with_resource().map(|(gpu, _)| gpu)
+        self.budget_with_resource().map(|(gpu, _, _)| gpu)
     }
 
-    /// [`HostList::budget`] together with its backing host resource (for
-    /// narrowed per-resource UAV barriers before batched indirect clamps).
-    pub(crate) fn budget_with_resource(&self) -> Option<(u64, ID3D12Resource)> {
+    /// [`HostList::budget`] together with its backing host resource and whether
+    /// it was freshly zeroed on this call (so the first clamp needs no extra
+    /// budget UAV barrier).
+    pub(crate) fn budget_with_resource(&self) -> Option<(u64, ID3D12Resource, bool)> {
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
@@ -10355,7 +10440,8 @@ impl HostList {
             .as_ref()?;
         let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
         let mut deferred = self.deferred();
-        if !deferred.budget_zeroed {
+        let freshly_zeroed = !deferred.budget_zeroed;
+        if freshly_zeroed {
             deferred.budget_zeroed = true;
             let at = *data;
             // SAFETY: the list's own mapped words, written before it runs.
@@ -10384,7 +10470,7 @@ impl HostList {
         }
         let res = card.unwrap_or(buffer);
         // SAFETY: a live buffer.
-        Some((unsafe { res.GetGPUVirtualAddress() }, res.clone()))
+        Some((unsafe { res.GetGPUVirtualAddress() }, res.clone(), freshly_zeroed))
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
@@ -10412,6 +10498,36 @@ impl HostList {
             Dest: at + offset,
             Value: 0,
         });
+        if place::enhanced_batch_barriers()
+            && let Some(list7) = self.list7.as_ref()
+        {
+            // Under Enhanced Barriers the buffer stays in COMMON: WriteBufferImmediate
+            // promotes implicitly from COMMON to COPY_DEST, then a single Enhanced
+            // buffer barrier orders COPY_DEST -> COMPUTE UAV with no legacy state tracking.
+            let mut post = [D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                pResource: std::mem::ManuallyDrop::new(Some(card.clone())),
+                Offset: 0,
+                Size: u64::MAX,
+            }];
+            let group = [D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: post.as_ptr(),
+                },
+            }];
+            // SAFETY: an open list and live buffer owned by this list.
+            unsafe {
+                list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+                list7.Barrier(&group);
+                std::mem::ManuallyDrop::drop(&mut post[0].pResource);
+            }
+            return;
+        }
         // SAFETY: an open list; the buffer is the list's own and in the
         // common state at the start of every recording.
         unsafe {
@@ -10441,6 +10557,33 @@ impl HostList {
         else {
             return;
         };
+        if place::enhanced_batch_barriers()
+            && let Some(list7) = self.list7.as_ref()
+        {
+            let mut pre = [D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                pResource: std::mem::ManuallyDrop::new(Some(card.clone())),
+                Offset: 0,
+                Size: u64::MAX,
+            }];
+            let group = [D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: pre.as_ptr(),
+                },
+            }];
+            // SAFETY: an open list; both buffers are the list's own.
+            unsafe {
+                list7.Barrier(&group);
+                std::mem::ManuallyDrop::drop(&mut pre[0].pResource);
+                self.list.CopyBufferRegion(mapped, 4, card, 4, 16);
+            }
+            return;
+        }
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
         unsafe {
@@ -10512,7 +10655,7 @@ impl HostList {
     fn batches_common(&self) {
         let mut args = self.batch_args.lock().unwrap_or_else(|e| e.into_inner());
         let used = batch_buffers_used(std::mem::take(&mut args.1));
-        if close_lean() >= 2 {
+        if close_lean() >= 2 || (place::enhanced_batch_barriers() && self.list7.is_some()) {
             return;
         }
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
@@ -10539,6 +10682,9 @@ impl HostList {
                 return;
             }
             deferred.indirect_readable = 0;
+        }
+        if place::enhanced_batch_barriers() && self.list7.is_some() {
+            return;
         }
         let barrier = transition(
             scratch,
@@ -11352,11 +11498,11 @@ fn extract_ask_and_pending(
     let mut pending_places: ByCopy<usize> = ByCopy::default();
     for front in fronts {
         for &(key, ref shadow, from, to, asked_ahead) in &front.refreshes {
-            if asked_ahead {
-                let span = spans.entry(key).or_insert((from, to));
-                *span = (span.0.min(from), span.1.max(to));
-            } else if shadow.is_guarded() {
+            if shadow.is_guarded() {
                 let span = view_spans.entry(key).or_insert((from, to));
+                *span = (span.0.min(from), span.1.max(to));
+            } else if asked_ahead {
+                let span = spans.entry(key).or_insert((from, to));
                 *span = (span.0.min(from), span.1.max(to));
             }
             if behind && shadow.writes_pending() {
@@ -11375,6 +11521,33 @@ fn extract_ask_and_pending(
         }
     }
     (spans.into_values().collect(), view_spans.into_values().collect(), pending)
+}
+
+/// Extracts only in-flight `pending` shadow spans from pre-scanned [`ListFront`]s
+/// when `early_ask` already gathered kernel and view spans.
+fn extract_pending(
+    fronts: &[std::sync::Arc<ListFront>],
+) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    let mut pending: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+    let mut pending_places: ByCopy<usize> = ByCopy::default();
+    for front in fronts {
+        for &(key, ref shadow, from, to, _) in &front.refreshes {
+            if shadow.writes_pending() {
+                match pending_places.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        let s = &mut pending[*e.get()];
+                        (s.1, s.2) = (s.1.min(from), s.2.max(to));
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        let idx = pending.len();
+                        e.insert(idx);
+                        pending.push((shadow.clone(), from, to));
+                    }
+                }
+            }
+        }
+    }
+    pending
 }
 
 /// Merges pre-scanned [`ListFront::gpu_writes`] into the exact same [`Declared`]
@@ -12184,8 +12357,12 @@ impl Batch {
             let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                // A number to a free thread, not a job to each copy.
-                let refreshes = std::mem::take(&mut self.refreshes);
+                // A number to a free thread, not a job to each copy; largest spans
+                // start first so big heap copies never create tail stragglers.
+                let mut refreshes = std::mem::take(&mut self.refreshes);
+                if refreshes.len() >= 8 {
+                    refreshes.sort_unstable_by(|a, b| (b.2 - b.1).cmp(&(a.2 - a.1)));
+                }
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
                     Self::update(shadow, *from, *to);

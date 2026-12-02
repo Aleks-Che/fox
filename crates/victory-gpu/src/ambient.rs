@@ -662,10 +662,21 @@ fn pass() -> Option<&'static Pass> {
     .as_ref()
 }
 
-fn uav_barrier(list: &ID3D12GraphicsCommandList) {
-    let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
-    // SAFETY: an open list; the barrier names no resource.
-    unsafe { list.ResourceBarrier(&[barrier]) };
+fn uav_barrier_for(list: &ID3D12GraphicsCommandList, resource: Option<&ID3D12Resource>) {
+    let mut barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(resource.cloned()),
+            }),
+        },
+    };
+    // SAFETY: an open list; resource (if any) stays live across the call and is dropped right after.
+    unsafe {
+        list.ResourceBarrier(std::slice::from_ref(&barrier));
+        std::mem::ManuallyDrop::drop(&mut (*barrier.Anonymous.UAV).pResource);
+    }
 }
 
 /// Whether the light of a frame has been kept: the estimate has something
@@ -676,6 +687,8 @@ static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 pub(crate) struct Views {
     /// The image the title's program just wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// Host resource backing `image` (for per-resource UAV barriers).
+    pub(crate) resource: Option<ID3D12Resource>,
     /// The scene's depth, for [`Role::Resolve`] and [`Role::Miss`].
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// The size of the image, and how many slices it has.
@@ -791,7 +804,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         (_, Set::Constant(level), _) => (0.0, level),
     };
     let kept = KEPT.load(Ordering::Relaxed);
-    if role == Role::Radiance && constant > 0.0 {
+    if role == Role::Radiance
+        && (constant > 0.0 || (matches!(set(), Set::Constant(_)) && crate::draw::raymiss_left_out()))
+    {
         return false;
     }
     if role == Role::March || role == Role::Air && air() == 0.0 {
@@ -833,7 +848,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
     unsafe {
-        uav_barrier(l);
+        uav_barrier_for(l, views.resource.as_ref());
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
         // Only the resolve and miss roles read depth. The radiance and air
@@ -845,32 +860,50 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        let run = |pso: &ID3D12PipelineState, x, y, z| {
+        let run = |pso: &ID3D12PipelineState, x, y, z, out_res: Option<&ID3D12Resource>| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
-            uav_barrier(l);
+            uav_barrier_for(l, out_res);
         };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
-                run(&pass.mean, 1, 1, 1);
+                run(&pass.keep, 8, 9, 1, Some(&pass.cells));
+                run(&pass.mean, 1, 1, 1, Some(&pass.cells));
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air => run(
+                &pass.air,
+                views.size[0].div_ceil(8),
+                views.size[1].div_ceil(8),
+                views.slices.div_ceil(2),
+                views.resource.as_ref(),
+            ),
             Role::March => {}
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run(&pass.place, 8, 9, 1, Some(&pass.cells));
+                    run(&pass.gather, 20, 45, 1, Some(&pass.points));
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run(
+                    &pass.raise,
+                    views.size[0].div_ceil(8),
+                    views.size[1].div_ceil(8),
+                    1,
+                    views.resource.as_ref(),
+                );
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
-                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run(&pass.place, 8, 9, 1, Some(&pass.cells));
+                run(&pass.gather, 20, 45, 1, Some(&pass.points));
+                run(
+                    &pass.reflect,
+                    views.size[0].div_ceil(8),
+                    views.size[1].div_ceil(8),
+                    1,
+                    views.resource.as_ref(),
+                );
             }
         }
     }
@@ -927,7 +960,7 @@ pub(crate) fn clear_march(list: &HostList, image: This) -> bool {
     words[10] = march().to_bits();
     let l = &list.list;
     // (The title's gathers before it wrote the image through other views.)
-    uav_barrier(l);
+    uav_barrier_for(l, Some(&copy.texture));
     // SAFETY: the list's texture state holds this exact copy and its immutable heap until reset.
     unsafe {
         let gpu = views.GetGPUDescriptorHandleForHeapStart();
@@ -940,7 +973,7 @@ pub(crate) fn clear_march(list: &HostList, image: This) -> bool {
         l.SetPipelineState(clamp);
         l.Dispatch((d.Width as u32).div_ceil(8), d.Height.div_ceil(8), 1);
     }
-    uav_barrier(l);
+    uav_barrier_for(l, Some(&copy.texture));
     list.settle(&copy, READ);
     #[cfg(feature = "diagnostics")]
     {

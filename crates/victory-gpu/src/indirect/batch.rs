@@ -313,35 +313,113 @@ impl WriteLog {
 /// Records the pass over the table at `jobs` (a host address) into `dst`,
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes) if `wait`, before
-/// what reads the clamped records. When `narrow_uavs` is `Some` and non-empty,
-/// emits per-resource UAV barriers on those exact buffers instead of a global
-/// `UAV(NULL)` barrier.
+/// what reads the clamped records. When `list7` and `narrow_sources` are
+/// both `Some`, uses Enhanced `D3D12_BUFFER_BARRIER`s scoped strictly to
+/// `COMPUTE_SHADING` (or `ALL_SHADING` if graphics stored) and avoids legacy
+/// `INDIRECT_ARGUMENT -> UNORDERED_ACCESS` drains on `dst` because each batch
+/// writes a disjoint 16 KiB slot.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
+    list7: Option<&ID3D12GraphicsCommandList7>,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     sources: [u64; SOURCES],
     jobs: u64,
     wait: bool,
-    narrow_uavs: Option<&[&ID3D12Resource]>,
+    narrow_sources: Option<&[&ID3D12Resource]>,
+    budget_res: Option<&ID3D12Resource>,
+    graphics_stored: bool,
 ) {
-    let after = transition(
-        dst,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-    );
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
+        if let (Some(l7), Some(srcs)) = (list7, narrow_sources) {
+            if wait && (!srcs.is_empty() || budget_res.is_some()) {
+                let sync_before = if graphics_stored {
+                    D3D12_BARRIER_SYNC_ALL_SHADING
+                } else {
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING
+                };
+                let mut barriers: Vec<D3D12_BUFFER_BARRIER> =
+                    Vec::with_capacity(srcs.len() + usize::from(budget_res.is_some()));
+                for &res in srcs {
+                    barriers.push(D3D12_BUFFER_BARRIER {
+                        SyncBefore: sync_before,
+                        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                        pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                        Offset: 0,
+                        Size: u64::MAX,
+                    });
+                }
+                if let Some(bres) = budget_res {
+                    barriers.push(D3D12_BUFFER_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                        pResource: std::mem::ManuallyDrop::new(Some(bres.clone())),
+                        Offset: 0,
+                        Size: u64::MAX,
+                    });
+                }
+                let group = [D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: barriers.len() as u32,
+                    Anonymous: D3D12_BARRIER_GROUP_0 {
+                        pBufferBarriers: barriers.as_ptr(),
+                    },
+                }];
+                l7.Barrier(&group);
+                for b in &mut barriers {
+                    std::mem::ManuallyDrop::drop(&mut b.pResource);
+                }
+            }
+            l.SetComputeRootSignature(&c.root);
+            l.SetPipelineState(&c.pso);
+            for (i, source) in sources.into_iter().enumerate() {
+                l.SetComputeRootShaderResourceView(i as u32, source);
+            }
+            l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
+            l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
+            l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
+            l.Dispatch(JOBS.div_ceil(64), 1, 1);
+            let mut post = [D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+                Offset: 0,
+                Size: u64::MAX,
+            }];
+            let group = [D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: post.as_ptr(),
+                },
+            }];
+            l7.Barrier(&group);
+            std::mem::ManuallyDrop::drop(&mut post[0].pResource);
+            return;
+        }
+        let after = transition(
+            dst,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        );
         let moved = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if wait {
-            if let Some(uavs) = narrow_uavs
-                && !uavs.is_empty()
+            if let Some(srcs) = narrow_sources
+                && (!srcs.is_empty() || budget_res.is_some())
             {
-                let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(uavs.len() + 1);
-                for &res in uavs {
+                let mut barriers: Vec<D3D12_RESOURCE_BARRIER> =
+                    Vec::with_capacity(srcs.len() + usize::from(budget_res.is_some()) + 1);
+                for &res in srcs.iter().chain(budget_res.iter()) {
                     barriers.push(D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -352,9 +430,10 @@ pub(super) fn record(
                         },
                     });
                 }
+                let uav_count = barriers.len();
                 barriers.push(moved);
                 l.ResourceBarrier(&barriers);
-                for b in &mut barriers[..uavs.len()] {
+                for b in &mut barriers[..uav_count] {
                     std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
                 }
             } else {
