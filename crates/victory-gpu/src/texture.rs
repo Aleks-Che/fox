@@ -668,13 +668,18 @@ pub(crate) fn let_go_idle() {
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+static HOST_WRITTEN: std::sync::RwLock<
+    Option<std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>>,
+> = std::sync::RwLock::new(None);
+static HOST_WRITTEN_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
     let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
+        let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
+        let inserted = set.get_or_insert_with(Default::default).insert(resource as usize);
+        HOST_WRITTEN_ANY.store(true, std::sync::atomic::Ordering::Release);
+        inserted
     };
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
@@ -737,8 +742,11 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
+    if !HOST_WRITTEN_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
     HOST_WRITTEN
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|set| set.contains(&resource))
@@ -750,9 +758,12 @@ pub(crate) fn forget(resource: usize) {
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(set) = set.as_mut() {
-        set.remove(&resource);
+    if HOST_WRITTEN_ANY.load(std::sync::atomic::Ordering::Acquire) {
+        let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = set.as_mut() {
+            set.remove(&resource);
+            HOST_WRITTEN_ANY.store(!set.is_empty(), std::sync::atomic::Ordering::Release);
+        }
     }
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
@@ -965,14 +976,9 @@ pub(crate) struct Digest(u128);
 /// texture the title placed there may be no memory of the larger ones, and
 /// what lies there is another texture's. (After victory-amd 4436f8f1.)
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
-    let host_written = HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&(resource as usize)));
     // shortcut: a texture the host copied into keeps the host's contents
     // even if the title later writes its memory too.
-    if host_written {
+    if host_wrote(resource as usize) {
         return;
     }
     let Some(copy) = crate::resource::host_copy(resource) else {

@@ -638,13 +638,19 @@ impl LauncherConfig {
         env.insert("VICTORY_QUEUE_MARKS".into(), "1".into());
         env.insert("VICTORY_QUEUE_HOST_TEXTURES".into(), "0".into());
         env.insert("VICTORY_TABLED_REREAD".into(), "1".into());
-        // 2 ms baseline doubles to 4 ms normally (6 ms in city catch-up bursts)
-        // on >12 GiB VRAM GPUs (`texspk_cap_ms`), preventing 8-12 ms render-thread
-        // stalls while streaming textures smoothly in dense city zones.
-        env.insert("VICTORY_TEXSPK_PASS_MS".into(), "2".into());
-        // Heavy city frames submit 210-268 lists per frame; 512 keeps 2 frames in
-        // flight without hitting `"256 lists in the air"` blocking settles.
-        env.insert("VICTORY_LATE_WAIT_LISTS".into(), "512".into());
+        // 1 ms baseline doubles to 2 ms normally (3 ms in catch-up bursts) on
+        // >12 GiB VRAM GPUs (`texspk_cap_ms`). With `copy.grown` mip-upgrades
+        // handled asynchronously on `uploads ahead` COPY workers, 2 ms enqueues
+        // streaming textures quickly without blocking `victory-thin` for 7-8 ms.
+        env.insert("VICTORY_TEXSPK_PASS_MS".into(), "1".into());
+        // Heavy city frames submit 210-268 lists per frame (`VICTORY_LATE_WAIT_LISTS=768`,
+        // `VICTORY_SUBMIT_DEPTH=128`). `VICTORY_SUBMIT_FRAMES=1` guarantees zero
+        // overflow of NVIDIA's 262,144 dynamic descriptor slots (zero dropped draws
+        // at 12k draws/frame), while `VICTORY_LATE_FENCE_WAIT=1` keeps `victory-submit`
+        // and the GPU continuously overlapped across cross-queue fence waits.
+        env.insert("VICTORY_LATE_WAIT_LISTS".into(), "768".into());
+        env.insert("VICTORY_SUBMIT_FRAMES".into(), "1".into());
+        env.insert("VICTORY_SUBMIT_DEPTH".into(), "128".into());
         if self.skip_defrag_haze {
             env.insert(
                 "VICTORY_SKIP_PIPELINES".into(),
@@ -703,6 +709,9 @@ impl LauncherConfig {
         // - Resizable BAR direct VRAM heap (`D3D12_HEAP_TYPE_GPU_UPLOAD`) for WC buffers >= 1 MiB
         // - early overlapped GetWriteWatch (`victory-ask`) + pipelined dual-thread submit (`victory-send` + off-line slots)
         env.insert("VICTORY_RT_SKIP_DEAD".into(), "1".into());
+        // Skip dead ScreenProbes/FinalGather passes when Full RT is off and
+        // `VICTORY_AMBIENT=constant:*` unconditionally overwrites diffuse GI.
+        env.insert("VICTORY_RT_SKIP_SCREEN_PROBES".into(), "1".into());
         env.insert("VICTORY_CLOSE_LEAN".into(), "2".into());
         env.insert("VICTORY_ASK_FIRST".into(), "1".into());
         env.insert("VICTORY_SPLIT_SEND".into(), "1".into());
@@ -756,7 +765,7 @@ impl LauncherConfig {
         if self.all_mips {
             env.insert("VICTORY_LEVELS_ON_DEMAND".into(), "0".into());
             env.insert("VICTORY_RIPE_BLOCKS".into(), "0".into());
-            env.insert("VICTORY_TEXTURE_CATCHUP".into(), "0".into());
+            env.insert("VICTORY_TEXTURE_CATCHUP".into(), "1".into());
             env.insert("VICTORY_TEXTURE_STAGE_MS".into(), "16".into());
         } else {
             env.insert("VICTORY_LEVELS_ON_DEMAND".into(), "1".into());
@@ -1264,8 +1273,11 @@ mod tests {
             Some("0")
         );
         assert_eq!(def_env.get("VICTORY_TABLED_REREAD").map(String::as_str), Some("1"));
-        assert_eq!(def_env.get("VICTORY_TEXSPK_PASS_MS").map(String::as_str), Some("2"));
-        assert_eq!(def_env.get("VICTORY_LATE_WAIT_LISTS").map(String::as_str), Some("512"));
+        assert_eq!(def_env.get("VICTORY_TEXSPK_PASS_MS").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_TEXTURE_CATCHUP").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_LATE_WAIT_LISTS").map(String::as_str), Some("768"));
+        assert_eq!(def_env.get("VICTORY_SUBMIT_FRAMES").map(String::as_str), Some("1"));
+        assert_eq!(def_env.get("VICTORY_SUBMIT_DEPTH").map(String::as_str), Some("128"));
         assert_eq!(
             def_env.get("VICTORY_SKIP_PIPELINES").map(String::as_str),
             Some("02384a60fda6f2d0,731a39171b568298")
@@ -1299,6 +1311,10 @@ mod tests {
             Some("1")
         );
         assert_eq!(def_env.get("VICTORY_RT_SKIP_DEAD").map(String::as_str), Some("1"));
+        assert_eq!(
+            def_env.get("VICTORY_RT_SKIP_SCREEN_PROBES").map(String::as_str),
+            Some("1")
+        );
         assert_eq!(def_env.get("VICTORY_CLOSE_LEAN").map(String::as_str), Some("2"));
         assert_eq!(def_env.get("VICTORY_ASK_FIRST").map(String::as_str), Some("1"));
         assert_eq!(def_env.get("VICTORY_SPLIT_SEND").map(String::as_str), Some("1"));

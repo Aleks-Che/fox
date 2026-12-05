@@ -275,6 +275,11 @@ pub(super) struct Placed {
 }
 
 impl Placed {
+    #[cfg(test)]
+    pub(super) fn for_test(dst: usize, src: usize, len: usize, shadow: std::sync::Arc<Shadow>, from: Option<usize>) -> Self {
+        Self { dst, src, len, shadow, from }
+    }
+
     /// Whether the card copies the bytes the CPU takes out of the source at
     /// submission (out of the list's upload memory), not a host copy that
     /// shaders write.
@@ -574,8 +579,11 @@ impl HostList {
             shadow: to,
             from: scratch.map(|s| s.2 as usize),
         }));
+        deferred.placed_ranges.push((dst, dst.saturating_add(len)));
+        self.has_placed.store(true, Ordering::Release);
         deferred.title_written();
         self.changed_something();
+        self.changed_buffers();
         true
     }
 
@@ -601,11 +609,14 @@ impl HostList {
         Some(between)
     }
 
-    /// A buffer on the card for this recording alone.
+    /// A device-local scratch buffer recycled through [`uav_pool`] once this
+    /// list's submission completes, avoiding synchronous `CreateCommittedResource`
+    /// + `MakeResident` + [`mapped`] waits on overlapping `place_copy` calls.
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
-        let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
+        let alloc = uav_pool::uav_bucket_size(len.max(1));
+        let buffer = uav_pool::take_uav(host, alloc)?;
         name(&buffer, || "bytes between copies".into());
-        self.keep(&buffer);
+        self.deferred().retired_uavs.push((buffer.clone(), alloc));
         Some(buffer)
     }
 }

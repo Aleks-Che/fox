@@ -827,6 +827,22 @@ pub(crate) fn with_heap<T>(heap: usize, f: impl FnOnce(&Heap) -> T) -> Option<T>
     heaps.iter().any(|&(_, _, h)| h == heap).then(|| f(unsafe { &*(heap as *const Heap) }))
 }
 
+/// Minimum free dynamic descriptor slots across active shader-visible view
+/// heaps (`u32::MAX` when no view heap exists yet).
+#[cfg(windows)]
+pub(crate) fn min_dynamic_free() -> u32 {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    heaps
+        .iter()
+        .filter_map(|&(_, _, h)| {
+            // SAFETY: registered heaps are live (removed when dropped).
+            let heap = unsafe { &*(h as *const Heap) };
+            (!heap.samplers()).then(|| heap.host()).flatten().map(|host| host.dynamic_free())
+        })
+        .min()
+        .unwrap_or(u32::MAX)
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 #[cfg(windows)]
@@ -1692,8 +1708,20 @@ pub(crate) fn forget_resource(resource: usize, is_buffer: bool) {
     }
     drop(views);
     #[cfg(windows)]
-    if is_buffer && removed_any {
-        host::bump_buffer_view_epoch();
+    if removed_any {
+        // `views.list[i].1` (`generation`) already prevents any freed record's
+        // `words` from colliding with a later view, so amortize epoch sweeps
+        // across 256 freed resources instead of thrashing all worker `ListViews`
+        // caches on every transient resource release.
+        static FORGOTTEN_BUF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static FORGOTTEN_TEX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if is_buffer {
+            if FORGOTTEN_BUF.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 255 == 255 {
+                host::bump_buffer_view_epoch();
+            }
+        } else if FORGOTTEN_TEX.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 255 == 255 {
+            host::bump_texture_view_epoch();
+        }
     }
     #[cfg(not(windows))]
     let _ = is_buffer;
@@ -1722,6 +1750,40 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     // SAFETY: the handle is a descriptor slot the title passes back.
     let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     (words[0] == VIEW_TAG).then_some(words)
+}
+
+/// Whether already-read descriptor `words` carry a recorded Victory view tag.
+#[inline]
+pub(crate) fn is_view_record(words: [u32; 3]) -> bool {
+    words[0] == VIEW_TAG
+}
+
+/// Whether `words` is an inline `View::Constant` record (lock-free, no table lookup).
+#[inline]
+pub(crate) fn is_inline_constant(words: [u32; 3]) -> bool {
+    words[0] == VIEW_TAG && (words[2] >> KIND_SHIFT) == CONSTANT
+}
+
+/// Decodes an inline `View::Constant(address, size)` directly from `words`,
+/// returning `None` for non-CBV or table-backed records.
+#[inline]
+pub(crate) fn constant_record(words: [u32; 3]) -> Option<(u64, u32)> {
+    if !is_inline_constant(words) {
+        return None;
+    }
+    match constant_of(words[1], words[2]) {
+        View::Constant(address, size) => Some((address, size)),
+        _ => None,
+    }
+}
+
+/// Decodes a view from already-read record `words` (as returned by [`record_at`]).
+#[inline]
+pub(crate) fn view_from_record(words: [u32; 3]) -> Option<View> {
+    if words[0] != VIEW_TAG {
+        return None;
+    }
+    view_at(words[1], words[2])
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).
@@ -2435,5 +2497,31 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    #[test]
+    fn inline_constant_record_helpers_match_view() {
+        let null = std::ptr::null();
+        let slots = [0u64; 3 * 4];
+        let a = slots.as_ptr() as u64;
+        let b = a + 32;
+        let c = a + 64;
+        // Normal inline CBV
+        create_cbv(null, &[0x1230, 2, 0x400, 0], a);
+        let words_a = record_at(a).expect("cbv record");
+        assert!(is_inline_constant(words_a));
+        assert_eq!(constant_record(words_a), Some((0x2_0000_1230, 0x400)));
+        assert_eq!(view_from_record(words_a), Some(View::Constant(0x2_0000_1230, 0x400)));
+        // SRV is not an inline CBV
+        create_srv(null, null, std::ptr::null(), b);
+        let words_b = record_at(b).expect("srv record");
+        assert!(!is_inline_constant(words_b));
+        assert_eq!(constant_record(words_b), None);
+        assert_eq!(view_from_record(words_b), Some(View::Shader(0, None)));
+        // Empty slot has no record
+        assert_eq!(record_at(c), None);
+        assert!(!is_inline_constant([0, 0, 0]));
+        assert_eq!(constant_record([0, 0, 0]), None);
+        assert_eq!(view_from_record([0, 0, 0]), None);
     }
 }

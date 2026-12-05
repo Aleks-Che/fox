@@ -1929,6 +1929,40 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
 
+thread_local! {
+    /// Active outer [`wide_each`] cursor `(next_ptr, total)` on this thread, if any.
+    static ACTIVE_WIDE: std::cell::Cell<Option<(*const AtomicUsize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Restores [`ACTIVE_WIDE`] on scope exit (including unwind).
+struct WideScope(Option<(*const AtomicUsize, usize)>);
+
+impl WideScope {
+    fn enter(next: *const AtomicUsize, total: usize) -> Self {
+        let prev = ACTIVE_WIDE.with(|cell| cell.replace(Some((next, total))));
+        Self(prev)
+    }
+}
+
+impl Drop for WideScope {
+    fn drop(&mut self) {
+        ACTIVE_WIDE.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Whether this thread is inside an outer [`wide_each`] that still has unclaimed
+/// outer items keeping the shared worker pool busy.
+fn wide_busy() -> bool {
+    ACTIVE_WIDE.with(|cell| {
+        cell.get().is_some_and(|(next, total)| {
+            // SAFETY: `WideScope` stays strictly within the lifetime of `Arc<AtomicUsize>`
+            // held alive by the enclosing `wide_each` helper or caller frame.
+            unsafe { (*next).load(Ordering::Relaxed) < total }
+        })
+    })
+}
+
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
@@ -1948,6 +1982,7 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
+                let _scope = WideScope::enter(Arc::as_ptr(&next), n);
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= n {
@@ -1960,12 +1995,15 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
         .collect();
     let left = queued(jobs, 0);
     // Run the caller's own worker loop inline without boxing or touching `workers.jobs`.
-    loop {
-        let i = next.fetch_add(1, Ordering::Relaxed);
-        if i >= n {
-            break;
+    {
+        let _scope = WideScope::enter(Arc::as_ptr(&next), n);
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            work(i);
         }
-        work(i);
     }
     Beside(Some(left)).join();
 }
@@ -3520,6 +3558,69 @@ mod landing_tests {
         assert_eq!(copy.take_dirty(), []);
         drop(room);
     }
+
+    /// `take_all` batches landing classification under one lock and handles
+    /// both sequential and parallel (`>= 512 KiB`) mixed noted/clean runs
+    /// identically to per-run `take_landed`.
+    #[test]
+    fn take_all_landed_runs_handles_sequential_and_parallel_mixed_pages() {
+        // Sequential (< 512 KiB): 10 pages of 4 KiB.
+        const SMALL_PAGES: usize = 10;
+        let room = vec![3u8; (SMALL_PAGES + 1) * KERNEL_PAGE];
+        let title = (room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut side = vec![3u8; SMALL_PAGES * KERNEL_PAGE];
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), side.len() as u64, true);
+        let write_at = |base: usize, page: usize, v: u8| {
+            // SAFETY: inside `room`.
+            unsafe { ((base + page * KERNEL_PAGE + 13) as *mut u8).write_volatile(v) }
+        };
+        let p = |base: usize, a: usize, b: usize| (base + a * KERNEL_PAGE, base + b * KERNEL_PAGE);
+        let off = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
+
+        // Mark pages 2..6 as landed; page 4 also written by title, pages 2,3,5 pure echo.
+        copy.note_landing(2 * KERNEL_PAGE, 6 * KERNEL_PAGE);
+        write_at(title, 4, 9);
+        write_at(title, 8, 5);
+        let runs = vec![
+            (p(title, 0, 4).0, p(title, 0, 4).1, true),
+            (p(title, 4, 7).0, p(title, 4, 7).1, true),
+            (p(title, 7, 10).0, p(title, 7, 10).1, false),
+        ];
+        copy.take_all(runs);
+        let mut dirty = copy.take_dirty();
+        dirty.sort_unstable();
+        // Pages 0..2 (clean), 4..5 (noted+modified), 6..10 (clean / unknown) dirty; 2..4 & 5..6 echo-skipped.
+        assert_eq!(super::joined(dirty), [off(0, 2), off(4, 5), off(6, 10)]);
+        assert_eq!(side[4 * KERNEL_PAGE + 13], 9);
+        assert_eq!(side[8 * KERNEL_PAGE + 13], 5);
+        assert!(!copy.landing.load(std::sync::atomic::Ordering::Acquire));
+
+        // Parallel (>= 512 KiB): 160 pages (640 KiB) with multiple noted islands.
+        const BIG_PAGES: usize = 160;
+        let big_room = vec![4u8; (BIG_PAGES + 1) * KERNEL_PAGE];
+        let big_title = (big_room.as_ptr() as usize).next_multiple_of(KERNEL_PAGE);
+        let mut big_side = vec![4u8; BIG_PAGES * KERNEL_PAGE];
+        let big_copy = Shadow::unbacked(big_title as u64, big_side.as_mut_ptr(), big_side.len() as u64, true);
+        big_copy.note_landing(10 * KERNEL_PAGE, 20 * KERNEL_PAGE);
+        big_copy.note_landing(90 * KERNEL_PAGE, 100 * KERNEL_PAGE);
+        write_at(big_title, 15, 11);
+        write_at(big_title, 95, 12);
+        write_at(big_title, 140, 13);
+        let (bf, bt) = p(big_title, 0, BIG_PAGES);
+        big_copy.take_all(vec![(bf, bt, true)]);
+        let mut big_dirty = big_copy.take_dirty();
+        big_dirty.sort_unstable();
+        assert_eq!(
+            super::joined(big_dirty),
+            [off(0, 10), off(15, 16), off(20, 90), off(95, 96), off(100, BIG_PAGES)]
+        );
+        assert_eq!(big_side[15 * KERNEL_PAGE + 13], 11);
+        assert_eq!(big_side[95 * KERNEL_PAGE + 13], 12);
+        assert_eq!(big_side[140 * KERNEL_PAGE + 13], 13);
+        assert!(!big_copy.landing.load(std::sync::atomic::Ordering::Acquire));
+        drop(big_room);
+        drop(room);
+    }
 }
 
 #[cfg(test)]
@@ -4871,7 +4972,8 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
-        if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+        let prev_watched = self.watched.load(Ordering::Relaxed);
+        if prev_watched != NOT_WATCHED {
             let light = crate::watch::light();
             let min_taken = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -4880,10 +4982,13 @@ impl Shadow {
             if let Some((now, written)) = crate::watch::writes_since(from, to, true, min_taken) {
                 // (A range whose blocks rest after a write has no guard now, so
                 // also check `known_views_all` to keep view buffers classified as `GUARDED`.)
-                let guarded = self.watched.load(Ordering::Relaxed) == GUARDED
+                let guarded = prev_watched == GUARDED
                     || crate::watch::guarded(from, to)
                     || crate::watch::known_views_all(from, to);
-                self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                let next_watched = if guarded { GUARDED } else { 1 };
+                if next_watched != prev_watched {
+                    self.watched.store(next_watched, Ordering::Relaxed);
+                }
                 let copied = self.copy_stale(from, to, now, &written, min_taken);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
@@ -5070,20 +5175,134 @@ impl Shadow {
         bytes
     }
 
+    /// Classifies all `runs` against `self.landings` under a single lock
+    /// acquisition, clearing fully visited noted 4 KiB pages and coalescing
+    /// clean stretches (unlimited span) and noted stretches (up to `PAGE`).
+    /// Returns `(classified, any_noted)`. When `any_noted` is `false`, `classified`
+    /// is empty and the caller can use the fast direct-copy path directly.
+    fn classify_landed_runs(&self, runs: &[(usize, usize, bool)]) -> (Vec<(usize, usize, bool)>, bool) {
+        let start = self.start as usize;
+        let end = (self.start + self.len) as usize;
+        let first = start / KERNEL_PAGE;
+        let mut classified: Vec<(usize, usize, bool)> = Vec::with_capacity(runs.len());
+        let mut any_noted = false;
+        let mut guard = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+        let (bits, count) = &mut *guard;
+        if *count == 0 {
+            self.landing.store(false, Ordering::Release);
+            return (Vec::new(), false);
+        }
+        for &(raw_from, raw_to, known) in runs {
+            let (from, to) = (raw_from.max(start), raw_to.min(end));
+            if from >= to {
+                continue;
+            }
+            if !known {
+                match classified.last_mut() {
+                    Some(last) if !last.2 && last.1 == from => last.1 = to,
+                    _ => classified.push((from, to, false)),
+                }
+                continue;
+            }
+            let mut at = from;
+            while at < to {
+                let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+                let page = at / KERNEL_PAGE - first;
+                let mask = 1u64 << (page % 64);
+                let noted = bits.get(page / 64).is_some_and(|word| word & mask != 0);
+                if noted {
+                    any_noted = true;
+                    // (A page looked at in part is looked at again.)
+                    if next - at == KERNEL_PAGE {
+                        bits[page / 64] &= !mask;
+                        *count = count.saturating_sub(1);
+                    }
+                }
+                match classified.last_mut() {
+                    Some(last) if last.2 == noted && last.1 == at && (!noted || next - last.0 <= PAGE) => {
+                        last.1 = next;
+                    }
+                    _ => classified.push((at, next, noted)),
+                }
+                at = next;
+            }
+        }
+        if *count == 0 {
+            self.landing.store(false, Ordering::Release);
+        }
+        drop(guard);
+        if !any_noted {
+            classified.clear();
+        }
+        (classified, any_noted)
+    }
+
+    /// Compares a single noted stretch `[from, to)` in 4 KiB chunks against
+    /// `self.data`, copying only pages whose bytes actually differ and
+    /// appending coalesced dirty offsets into `local_runs`.
+    fn process_noted_slice(
+        &self,
+        from: usize,
+        to: usize,
+        title: &mut Vec<u8>,
+        local_runs: &mut Vec<(usize, usize)>,
+        echo_same: &mut u64,
+        echo_diff: &mut u64,
+    ) {
+        let start = self.start as usize;
+        title.resize(to - from, 0);
+        // (Pages that are not there read as zeros.)
+        crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+        let mut at = from;
+        while at < to {
+            let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+            let slice = &title[at - from..next - from];
+            // SAFETY: inside the mapping of the copy's CPU side, which
+            // nothing else reads or writes there: no shader's range
+            // holds it, and the parts of a refresh lie apart.
+            let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
+            if slice == held {
+                *echo_same += (next - at) as u64;
+            } else {
+                *echo_diff += (next - at) as u64;
+                held.copy_from_slice(slice);
+                let (r_from, r_to) = (at - start, next - start);
+                match local_runs.last_mut() {
+                    Some((_, prev_to)) if *prev_to == r_from => *prev_to = r_to,
+                    _ => local_runs.push((r_from, r_to)),
+                }
+            }
+            at = next;
+        }
+    }
+
     /// [`Shadow::take`] of `runs` (from, to, known), on several threads if
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
+        thread_local! {
+            static LANDED_TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         const LONG: usize = 512 << 10;
+        const VERY_LONG: usize = 2 << 20;
         const PART: usize = 128 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        let direct_copy = !self.changes_only.load(Ordering::Relaxed)
-            && !send_changed()
-            && !(self.card.is_some()
-                && self.landing.load(Ordering::Acquire)
-                && land_echo()
-                && !crate::host::upcheck::on());
-        if bytes < LONG || !crate::watch::light() {
+        let no_compare = !self.changes_only.load(Ordering::Relaxed) && !send_changed();
+        let landed_only = no_compare
+            && self.card.is_some()
+            && self.landing.load(Ordering::Acquire)
+            && land_echo()
+            && !crate::host::upcheck::on();
+        let (classified, any_noted) = if landed_only {
+            self.classify_landed_runs(&runs)
+        } else {
+            (Vec::new(), false)
+        };
+        let direct_copy = no_compare && (!landed_only || !any_noted);
+        // Skip nested `wide_each` when the outer refresh wave still has unclaimed
+        // items keeping all workers busy (unless this single copy is >= 2 MiB);
+        // tail stragglers (`!wide_busy()`) still fan out at 512 KiB.
+        if bytes < LONG || !crate::watch::light() || (bytes < VERY_LONG && wide_busy()) {
             if direct_copy && runs.len() > 1 {
                 let start = self.start as usize;
                 let end = (self.start + self.len) as usize;
@@ -5096,6 +5315,45 @@ impl Shadow {
                 });
                 self.changed_runs(clipped.clone());
                 self.card_changed_runs(clipped);
+            } else if direct_copy {
+                for (from, to, _) in runs {
+                    self.copy(from, to);
+                }
+            } else if any_noted {
+                let start = self.start as usize;
+                let mut local_runs: Vec<(usize, usize)> = Vec::with_capacity(classified.len());
+                let (mut echo_same, mut echo_diff) = (0u64, 0u64);
+                LANDED_TITLE.with_borrow_mut(|title| {
+                    for (from, to, noted) in classified {
+                        if !noted {
+                            self.copy_raw(from, to);
+                            let (r_from, r_to) = (from - start, to - start);
+                            match local_runs.last_mut() {
+                                Some((_, prev_to)) if *prev_to == r_from => *prev_to = r_to,
+                                _ => local_runs.push((r_from, r_to)),
+                            }
+                        } else {
+                            self.process_noted_slice(
+                                from,
+                                to,
+                                title,
+                                &mut local_runs,
+                                &mut echo_same,
+                                &mut echo_diff,
+                            );
+                        }
+                    }
+                });
+                if !local_runs.is_empty() {
+                    self.changed_runs(local_runs.iter().copied());
+                    self.card_changed_runs(local_runs.into_iter());
+                }
+                if echo_same != 0 {
+                    ECHO[0].fetch_add(echo_same, Ordering::Relaxed);
+                }
+                if echo_diff != 0 {
+                    ECHO[1].fetch_add(echo_diff, Ordering::Relaxed);
+                }
             } else {
                 for (from, to, known) in runs {
                     self.take(from, to, known);
@@ -5103,23 +5361,23 @@ impl Shadow {
             }
             return bytes;
         }
-        let mut parts = Vec::with_capacity(bytes / PART + runs.len());
-        for &(from, to, known) in &runs {
-            let mut at = from;
-            while at < to {
-                // Whole pages to a part.
-                let next = ((at / PAGE) * PAGE + PART).min(to);
-                parts.push((at, next, known));
-                at = next;
-            }
-        }
         let this = std::ptr::from_ref(self) as usize;
         if direct_copy {
+            let mut parts = Vec::with_capacity(bytes / PART + runs.len());
+            for &(from, to, _) in &runs {
+                let mut at = from;
+                while at < to {
+                    // Whole pages to a part.
+                    let next = ((at / PAGE) * PAGE + PART).min(to);
+                    parts.push((at, next));
+                    at = next;
+                }
+            }
             wide_each(parts.len(), move |i| {
                 // SAFETY: `wide_each` returns when every part is done, before
                 // the borrow of `self` ends. The parts lie apart.
                 let this = unsafe { &*(this as *const Shadow) };
-                let (from, to, _) = parts[i];
+                let (from, to) = parts[i];
                 this.copy_raw(from, to);
             });
             let start = self.start as usize;
@@ -5130,7 +5388,83 @@ impl Shadow {
             });
             self.changed_runs(clipped.clone());
             self.card_changed_runs(clipped);
+        } else if any_noted {
+            // Pre-classified under a single `landings` lock: clean parts run lock-free
+            // `copy_raw`, noted parts echo-compare in parallel, and dirty runs commit once.
+            let mut parts: Vec<(usize, usize, bool)> = Vec::with_capacity(bytes / PART + classified.len());
+            for &(from, to, noted) in &classified {
+                if noted {
+                    parts.push((from, to, true));
+                } else {
+                    let mut at = from;
+                    while at < to {
+                        let next = ((at / PAGE) * PAGE + PART).min(to);
+                        parts.push((at, next, false));
+                        at = next;
+                    }
+                }
+            }
+            let parts = Arc::new(parts);
+            let noted_dirty: Arc<Mutex<Vec<(usize, Vec<(usize, usize)>)>>> = Arc::new(Mutex::new(Vec::new()));
+            let parts_w = parts.clone();
+            let noted_w = noted_dirty.clone();
+            wide_each(parts.len(), move |i| {
+                // SAFETY: `wide_each` returns when every part is done, before
+                // the borrow of `self` ends. The parts lie apart.
+                let this = unsafe { &*(this as *const Shadow) };
+                let (from, to, noted) = parts_w[i];
+                if !noted {
+                    this.copy_raw(from, to);
+                } else {
+                    let mut local = Vec::new();
+                    let (mut echo_same, mut echo_diff) = (0u64, 0u64);
+                    LANDED_TITLE.with_borrow_mut(|title| {
+                        this.process_noted_slice(from, to, title, &mut local, &mut echo_same, &mut echo_diff);
+                    });
+                    if echo_same != 0 {
+                        ECHO[0].fetch_add(echo_same, Ordering::Relaxed);
+                    }
+                    if echo_diff != 0 {
+                        ECHO[1].fetch_add(echo_diff, Ordering::Relaxed);
+                    }
+                    if !local.is_empty() {
+                        noted_w.lock().unwrap_or_else(|e| e.into_inner()).push((i, local));
+                    }
+                }
+            });
+            let start = self.start as usize;
+            let mut noted_list = std::mem::take(&mut *noted_dirty.lock().unwrap_or_else(|e| e.into_inner()));
+            noted_list.sort_unstable_by_key(|(idx, _)| *idx);
+            let mut noted_iter = noted_list.into_iter().peekable();
+            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(parts.len());
+            let mut push_run = |r_from: usize, r_to: usize| match merged.last_mut() {
+                Some((_, prev_to)) if *prev_to == r_from => *prev_to = r_to,
+                _ => merged.push((r_from, r_to)),
+            };
+            for (i, &(from, to, noted)) in parts.iter().enumerate() {
+                if !noted {
+                    push_run(from - start, to - start);
+                } else if let Some((_, runs_i)) = noted_iter.next_if(|(idx, _)| *idx == i) {
+                    for (r_from, r_to) in runs_i {
+                        push_run(r_from, r_to);
+                    }
+                }
+            }
+            if !merged.is_empty() {
+                self.changed_runs(merged.iter().copied());
+                self.card_changed_runs(merged.into_iter());
+            }
         } else {
+            let mut parts = Vec::with_capacity(bytes / PART + runs.len());
+            for &(from, to, known) in &runs {
+                let mut at = from;
+                while at < to {
+                    // Whole pages to a part.
+                    let next = ((at / PAGE) * PAGE + PART).min(to);
+                    parts.push((at, next, known));
+                    at = next;
+                }
+            }
             wide_each(parts.len(), move |i| {
                 // SAFETY: `wide_each` returns when every part is done, before
                 // the borrow of `self` ends. The parts lie apart.
@@ -5234,7 +5568,6 @@ impl Shadow {
                     } else {
                         echo_diff += (next - at) as u64;
                         held.copy_from_slice(title);
-                        self.changed(at - start, next - start);
                         let (r_from, r_to) = (at - start, next - start);
                         match local_runs.last_mut() {
                             Some((_, prev_to)) if *prev_to == r_from => *prev_to = r_to,
@@ -5245,6 +5578,7 @@ impl Shadow {
                 }
             }
             if !local_runs.is_empty() {
+                self.changed_runs(local_runs.iter().copied());
                 self.card_changed_runs(local_runs.into_iter());
             }
             if echo_same != 0 {
@@ -6867,8 +7201,10 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     // its original buffer was local: every access to a large compute
     // scratch view then crossed the bus. Use the same two-sided copy and
     // allocation limits as registered buffers, with the original fallback.
-    let alignment = if cards() && (len >= card_limits().0 || card_all()) { 1 << 16 } else { 256 };
-    let size = len.next_multiple_of(alignment);
+    // Always round to 64 KiB (D3D12 committed buffers allocate 64 KiB pages
+    // anyway) so every `<= 64 KiB` view copy reuses our batched `ahead::shared()`
+    // pool instead of triggering synchronous `MakeResident` + `mapped()` waits.
+    let size = len.next_multiple_of(1 << 16);
     let (staging, data) = host()?.shared_buffer(size)?;
     let (buffer, card) = match card_for(size, len) {
         Some((buffer, reserved_bytes)) => (
@@ -7326,5 +7662,30 @@ mod write_combined_tests {
         assert_eq!(state.zeros, 1);
         state.set_page(4, 11);
         assert_eq!(state.zeros, 0);
+    }
+
+    #[test]
+    fn wide_busy_tracks_outer_work_and_clears_on_tail_and_exit() {
+        use super::{wide_busy, wide_each};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        assert!(!wide_busy());
+        let seen_busy = Arc::new(AtomicUsize::new(0));
+        let seen_idle = Arc::new(AtomicUsize::new(0));
+        let (b, id) = (seen_busy.clone(), seen_idle.clone());
+        wide_each(128, move |i| {
+            if wide_busy() {
+                b.fetch_add(1, Ordering::Relaxed);
+            } else {
+                id.fetch_add(1, Ordering::Relaxed);
+            }
+            if i == 127 {
+                // Final item always sees outer cursor exhausted (tail straggler).
+                assert!(!wide_busy());
+            }
+        });
+        assert!(!wide_busy());
+        assert!(seen_busy.load(Ordering::Relaxed) > 0);
+        assert!(seen_idle.load(Ordering::Relaxed) >= 1);
     }
 }

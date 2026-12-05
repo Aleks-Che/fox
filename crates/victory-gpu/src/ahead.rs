@@ -125,6 +125,30 @@ impl RetryGate {
     }
 }
 
+/// Maximum buffers created per batched `MakeResident` + `mapped` round-trip.
+const BATCH: usize = 64;
+
+/// Computes how many buffers to allocate in the next batch for a lane holding
+/// `have` buffers toward target `want`. During initial fill (`!steady`), fills
+/// up to `want` in chunks of [`BATCH`]; once steady, waits until `have` drops
+/// by at least `hysteresis` before refilling a full batch so steady-state
+/// driving avoids calling `MakeResident` + `mapped` for 1-2 buffers at a time.
+fn batch_need(have: usize, want: usize, steady: bool) -> usize {
+    if have >= want {
+        return 0;
+    }
+    let missing = want - have;
+    if !steady {
+        return missing.min(BATCH);
+    }
+    let hysteresis = (want / 4).clamp(1, BATCH);
+    if missing < hysteresis {
+        0
+    } else {
+        missing.min(BATCH)
+    }
+}
+
 fn fill() {
     #[cfg(windows)]
     {
@@ -152,10 +176,18 @@ fn fill() {
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
+        let shared_need = batch_need(shared, want, said);
+        let mut card_need = if card_wanted { batch_need(card, want, said) } else { 0 };
+        if card_need > 0
+            && let Some([budget, used, ..]) = host.video_memory()
+        {
+            let cap = budget / 100 * 70;
+            let room_count = cap.saturating_sub(used) / SIZE;
+            card_need = card_need.min(room_count as usize);
+        }
         let card_room = card_wanted
             && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
-        let (more_shared, more_card) = (shared < want, card < want && card_room);
-        if !more_shared && !more_card {
+        if shared_need == 0 && card_need == 0 {
             if !said && shared >= want && (card >= want || !card_room) && card_wanted {
                 said = true;
                 tracing::info!(
@@ -178,24 +210,28 @@ fn fill() {
             std::thread::sleep(Duration::from_millis(200));
             continue;
         }
-        let try_shared = shared_retry.ready(more_shared, Instant::now());
-        if try_shared {
-            let made = host.shared_buffer_now(SIZE);
-            shared_retry.completed(Instant::now(), made.is_some());
-            if let Some((buffer, data)) = made {
-                SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
-            }
-        }
-        let try_card = card_retry.ready(more_card, Instant::now());
-        if try_card {
-            let made = host.uav_buffer_now(SIZE);
-            card_retry.completed(Instant::now(), made.is_some());
-            if let Some(buffer) = made {
-                CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
-            }
-        }
-        if !try_shared && !try_card {
+        let now = Instant::now();
+        let ask_shared = if shared_retry.ready(shared_need > 0, now) { shared_need } else { 0 };
+        let ask_card = if card_retry.ready(card_need > 0, now) { card_need } else { 0 };
+        if ask_shared == 0 && ask_card == 0 {
             std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        let (made_shared, made_card) = host.ahead_buffers_batch(SIZE, ask_shared, ask_card);
+        let done_at = Instant::now();
+        if ask_shared > 0 {
+            shared_retry.completed(done_at, !made_shared.is_empty());
+            if !made_shared.is_empty() {
+                let mut pool = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+                pool.extend(made_shared.into_iter().map(|(buffer, data)| Shared(buffer, data as usize)));
+            }
+        }
+        if ask_card > 0 {
+            card_retry.completed(done_at, !made_card.is_empty());
+            if !made_card.is_empty() {
+                let mut pool = CARD.lock().unwrap_or_else(|e| e.into_inner());
+                pool.extend(made_card.into_iter().map(Card));
+            }
         }
     }
 }
@@ -210,6 +246,40 @@ mod card_tests {
             assert!(card_if_ready().is_none());
             assert!(!CARD_WANTED.load(Ordering::Relaxed));
         }
+    }
+
+    #[test]
+    fn batch_need_fills_fast_initially_and_uses_hysteresis_when_steady() {
+        assert_eq!(batch_need(0, 4096, false), BATCH);
+        assert_eq!(batch_need(4090, 4096, false), 6);
+        assert_eq!(batch_need(4096, 4096, false), 0);
+        // Steady state with want=1024: hysteresis is 64, so small dips do not
+        // trigger single-buffer MakeResident + mapped() calls.
+        assert_eq!(batch_need(1023, 1024, true), 0);
+        assert_eq!(batch_need(961, 1024, true), 0);
+        assert_eq!(batch_need(960, 1024, true), 64);
+        assert_eq!(batch_need(500, 1024, true), 64);
+        // Small target scales hysteresis down cleanly.
+        assert_eq!(batch_need(25, 32, true), 0);
+        assert_eq!(batch_need(24, 32, true), 8);
+    }
+
+    #[test]
+    fn ahead_buffers_batch_creates_mapped_shared_and_card_buffers() {
+        let Some(host) = crate::host::host() else { return };
+        let (shared, card) = host.ahead_buffers_batch(SIZE, 4, 4);
+        assert_eq!(shared.len(), 4);
+        assert_eq!(card.len(), 4);
+        for (buf, ptr) in &shared {
+            assert!(!ptr.is_null());
+            // SAFETY: valid mapped 64 KiB CPU-visible buffer.
+            unsafe { ptr.write_bytes(0x5a, 64) };
+            assert_eq!(unsafe { buf.GetDesc().Width }, SIZE);
+        }
+        for buf in &card {
+            assert_eq!(unsafe { buf.GetDesc().Width }, SIZE);
+        }
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 }
 

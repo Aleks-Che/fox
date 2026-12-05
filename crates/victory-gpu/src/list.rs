@@ -808,9 +808,10 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
     #[cfg(windows)]
-    if let Some(host) = host_list(this) {
+    with_state(this, |host, state| {
+        state.trim_slab();
         host.close();
-    }
+    });
     S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
@@ -819,10 +820,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     let _called = crate::timeline::span("the title's list Reset");
     // A wait recorded and never submitted goes with the recording.
-    VALUE_WAITS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|&(list, _)| list != this as usize);
+    if VALUE_WAITS_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        waits.retain(|&(list, _)| list != this as usize);
+        VALUE_WAITS_NONEMPTY.store(!waits.is_empty(), std::sync::atomic::Ordering::Release);
+    }
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
@@ -2339,6 +2341,10 @@ impl ValueWait {
 
 /// The waits lists recorded since their last reset, by list.
 static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex::new(Vec::new());
+/// Lock-free fast-path flag so `reset`/`unmet_waits`/`waits_by_list` skip
+/// locking `VALUE_WAITS` when `VICTORY_QUEUE_CUTS=1` keeps it empty.
+static VALUE_WAITS_NONEMPTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// The waits of the submitted `lists` that are not met yet (taken from
 /// them): what the console's GPU would stop at. The title orders work
@@ -2349,6 +2355,9 @@ static VALUE_WAITS: std::sync::Mutex<Vec<(usize, ValueWait)>> = std::sync::Mutex
 /// shortcut: a wait holds its whole list (and submission) back, not only
 /// the commands after it.
 pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
+    if !VALUE_WAITS_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
     let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     let mut unmet = Vec::new();
     waits.retain(|&(list, wait)| {
@@ -2360,6 +2369,7 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
         }
         false
     });
+    VALUE_WAITS_NONEMPTY.store(!waits.is_empty(), std::sync::atomic::Ordering::Release);
     unmet
 }
 
@@ -2367,6 +2377,9 @@ pub(crate) fn unmet_waits(lists: &[This]) -> Vec<ValueWait> {
 /// met or not, at the list's first place in the submission.
 #[cfg(windows)]
 pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
+    if !VALUE_WAITS_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return vec![Vec::new(); lists.len()];
+    }
     let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     let mut by = vec![Vec::new(); lists.len()];
     waits.retain(|&(list, wait)| {
@@ -2378,6 +2391,7 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
             None => true,
         }
     });
+    VALUE_WAITS_NONEMPTY.store(!waits.is_empty(), std::sync::atomic::Ordering::Release);
     by
 }
 
@@ -2414,10 +2428,9 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         cut(this, wait);
         return;
     }
-    VALUE_WAITS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((this as usize, wait));
+    let mut waits = VALUE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    waits.push((this as usize, wait));
+    VALUE_WAITS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
 }
 extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
     wait_for(this, address, comparison, reference, false);
@@ -2611,6 +2624,11 @@ fn sanitize_barrier(
     const KNOWN_BUFFER: u32 = 0x0000_0F97;
     const WRITE_GLOBAL: u32 = 0x8 | 0x10 | 0x20 | 0x100 | 0x400 | 0x1000 | 0x8000;
     const WRITE_BUFFER: u32 = 0x10 | 0x100 | 0x400;
+    // Strictly write-only (never read-modify-write) accesses safe for zero-flush
+    // execution-only WAR (`NO_ACCESS -> NO_ACCESS`): excludes RTV (alpha blend
+    // reads), DSV_WRITE (Z-test reads), and UAV (shader reads/atomics/histograms).
+    const PURE_WRITE_GLOBAL: u32 = 0x100 | 0x400 | 0x1000;
+    const PURE_WRITE_BUFFER: u32 = 0x100 | 0x400;
     const SHADING_SYNC: u32 = 0x1 | 0x2 | 0x8 | 0x10 | 0x80 | 0x100 | 0x1000 | 0x2000;
     const ACCESS_UAV: u32 = 0x10;
     const ACCESS_DSV_WRITE: u32 = 0x20;
@@ -2620,11 +2638,13 @@ fn sanitize_barrier(
     let mut sa = safe_sync(sync_after);
     let known = if is_buffer { KNOWN_BUFFER } else { KNOWN_GLOBAL };
     let write_mask = if is_buffer { WRITE_BUFFER } else { WRITE_GLOBAL };
+    let pure_write_mask = if is_buffer { PURE_WRITE_BUFFER } else { PURE_WRITE_GLOBAL };
 
     // Pure WAR execution-only barrier: prior stage ONLY read (concrete non-empty
     // read-only access mask, NEVER `COMMON` and NEVER `NO_ACCESS` which may be
     // a split/layout transition needing cache flush/invalidation) and next stage
-    // ONLY writes (pure write mask, no read bits requiring L1 invalidation).
+    // ONLY performs write-only transfers (COPY_DEST / RESOLVE_DEST / STREAM_OUT;
+    // never RTV/DSV_WRITE/UAV which can read-modify-write).
     if access_before != BARRIER_ACCESS_COMMON
         && access_before != BARRIER_ACCESS_NO_ACCESS
         && (access_before & !known) == 0
@@ -2632,8 +2652,8 @@ fn sanitize_barrier(
         && access_after != BARRIER_ACCESS_COMMON
         && access_after != BARRIER_ACCESS_NO_ACCESS
         && (access_after & !known) == 0
-        && (access_after & write_mask) != 0
-        && (access_after & !write_mask) == 0
+        && (access_after & pure_write_mask) != 0
+        && (access_after & !pure_write_mask) == 0
     {
         if (sb & SYNC_CLEAR_UAV) != 0 {
             sb = 1;
@@ -2864,16 +2884,17 @@ fn push_scoped_global(
     }
 }
 
-/// Whether pure-WAR (`NO_ACCESS -> NO_ACCESS`) execution-only Enhanced Barriers
-/// keep `NO_ACCESS` instead of widening to `COMMON -> COMMON` (`VICTORY_NARROW_WAR=0` disables).
+/// Whether strictly write-only pure-WAR (`COPY_DEST`/`RESOLVE_DEST`/`STREAM_OUT`)
+/// execution-only Enhanced Barriers keep `NO_ACCESS -> NO_ACCESS` instead of
+/// widening to `COMMON -> COMMON` (opt-in via `VICTORY_NARROW_WAR=1`; off by default).
 pub(crate) fn narrow_war() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_NARROW_WAR").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NARROW_WAR").is_some_and(|v| v == "1"))
 }
 
 /// Whether Enhanced `D3D12_TEXTURE_BARRIER` transitions narrow onto `HostList`'s
 /// per-texture legacy state tracker instead of `D3D12_GLOBAL_BARRIER`
-/// (`VICTORY_NARROW_TEX=0` disables).
+/// (on by default; `VICTORY_NARROW_TEX=0` forces global fallback).
 fn narrow_tex() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_NARROW_TEX").is_none_or(|v| v != "0"))
@@ -2902,6 +2923,10 @@ fn enhanced_access_to_legacy_tex_state(access: u32) -> Option<u32> {
 /// is live on the calling thread, returning compact records for replay or
 /// indicating that the call can be skipped or needs a global fallback.
 pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups {
+    pack_barrier_groups_with(count, groups, narrow_tex())
+}
+
+fn pack_barrier_groups_with(count: u32, groups: *const u8, use_narrow_tex: bool) -> PackedGroups {
     if count == 0 {
         return PackedGroups::Skip;
     }
@@ -2944,7 +2969,7 @@ pub(crate) fn pack_barrier_groups(count: u32, groups: *const u8) -> PackedGroups
                     match classify_texture_barrier(b.sync_before, b.sync_after, b.access_before, b.access_after) {
                         TextureBarrierKind::Skip => {}
                         TextureBarrierKind::ScopedGlobal => {
-                            if narrow_tex()
+                            if use_narrow_tex
                                 && !b.resource.is_null()
                                 && b.flags <= 1
                                 && enhanced_access_to_legacy_tex_state(b.access_before).is_some()
@@ -3068,8 +3093,17 @@ fn resolve_buffer_barrier(
     exact_access: bool,
     mode: NarrowBufMode,
 ) -> (u32, u32, u32, u32) {
+    resolve_buffer_barrier_with(b, exact_access, mode, narrow_war())
+}
+
+fn resolve_buffer_barrier_with(
+    b: CompactBarrier,
+    exact_access: bool,
+    mode: NarrowBufMode,
+    keep_war: bool,
+) -> (u32, u32, u32, u32) {
     const ACCESS_UAV: u32 = 0x10;
-    const ACCESS_VB_OR_IB: u32 = 0x1 | 0x4;
+    const ACCESS_VB_IB_IND: u32 = 0x1 | 0x4 | 0x200; // VB | IB | INDIRECT_ARGUMENT
     const ACCESS_BUF_READ: u32 = 0x1 | 0x2 | 0x4 | 0x80 | 0x200; // VB|CBV|IB|SRV|INDIRECT
     const SYNC_NON_PIXEL_SHADING: u32 = 0x2000;
     let safe_common_sync = |sync: u32| -> u32 {
@@ -3088,7 +3122,7 @@ fn resolve_buffer_barrier(
         NarrowBufMode::UavOnly => {
             if b.access_before == ACCESS_UAV && b.access_after == ACCESS_UAV {
                 (b.sync_before, b.sync_after, ACCESS_UAV, ACCESS_UAV)
-            } else if narrow_war()
+            } else if keep_war
                 && b.access_before == BARRIER_ACCESS_NO_ACCESS
                 && b.access_after == BARRIER_ACCESS_NO_ACCESS
             {
@@ -3125,9 +3159,11 @@ fn resolve_buffer_barrier(
                 let mut sa = b.sync_after;
                 let mut aa = b.access_after;
                 if (aa & ACCESS_BUF_READ) != 0 {
-                    // Translated mesh/compute shaders may read vertex/index/CBV buffers
-                    // through bindless `ByteAddressBuffer` SRVs: ensure SRV L1 invalidation.
-                    if (aa & ACCESS_VB_OR_IB) != 0
+                    // Translated mesh/compute shaders may read VB/IB/CBV buffers
+                    // through bindless `ByteAddressBuffer` SRVs, and our batched
+                    // indirect clamp compute shader reads `INDIRECT_ARGUMENT`
+                    // buffers via SRV: ensure non-pixel sync & SRV L1 invalidation.
+                    if (aa & ACCESS_VB_IB_IND) != 0
                         && (allowed_access_for_sync(sa) & BARRIER_ACCESS_SHADER_RESOURCE) == 0
                     {
                         sa |= SYNC_NON_PIXEL_SHADING;
@@ -4050,25 +4086,51 @@ mod tests {
             _ => panic!("expected deduplicated scoped global barrier for RTV -> SRV"),
         }
 
-        // Pure WAR texture barrier (SRV -> UAV) becomes a zero-cache-flush execution barrier
-        // (`NO_ACCESS -> NO_ACCESS`), and merges cleanly with a RAW barrier sharing the same sync.
-        let tex_war_and_raw = [
-            TitleTextureBarrier {
-                sync_before: 0x80,  // COMPUTE_SHADING
-                sync_after: 0x80,   // COMPUTE_SHADING
-                access_before: 0x80, // SHADER_RESOURCE (read-only)
-                access_after: 0x10,  // UNORDERED_ACCESS (write)
-                layout_before: 5,
-                layout_after: 7,
-                resource: std::ptr::null(),
-                subresources: [0; 6],
-                flags: 0,
-            },
-        ];
+        // Read-modify-write texture barrier (SRV -> UAV) must keep concrete accesses
+        // (never stripped to `NO_ACCESS -> NO_ACCESS`), while strictly write-only WAR
+        // (`SRV -> COPY_DEST`) becomes an execution-only `NO_ACCESS -> NO_ACCESS` barrier
+        // that merges cleanly with a RAW barrier sharing the same sync.
+        let tex_srv_uav = [TitleTextureBarrier {
+            sync_before: 0x80,   // COMPUTE_SHADING
+            sync_after: 0x80,    // COMPUTE_SHADING
+            access_before: 0x80, // SHADER_RESOURCE (read-only)
+            access_after: 0x10,  // UNORDERED_ACCESS (read-modify-write)
+            layout_before: 5,
+            layout_after: 7,
+            resource: std::ptr::null(),
+            subresources: [0; 6],
+            flags: 0,
+        }];
+        let srv_uav_group = TitleBarrierGroup {
+            kind: 1,
+            num: 1,
+            ptr: tex_srv_uav.as_ptr().cast(),
+        };
+        match pack_barrier_groups(1, (&raw const srv_uav_group).cast()) {
+            PackedGroups::Narrow(items) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].kind, 0);
+                assert_eq!(items[0].access_before, 0x80);
+                assert_eq!(items[0].access_after, 0x10);
+            }
+            _ => panic!("expected concrete SRV -> UAV barrier (must not strip RMW UAV to NO_ACCESS)"),
+        }
+
+        let tex_war_copy = [TitleTextureBarrier {
+            sync_before: 0x80,   // COMPUTE_SHADING
+            sync_after: 0x200,   // COPY
+            access_before: 0x80, // SHADER_RESOURCE (read-only)
+            access_after: 0x400, // COPY_DEST (strictly write-only)
+            layout_before: 5,
+            layout_after: 8,
+            resource: std::ptr::null(),
+            subresources: [0; 6],
+            flags: 0,
+        }];
         let war_group = TitleBarrierGroup {
             kind: 1,
             num: 1,
-            ptr: tex_war_and_raw.as_ptr().cast(),
+            ptr: tex_war_copy.as_ptr().cast(),
         };
         match pack_barrier_groups(1, (&raw const war_group).cast()) {
             PackedGroups::Narrow(items) => {
@@ -4077,18 +4139,18 @@ mod tests {
                 assert_eq!(items[0].access_before, BARRIER_ACCESS_NO_ACCESS);
                 assert_eq!(items[0].access_after, BARRIER_ACCESS_NO_ACCESS);
             }
-            _ => panic!("expected execution-only NO_ACCESS barrier for WAR SRV -> UAV"),
+            _ => panic!("expected execution-only NO_ACCESS barrier for pure write-only WAR SRV -> COPY_DEST"),
         }
 
         let tex_merged = [
-            tex_war_and_raw[0],
+            tex_war_copy[0],
             TitleTextureBarrier {
                 sync_before: 0x80,
-                sync_after: 0x80,
+                sync_after: 0x200,
                 access_before: 0x10, // UAV write
-                access_after: 0x80,  // SRV read
+                access_after: 0x800, // COPY_SOURCE read
                 layout_before: 7,
-                layout_after: 5,
+                layout_after: 9,
                 resource: std::ptr::null(),
                 subresources: [0; 6],
                 flags: 0,
@@ -4103,9 +4165,9 @@ mod tests {
             PackedGroups::Narrow(items) => {
                 assert_eq!(items.len(), 1);
                 assert_eq!(items[0].access_before, 0x10);
-                assert_eq!(items[0].access_after, 0x80);
+                assert_eq!(items[0].access_after, 0x800);
             }
-            _ => panic!("expected WAR + RAW with identical syncs to merge into one UAV -> SRV barrier"),
+            _ => panic!("expected WAR + RAW with identical syncs to merge into one UAV -> COPY_SOURCE barrier"),
         }
 
         // Texture read -> read is skipped.
@@ -4183,12 +4245,37 @@ mod tests {
             _ => panic!("expected narrowed buffer barrier"),
         }
 
-        // Buffer WAR barrier (`SRV -> UAV`) becomes `NO_ACCESS -> NO_ACCESS`.
-        let buf_war = TitleBufferBarrier {
+        // Buffer RMW barrier (`SRV -> UAV`) must keep concrete accesses (never `NO_ACCESS`),
+        // while strictly write-only WAR (`SRV -> COPY_DEST`) becomes `NO_ACCESS -> NO_ACCESS`.
+        let buf_rmw = TitleBufferBarrier {
             sync_before: 0x80,
             sync_after: 0x80,
             access_before: 0x80,
             access_after: 0x10,
+            resource: fake_res,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let rmw_buf_group = TitleBarrierGroup {
+            kind: 2,
+            num: 1,
+            ptr: (&raw const buf_rmw).cast(),
+        };
+        match pack_barrier_groups(1, (&raw const rmw_buf_group).cast()) {
+            PackedGroups::Narrow(items) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].kind, 2);
+                assert_eq!(items[0].access_before, 0x80);
+                assert_eq!(items[0].access_after, 0x10);
+            }
+            _ => panic!("expected concrete SRV -> UAV buffer barrier"),
+        }
+
+        let buf_war = TitleBufferBarrier {
+            sync_before: 0x80,
+            sync_after: 0x200,
+            access_before: 0x80,
+            access_after: 0x400, // COPY_DEST (strictly write-only)
             resource: fake_res,
             offset: 0,
             size: u64::MAX,
@@ -4205,7 +4292,7 @@ mod tests {
                 assert_eq!(items[0].access_before, BARRIER_ACCESS_NO_ACCESS);
                 assert_eq!(items[0].access_after, BARRIER_ACCESS_NO_ACCESS);
             }
-            _ => panic!("expected execution-only NO_ACCESS buffer barrier for WAR"),
+            _ => panic!("expected execution-only NO_ACCESS buffer barrier for write-only WAR"),
         }
 
         // Sync-incompatible access falls back cleanly to COMMON (0).
@@ -4359,15 +4446,41 @@ mod tests {
             resolve_buffer_barrier(uav_ib, false, NarrowBufMode::AllSafe),
             (0x80, 0x2004, 0x10, 0x84)
         );
-        // Pure WAR (SRV -> UAV) becomes execution-only NO_ACCESS -> NO_ACCESS in both UavOnly and AllSafe.
+        // UAV -> INDIRECT_ARGUMENT (`SYNC_EXECUTE_INDIRECT = 0x800`) keeps compute
+        // sync (`0x80`) & SRV (`0x80`) so our clamp shader (`indirect::batch`)
+        // sees coherent indirect args.
+        let uav_ind = mk(0x80, 0x800, 0x10, 0x200);
+        assert_eq!(
+            resolve_buffer_barrier(uav_ind, false, NarrowBufMode::AllSafe),
+            (0x80, 0x880, 0x10, 0x280)
+        );
+        // Read-modify-write accesses (UAV, RTV, DSV_WRITE) MUST NOT become `NO_ACCESS -> NO_ACCESS`:
+        // shaders/ROPs may read old values (exposure histogram, alpha blend, Z-test).
         let srv_uav = mk(0x80, 0x80, 0x80, 0x10);
         assert_eq!(
-            resolve_buffer_barrier(srv_uav, false, NarrowBufMode::UavOnly),
-            (0x80, 0x80, BARRIER_ACCESS_NO_ACCESS, BARRIER_ACCESS_NO_ACCESS)
+            resolve_buffer_barrier_with(srv_uav, false, NarrowBufMode::UavOnly, true),
+            (0x80, 0x80, 0, 0)
         );
         assert_eq!(
-            resolve_buffer_barrier(srv_uav, false, NarrowBufMode::AllSafe),
-            (0x80, 0x80, BARRIER_ACCESS_NO_ACCESS, BARRIER_ACCESS_NO_ACCESS)
+            resolve_buffer_barrier_with(srv_uav, false, NarrowBufMode::AllSafe, true),
+            (0x80, 0x80, 0x80, 0x10)
+        );
+        assert_eq!(sanitize_barrier(0x10, 0x40, 0x80, 0x8, false), (0x10, 0x40, 0x80, 0x8));
+        assert_eq!(sanitize_barrier(0x10, 0x20, 0x80, 0x20, false), (0x10, 0x20, 0x80, 0x20));
+        // Strictly write-only WAR (`SRV -> COPY_DEST`) becomes `NO_ACCESS -> NO_ACCESS`
+        // only when opt-in `keep_war` (`VICTORY_NARROW_WAR=1`) is enabled; default widens to COMMON.
+        let srv_copy_dst = mk(0x80, 0x200, 0x80, 0x400);
+        assert_eq!(
+            resolve_buffer_barrier_with(srv_copy_dst, false, NarrowBufMode::UavOnly, false),
+            (0x80, 0x200, 0, 0)
+        );
+        assert_eq!(
+            resolve_buffer_barrier_with(srv_copy_dst, false, NarrowBufMode::UavOnly, true),
+            (0x80, 0x200, BARRIER_ACCESS_NO_ACCESS, BARRIER_ACCESS_NO_ACCESS)
+        );
+        assert_eq!(
+            resolve_buffer_barrier_with(srv_copy_dst, false, NarrowBufMode::AllSafe, true),
+            (0x80, 0x200, BARRIER_ACCESS_NO_ACCESS, BARRIER_ACCESS_NO_ACCESS)
         );
         // `NO_ACCESS -> SRV` (layout/split transition) MUST NOT become `NO_ACCESS -> NO_ACCESS`:
         // it must widen safely to `COMMON -> COMMON` so `AccessAfter` cache invalidation is preserved.
@@ -4388,7 +4501,8 @@ mod tests {
         assert_eq!(enhanced_access_to_legacy_tex_state(0x800), Some(0x800));
         assert_eq!(enhanced_access_to_legacy_tex_state(0), None);
         assert_eq!(enhanced_access_to_legacy_tex_state(BARRIER_ACCESS_NO_ACCESS), None);
-        // Texture RTV -> SRV with non-null resource packs as kind=3 (per-texture transition).
+        // Texture RTV -> SRV: default (`use_narrow_tex=false`) packs as kind=0 global;
+        // opt-in (`use_narrow_tex=true`, `VICTORY_NARROW_TEX=1`) packs as kind=3 per-texture transition.
         let fake_tex = 0x5678usize as This;
         let tex_rtv_srv = TitleTextureBarrier {
             sync_before: 0x40,
@@ -4406,7 +4520,14 @@ mod tests {
             num: 1,
             ptr: (&raw const tex_rtv_srv).cast(),
         };
-        match pack_barrier_groups(1, (&raw const tex_group).cast()) {
+        match pack_barrier_groups_with(1, (&raw const tex_group).cast(), false) {
+            PackedGroups::Narrow(items) => {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0].kind, 0);
+            }
+            _ => panic!("expected default kind=0 global fallback when narrow_tex is off"),
+        }
+        match pack_barrier_groups_with(1, (&raw const tex_group).cast(), true) {
             PackedGroups::Narrow(items) => {
                 assert_eq!(items.len(), 1);
                 assert_eq!(items[0].kind, 3);
@@ -4434,7 +4555,7 @@ mod tests {
             num: 1,
             ptr: (&raw const tex_noacc_rtv).cast(),
         };
-        match pack_barrier_groups(1, (&raw const tex_group_noacc).cast()) {
+        match pack_barrier_groups_with(1, (&raw const tex_group_noacc).cast(), true) {
             PackedGroups::Narrow(items) => {
                 assert_eq!(items.len(), 1);
                 assert_eq!(items[0].kind, 0);
@@ -4443,7 +4564,7 @@ mod tests {
             }
             _ => panic!("expected global COMMON fallback for NO_ACCESS texture barrier"),
         }
-        // Texture UAV -> SRV with subresource range packs as kind=3 with whole=0.
+        // Texture UAV -> SRV with subresource range packs as kind=3 with whole=0 when opt-in.
         let tex_uav_srv = TitleTextureBarrier {
             sync_before: 0x80,
             sync_after: 0x10,
@@ -4460,7 +4581,7 @@ mod tests {
             num: 1,
             ptr: (&raw const tex_uav_srv).cast(),
         };
-        match pack_barrier_groups(1, (&raw const tex_group2).cast()) {
+        match pack_barrier_groups_with(1, (&raw const tex_group2).cast(), true) {
             PackedGroups::Narrow(items) => {
                 assert_eq!(items.len(), 1);
                 assert_eq!(items[0].kind, 3);

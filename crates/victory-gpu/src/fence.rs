@@ -35,8 +35,31 @@ struct Fence {
     /// address.
     value: AtomicU64,
     flags: u32,
-    /// Events to set once the value reaches theirs (handles as integers).
-    waiters: Mutex<Vec<(u64, usize)>>,
+    /// Events to set once the value reaches theirs (handles as integers), plus
+    /// registration time for frame-rate wait telemetry.
+    waiters: Mutex<Vec<(u64, usize, std::time::Instant)>>,
+}
+
+/// Since the last frame-rate line: fence events registered while not yet
+/// completed, total microseconds until `set()` woke them, and longest wait.
+static WAIT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the frame-rate line: title fence-event latency from `SetEventOnCompletion`
+/// until GPU landing (`fence::set`).
+#[cfg(windows)]
+pub(crate) fn line(frames: f64) {
+    let count = WAIT_STATS[0].swap(0, Ordering::Relaxed);
+    let total_us = WAIT_STATS[1].swap(0, Ordering::Relaxed);
+    let max_us = WAIT_STATS[2].swap(0, Ordering::Relaxed);
+    if count == 0 {
+        return;
+    }
+    tracing::info!(
+        "title fence events awaited per frame: {:.1} ({:.1} ms avg, {:.1} ms max until GPU landed)",
+        count as f64 / frames,
+        total_us as f64 / count as f64 / 1000.0,
+        max_us as f64 / 1000.0,
+    );
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -148,7 +171,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         tracing::warn!(value, "blocking fence wait not implemented");
         return E_NOTIMPL;
     }
-    waiters.push((value, event as usize));
+    waiters.push((value, event as usize, std::time::Instant::now()));
     S_OK
 }
 /// Moves the fence to `value` and sets the events that waited for it.
@@ -158,9 +181,13 @@ pub(crate) fn set(this: This, value: u64) {
     crate::timeline::told("a fence set", this as usize, value);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
-    waiters.retain(|&(wanted, event)| {
+    waiters.retain(|&(wanted, event, since)| {
         let reached = wanted <= value;
         if reached {
+            let us = since.elapsed().as_micros() as u64;
+            WAIT_STATS[0].fetch_add(1, Ordering::Relaxed);
+            WAIT_STATS[1].fetch_add(us, Ordering::Relaxed);
+            WAIT_STATS[2].fetch_max(us, Ordering::Relaxed);
             set_event(event);
         }
         !reached

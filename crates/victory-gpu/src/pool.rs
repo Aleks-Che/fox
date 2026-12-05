@@ -19,8 +19,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, Once, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -401,6 +401,119 @@ impl<B: Clone> Pool<B> {
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
+
+    fn empty_blocks(&self) -> usize {
+        let block_size = self.size();
+        self.blocks.iter().flatten().filter(|b| b.free.whole(block_size)).count()
+    }
+}
+
+/// Number of empty pre-resident, pre-mapped VRAM texture pool blocks kept ready
+/// asynchronously in the background on `>= 12 GiB` VRAM cards so streaming into
+/// new city blocks avoids synchronous `CreateHeap` + `MakeResident` + `mapped`
+/// stalls on the recording thread.
+const ASYNC_TEX_TARGET: usize = 2;
+
+/// Minimum local VRAM budget (12 GiB) before speculative async texture block
+/// pre-allocation activates.
+const ASYNC_TEX_MIN_VRAM: u64 = 12 << 30;
+
+/// Whether background VRAM texture block pre-allocation is enabled
+/// (on by default on `>= 12 GiB` VRAM GPUs; `VICTORY_ASYNC_TEX_BLOCKS=0` disables).
+fn async_tex_blocks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_TEX_BLOCKS").is_none_or(|v| v != "0"))
+}
+
+static TEX_BLOCK_WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+static TEX_BLOCK_STARTED: Once = Once::new();
+static TEX_BLOCK_BUSY: AtomicBool = AtomicBool::new(false);
+
+fn wake_tex_blocks() {
+    if !async_tex_blocks() || !on() {
+        return;
+    }
+    TEX_BLOCK_STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("victory-tex-blocks".into())
+            .spawn(fill_tex_blocks);
+    });
+    if TEX_BLOCK_BUSY.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut need = TEX_BLOCK_WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+    if !*need {
+        *need = true;
+        TEX_BLOCK_WAKE.1.notify_one();
+    }
+}
+
+fn fill_tex_blocks() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        // SAFETY: lowers only this background pre-allocator thread's priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+    }
+    let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    loop {
+        {
+            let mut need = TEX_BLOCK_WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*need {
+                need = TEX_BLOCK_WAKE.1.wait(need).unwrap_or_else(|e| e.into_inner());
+            }
+            *need = false;
+        }
+        let Some(host) = crate::host::host() else {
+            continue;
+        };
+        TEX_BLOCK_BUSY.store(true, Ordering::Relaxed);
+        let block_size = texture_block();
+        loop {
+            if crate::residency::pressured() || crate::residency::critical_commit() {
+                break;
+            }
+            let room_ok = match host.video_memory() {
+                Some([budget, used, ..]) => {
+                    budget >= ASYNC_TEX_MIN_VRAM && used.saturating_add(block_size) <= budget / 100 * 75
+                }
+                None => false,
+            };
+            if !room_ok {
+                break;
+            }
+            let target = ASYNC_TEX_TARGET.min(SPARES.load(Ordering::Relaxed));
+            let empty = lock(&TEXTURES).empty_blocks();
+            if empty >= target {
+                break;
+            }
+            let started = crate::host::submissions().0;
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: block_size,
+                Properties: heap_props,
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain heap creation outside `TEXTURES` lock.
+            if let Err(e) = unsafe { host.device.CreateHeap(&desc, &mut heap) } {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, "async texture block creation failed");
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                break;
+            }
+            let Some(h) = heap else {
+                break;
+            };
+            if let Err(e) = crate::host::resident(&host.device, &h).and_then(|()| crate::host::mapped(&host.device)) {
+                tracing::warn!(error = %e, "async texture block residency failed");
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                break;
+            }
+            lock(&TEXTURES).add(h, started);
+        }
+        TEX_BLOCK_BUSY.store(false, Ordering::Relaxed);
+    }
 }
 
 /// A mapped upload buffer's memory.
@@ -679,30 +792,38 @@ unsafe fn texture_in(
     let ripe = if pc { Ripe::ALL } else { Ripe::now() };
     let block_size = if pc { PC_BLOCK } else { texture_block() };
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(pool).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), ripe, || {
-        if pc && crate::residency::upload_refused() {
-            return None;
-        }
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: block_size,
-            Properties: heap_props,
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, pc, "no block of texture memory");
-        }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-        {
-            tracing::warn!(error = %e, pc, "a block of texture memory is not resident");
-            return None;
-        }
-        heap
-    })?;
+    let ((piece, heap, again), need_async) = {
+        let mut guard = lock(pool);
+        let taken = guard.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), ripe, || {
+            if pc && crate::residency::upload_refused() {
+                return None;
+            }
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: block_size,
+                Properties: heap_props,
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, pc, "no block of texture memory");
+            }
+            if let Some(h) = &heap
+                && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+            {
+                tracing::warn!(error = %e, pc, "a block of texture memory is not resident");
+                return None;
+            }
+            heap
+        })?;
+        let need_async = !pc && guard.empty_blocks() < ASYNC_TEX_TARGET.min(SPARES.load(Ordering::Relaxed));
+        (taken, need_async)
+    };
+    if need_async {
+        wake_tex_blocks();
+    }
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken.

@@ -269,6 +269,85 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// microseconds waited before them.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Longest single recording's cumulative translation time since the last
+/// frame-rate line, packed as `(elapsed_us << 24) | calls.min(0xFF_FFFF)`.
+static MAX_REC_PACKED: AtomicU64 = AtomicU64::new(0);
+
+/// Number of coarse op-category timers tracked per `VICTORY_THIN` translation.
+const CATS: usize = 8;
+const CAT_DRAW: usize = 0;
+const CAT_IND: usize = 1;
+const CAT_DISP: usize = 2;
+const CAT_BAR: usize = 3;
+const CAT_COPY: usize = 4;
+const CAT_STATE: usize = 5;
+const CAT_RST: usize = 6;
+const CAT_CLS: usize = 7;
+
+/// Cumulative per-op-category microseconds across all `VICTORY_THIN` threads
+/// since the last frame-rate line (populated when `profiling()` is true).
+static CAT_US: [AtomicU64; CATS] = [const { AtomicU64::new(0) }; CATS];
+/// Cumulative per-draw-phase microseconds across all `VICTORY_THIN` threads
+/// since the last frame-rate line (`crate::draw::THIN_PROF_BUCKETS`).
+static DRAW_US: [AtomicU64; crate::draw::THIN_PROF_BUCKETS] =
+    [const { AtomicU64::new(0) }; crate::draw::THIN_PROF_BUCKETS];
+
+#[derive(Default, Clone, Copy)]
+struct MaxRecDetail {
+    us: u64,
+    calls: u64,
+    cat_us: [u64; CATS],
+    draw_us: [u64; crate::draw::THIN_PROF_BUCKETS],
+}
+
+static MAX_REC_DETAIL: Mutex<MaxRecDetail> = Mutex::new(MaxRecDetail {
+    us: 0,
+    calls: 0,
+    cat_us: [0; CATS],
+    draw_us: [0; crate::draw::THIN_PROF_BUCKETS],
+});
+
+/// Whether lightweight per-category `VICTORY_THIN` + `draw` timing breakdown
+/// is active (true whenever INFO logging is enabled, zero overhead otherwise).
+#[inline]
+pub(crate) fn profiling() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| tracing::enabled!(tracing::Level::INFO))
+}
+
+#[inline]
+fn op_category(op: u64) -> usize {
+    if op == Plain::DRAW as u64
+        || op == Plain::DRAW_INDEXED as u64
+        || op == Plain::DISPATCH_MESH as u64
+        || op == Plain::DISPATCH_MESH_X as u64
+    {
+        CAT_DRAW
+    } else if op == Plain::EXECUTE_INDIRECT as u64 {
+        CAT_IND
+    } else if op == Plain::DISPATCH as u64 || op == Plain::DISPATCH_X as u64 {
+        CAT_DISP
+    } else if op == BARRIER || op == BARRIER_GROUPS || op == Plain::SYNC as u64 {
+        CAT_BAR
+    } else if op == Plain::COPY_BUFFER as u64
+        || op == Plain::COPY_RESOURCE as u64
+        || op == Plain::COPY_RESOURCE_X as u64
+        || op == Plain::COPY_MEMORY as u64
+        || op == Plain::RESOLVE as u64
+        || op == Plain::RESOLVE_QUERIES as u64
+        || op == COPY_TEXTURE
+        || op == CLEAR_RTV
+        || op == CLEAR_DSV
+    {
+        CAT_COPY
+    } else if op == RESET {
+        CAT_RST
+    } else if op == CLOSE {
+        CAT_CLS
+    } else {
+        CAT_STATE
+    }
+}
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -283,6 +362,14 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// Cumulative translation microseconds spent on this recording across chunks.
+    elapsed_us: AtomicU64,
+    /// Cumulative list calls translated on this recording across chunks.
+    calls: AtomicU64,
+    /// Per-op-category cumulative microseconds for this recording.
+    cat_us: [AtomicU64; CATS],
+    /// Per-draw-phase cumulative microseconds for this recording.
+    draw_us: [AtomicU64; crate::draw::THIN_PROF_BUCKETS],
 }
 
 #[derive(Default)]
@@ -312,6 +399,10 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            elapsed_us: AtomicU64::new(0),
+            calls: AtomicU64::new(0),
+            cat_us: [const { AtomicU64::new(0) }; CATS],
+            draw_us: [const { AtomicU64::new(0) }; crate::draw::THIN_PROF_BUCKETS],
         }
     }
 
@@ -384,10 +475,35 @@ impl Recording {
     }
 
     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
+        let prof = profiling();
+        if prof {
+            let _ = crate::draw::thin_prof_take();
+        }
         let began = std::time::Instant::now();
-        let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
+        let (calls, closed, cat_ns) = translate(back, stream, prof, || self.abandoned.load(Acquire));
+        crate::host::flush_thread_retired();
+        let us = began.elapsed().as_micros() as u64;
+        self.elapsed_us.fetch_add(us, Relaxed);
+        self.calls.fetch_add(calls, Relaxed);
+        if prof {
+            for (i, &ns) in cat_ns.iter().enumerate() {
+                let c_us = ns / 1000;
+                if c_us > 0 {
+                    self.cat_us[i].fetch_add(c_us, Relaxed);
+                    CAT_US[i].fetch_add(c_us, Relaxed);
+                }
+            }
+            let draw_ns = crate::draw::thin_prof_take();
+            for (i, &ns) in draw_ns.iter().enumerate() {
+                let d_us = ns / 1000;
+                if d_us > 0 {
+                    self.draw_us[i].fetch_add(d_us, Relaxed);
+                    DRAW_US[i].fetch_add(d_us, Relaxed);
+                }
+            }
+        }
         STATS[0].fetch_add(calls, Relaxed);
-        STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        STATS[1].fetch_add(us, Relaxed);
         closed
     }
 
@@ -405,6 +521,23 @@ impl Recording {
             self.moved.notify_all();
             drop(inner);
             give_back(kept);
+            let us = self.elapsed_us.load(Relaxed);
+            let calls = self.calls.load(Relaxed);
+            let packed = (us << 24) | calls.min(0xFF_FFFF);
+            let prev = MAX_REC_PACKED.fetch_max(packed, Relaxed);
+            if profiling() && packed > prev {
+                let mut detail = held(&MAX_REC_DETAIL);
+                if us > detail.us {
+                    detail.us = us;
+                    detail.calls = calls;
+                    for i in 0..CATS {
+                        detail.cat_us[i] = self.cat_us[i].load(Relaxed);
+                    }
+                    for i in 0..crate::draw::THIN_PROF_BUCKETS {
+                        detail.draw_us[i] = self.draw_us[i].load(Relaxed);
+                    }
+                }
+            }
             STATS[2].fetch_add(1, Relaxed);
             crate::queue::line_moved();
         }
@@ -449,10 +582,17 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    // Cap default worker count at 12 (instead of 16) to curb cross-CCD L3
-    // cache-line bouncing on dual-CCD CPUs while still saturating parallel lists.
-    let default_threads = std::thread::available_parallelism()
-        .map_or(8, |n| n.get().clamp(8, 12));
+    // Use up to 16 workers on high-core-count CPUs (24+ logical processors,
+    // e.g. 16C/32T Ryzen 9950X where 65k calls take ~330 ms total across threads)
+    // and cap at 12 on smaller CPUs to leave cores free for title/submit threads.
+    let default_threads = std::thread::available_parallelism().map_or(8, |n| {
+        let cpus = n.get();
+        if cpus >= 24 {
+            cpus.clamp(12, 16)
+        } else {
+            cpus.clamp(8, 12)
+        }
+    });
     let threads = std::env::var("VICTORY_THIN_THREADS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
@@ -506,11 +646,16 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    let max_packed = MAX_REC_PACKED.swap(0, Relaxed);
+    let max_rec_ms = (max_packed >> 24) as f64 / 1000.0;
+    let max_rec_calls = max_packed & 0xFF_FFFF;
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; \
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads, max list {:.1} ms ({} calls)), {:.1} lists, {:.1} pieces; \
          left in the middle {:.2}; bake inline {:.1} draws ({:.2} ms waited, VICTORY_THIN_BAKE={})",
         s[0],
         s[1] / 1000.0,
+        max_rec_ms,
+        max_rec_calls,
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3],
@@ -518,6 +663,35 @@ pub(crate) fn line(frames: f64) {
         s[5] / 1000.0,
         in_order()
     );
+    if profiling() {
+        let c: [f64; CATS] = std::array::from_fn(|i| CAT_US[i].swap(0, Relaxed) as f64 / frames / 1000.0);
+        let d: [f64; crate::draw::THIN_PROF_BUCKETS] =
+            std::array::from_fn(|i| DRAW_US[i].swap(0, Relaxed) as f64 / frames / 1000.0);
+        let m = std::mem::take(&mut *held(&MAX_REC_DETAIL));
+        tracing::info!(
+            "VICTORY_THIN split/frame (ms, all threads): ops [draw {:.1}, ind {:.1}, disp {:.1}, bar {:.1}, copy {:.1}, state {:.1}, rst {:.1}, cls {:.1}] \
+             draw [pipe {:.1}, tbl_hit {:.1}, tbl_dyn {:.1}, tbl_make {:.1}, tbl_flush {:.1}, roots {:.1}, vbib {:.1}, clamp {:.1}, api {:.1}] \
+             mk [cbv {:.1}, lhit {:.1}, lmiss {:.1}, read {:.1}, null {:.1}]",
+            c[CAT_DRAW], c[CAT_IND], c[CAT_DISP], c[CAT_BAR], c[CAT_COPY], c[CAT_STATE], c[CAT_RST], c[CAT_CLS],
+            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8],
+            d[9], d[10], d[11], d[12], d[13],
+        );
+        if m.us > 0 {
+            let mc: [f64; CATS] = std::array::from_fn(|i| m.cat_us[i] as f64 / 1000.0);
+            let md: [f64; crate::draw::THIN_PROF_BUCKETS] =
+                std::array::from_fn(|i| m.draw_us[i] as f64 / 1000.0);
+            tracing::info!(
+                "VICTORY_THIN max list {:.1} ms ({} calls): ops [draw {:.1}, ind {:.1}, disp {:.1}, bar {:.1}, copy {:.1}, state {:.1}, rst {:.1}, cls {:.1}] \
+                 draw [pipe {:.1}, tbl_hit {:.1}, tbl_dyn {:.1}, tbl_make {:.1}, tbl_flush {:.1}, roots {:.1}, vbib {:.1}, clamp {:.1}, api {:.1}] \
+                 mk [cbv {:.1}, lhit {:.1}, lmiss {:.1}, read {:.1}, null {:.1}]",
+                m.us as f64 / 1000.0,
+                m.calls,
+                mc[CAT_DRAW], mc[CAT_IND], mc[CAT_DISP], mc[CAT_BAR], mc[CAT_COPY], mc[CAT_STATE], mc[CAT_RST], mc[CAT_CLS],
+                md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7], md[8],
+                md[9], md[10], md[11], md[12], md[13],
+            );
+        }
+    }
 }
 
 #[inline]
@@ -910,10 +1084,12 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
-/// Makes the calls of a stream on `list`: how many, and whether the last one
-/// closed it. Once `left` says so only what must not be lost is done.
-fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+/// Makes the calls of a stream on `list`: how many, whether the last one
+/// closed it, and per-category nanoseconds when `prof` is true. Once `left`
+/// says so only what must not be lost is done.
+fn translate(list: This, stream: &[u64], prof: bool, left: impl Fn() -> bool) -> (u64, bool, [u64; CATS]) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
+    let mut cat_ns = [0u64; CATS];
     let mut skip = left();
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
@@ -923,12 +1099,16 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if calls % 64 == 0 {
             skip = left();
         }
+        let op_start = prof.then(std::time::Instant::now);
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
             // SAFETY: a list of ours.
             let uploads = unsafe { &(*list.cast::<List>()).uploads };
             held(uploads).push(block);
+            if let Some(t) = op_start {
+                cat_ns[CAT_STATE] += t.elapsed().as_nanos() as u64;
+            }
             continue;
         }
         if op == EXTERNAL {
@@ -938,12 +1118,18 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             if !skip {
                 super::run_external(list, work);
             }
+            if let Some(t) = op_start {
+                cat_ns[CAT_STATE] += t.elapsed().as_nanos() as u64;
+            }
             continue;
         }
         if skip && op != CLOSE && op != RESET {
             continue;
         }
         if run_plain(op, list, w) {
+            if let Some(t) = op_start {
+                cat_ns[op_category(op)] += t.elapsed().as_nanos() as u64;
+            }
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
@@ -1028,8 +1214,11 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             }
             _ => {}
         }
+        if let Some(t) = op_start {
+            cat_ns[op_category(op)] += t.elapsed().as_nanos() as u64;
+        }
     }
-    (calls, closed)
+    (calls, closed, cat_ns)
 }
 
 /// The table of a list whose calls are written down: that of the others with
@@ -1186,13 +1375,14 @@ mod tests {
         f.put(Plain::TOPOLOGY as u64, &[4]);
         f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
         let s = std::mem::take(&mut f.words);
-        let (calls, closed) = super::translate(std::ptr::null(), &s, || true);
+        let (calls, closed, _) = super::translate(std::ptr::null(), &s, false, || true);
         assert_eq!((calls, closed), (3, false));
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 2));
         // Not let go of, but without a host list behind it: dropped unrun.
         f.put(EXTERNAL, &[Box::into_raw(Box::new(make())) as u64]);
         let s = std::mem::take(&mut f.words);
-        assert_eq!(super::translate(std::ptr::null(), &s, || false), (1, false));
+        let (calls, closed, _) = super::translate(std::ptr::null(), &s, false, || false);
+        assert_eq!((calls, closed), (1, false));
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 3));
         f.recording = None;
     }

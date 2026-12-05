@@ -61,6 +61,11 @@ pub(super) trait Work: Send {
     fn shows(&self) -> bool;
     /// Whether it is a submission.
     fn runs(&self) -> bool;
+    /// Category of blocking wait for sleep-reason telemetry:
+    /// `0` = other/none, `1` = fence wait, `2` = memory value wait, `3` = thin list translation.
+    fn wait_kind(&self) -> usize {
+        0
+    }
     /// Whether it stands for other work, which takes its place in the line
     /// once it is free to go ([`Work::unfold`]).
     fn folded(&self) -> bool {
@@ -269,15 +274,33 @@ impl<W: Work> Lane<W> {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
+                    let slept = Instant::now();
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        STATS[SLEEP_EMPTY].fetch_add(slept.elapsed().as_micros() as u64, Relaxed);
                     } else {
+                        let kind = state.items.front().map_or(0, |e| e.what.wait_kind());
+                        let has_folded = kind == 2 && state.items.iter().any(|e| e.what.folded());
                         // It stands at something the CPU may write without
                         // a call of ours.
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
+                        let timed_out = out.timed_out();
+                        let us = slept.elapsed().as_micros() as u64;
+                        let bucket = match kind {
+                            1 => SLEEP_FENCE,
+                            2 if has_folded => SLEEP_VAL_LISTS,
+                            2 if timed_out => {
+                                STATS[SLEEP_VAL_TIMEOUTS].fetch_add(1, Relaxed);
+                                SLEEP_VAL_POLL
+                            }
+                            2 => SLEEP_VAL_PUSH,
+                            3 => SLEEP_LISTS,
+                            _ => SLEEP_OTHER,
+                        };
+                        STATS[bucket].fetch_add(us, Relaxed);
                         state = back;
-                        if out.timed_out() {
+                        if timed_out {
                             break;
                         }
                     }
@@ -543,7 +566,9 @@ impl Work for Job {
 
     fn met(ask: &Ask) -> bool {
         match ask {
-            &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
+            &Ask::Wait(fence, value) => {
+                crate::fence::completed(fence as This) >= value || crate::host::late_signal_met(fence, value)
+            }
             Ask::Value(wait) => super::value_met(wait),
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
@@ -555,6 +580,15 @@ impl Work for Job {
 
     fn runs(&self) -> bool {
         matches!(self, Job::Run(..) | Job::Joined(..) | Job::Lists(..))
+    }
+
+    fn wait_kind(&self) -> usize {
+        match self {
+            Job::Wait(..) => 1,
+            Job::Value(..) => 2,
+            Job::Lists(..) => 3,
+            _ => 0,
+        }
     }
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
@@ -579,8 +613,13 @@ impl Work for Job {
                 }
             }
             &Job::Wait(fence, value) => {
-                if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
-                    return Err(next);
+                let completed = crate::fence::completed(fence as This) >= value;
+                let in_same = signals.iter().any(|&(f, v)| f == fence && v >= value);
+                if !completed && !in_same {
+                    if !crate::host::late_signal_met(fence, value) {
+                        return Err(next);
+                    }
+                    crate::host::note_cross_queue_fence();
                 }
             }
             Job::Signal(..) => {}
@@ -633,8 +672,13 @@ impl Work for Job {
             ONCE.call_once(|| tracing::warn!("a queue still stood at a wait at a present: it was not met"));
         }
         match self {
+            Job::Wait(fence, value) => {
+                if !forced && crate::fence::completed(fence as This) < value {
+                    crate::host::note_cross_queue_fence();
+                }
+            }
             // (A folded one is unfolded, never done.)
-            Job::Wait(..) | Job::Value(..) | Job::Lists(..) => {}
+            Job::Value(..) | Job::Lists(..) => {}
             Job::Run(queue, lists, order) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
@@ -699,7 +743,7 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// threads of the title waited, in microseconds, for room in the line, at a
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present.
-static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+static STATS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -712,6 +756,15 @@ const BUSY: usize = 8;
 const FORCED: usize = 9;
 /// Parts prepared together with the one before them.
 const JOINED: usize = 10;
+/// Microseconds `victory-submit` spent sleeping in `Lane::serve`, by reason.
+const SLEEP_EMPTY: usize = 11;
+const SLEEP_FENCE: usize = 12;
+const SLEEP_VAL_LISTS: usize = 13;
+const SLEEP_VAL_POLL: usize = 14;
+const SLEEP_VAL_PUSH: usize = 15;
+const SLEEP_VAL_TIMEOUTS: usize = 16;
+const SLEEP_LISTS: usize = 17;
+const SLEEP_OTHER: usize = 18;
 
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
@@ -914,6 +967,21 @@ pub(super) fn wait(this: This, fence: This, value: u64) {
     LANE.push_behind(this as usize, always, Job::Wait(fence as usize, value), || {});
 }
 
+/// Free dynamic descriptor slot watermark below which `present()` temporarily
+/// throttles `VICTORY_SUBMIT_FRAMES > 1` down to `1` so 11-12k-draw city spikes
+/// (~100k dynamic slots/frame) never exhaust NVIDIA's 262,144 dynamic slots,
+/// drop draws, or stall in `settle_for_fence()`, while keeping `0 ms` Present
+/// waits on normal frames.
+const DYNAMIC_LOW_WATERMARK: u32 = 140_000;
+
+fn adaptive_frames_most(configured: usize, min_dynamic_free: u32) -> usize {
+    if configured > 1 && min_dynamic_free < DYNAMIC_LOW_WATERMARK {
+        1
+    } else {
+        configured
+    }
+}
+
 /// A present on queue `this` of `texture`, in the state the lists recorded so
 /// far leave it in.
 pub(super) fn present(
@@ -927,7 +995,13 @@ pub(super) fn present(
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
-    LANE.wait_presents(frames_most());
+    let configured = frames_most();
+    let most = if configured > 1 {
+        adaptive_frames_most(configured, crate::descriptor::min_dynamic_free())
+    } else {
+        configured
+    };
+    LANE.wait_presents(most);
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 
@@ -935,9 +1009,17 @@ pub(super) fn present(
 pub(super) fn line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
     let ms = |i: usize| s[i] / 1000.0 / frames;
+    let slept_total = ms(SLEEP_EMPTY)
+        + ms(SLEEP_FENCE)
+        + ms(SLEEP_VAL_LISTS)
+        + ms(SLEEP_VAL_POLL)
+        + ms(SLEEP_VAL_PUSH)
+        + ms(SLEEP_LISTS)
+        + ms(SLEEP_OTHER);
     tracing::info!(
         "submissions prepared by a thread of ours, per frame (VICTORY_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
-         when one was added (at most {:.0}); that thread worked {:.1} ms; threads of the title waited {:.1} ms for room in the \
+         when one was added (at most {:.0}); that thread worked {:.1} ms, slept {:.1} ms (empty {:.1}, fence {:.1}, val_lists {:.1}, val_poll {:.1} [{:.0}t], val_push {:.1}, lists {:.1}, other {:.1}); \
+         threads of the title waited {:.1} ms for room in the \
          line, {:.1} ms at presents, {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
          submissions were prepared together with the one before them (VICTORY_JOIN_PARTS)",
         s[RUNS] / frames,
@@ -945,6 +1027,15 @@ pub(super) fn line(frames: f64) {
         s[DEPTH] / s[RUNS].max(1.0),
         s[DEEPEST],
         ms(BUSY),
+        slept_total,
+        ms(SLEEP_EMPTY),
+        ms(SLEEP_FENCE),
+        ms(SLEEP_VAL_LISTS),
+        ms(SLEEP_VAL_POLL),
+        s[SLEEP_VAL_TIMEOUTS] / frames,
+        ms(SLEEP_VAL_PUSH),
+        ms(SLEEP_LISTS),
+        ms(SLEEP_OTHER),
         ms(ROOM),
         ms(AT_PRESENT),
         ms(DRAINING),
@@ -1257,5 +1348,15 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn adaptive_present_throttles_only_under_dynamic_descriptor_pressure() {
+        assert_eq!(adaptive_frames_most(2, 200_000), 2);
+        assert_eq!(adaptive_frames_most(2, DYNAMIC_LOW_WATERMARK), 2);
+        assert_eq!(adaptive_frames_most(2, DYNAMIC_LOW_WATERMARK - 1), 1);
+        assert_eq!(adaptive_frames_most(2, 0), 1);
+        assert_eq!(adaptive_frames_most(1, 0), 1);
+        assert_eq!(adaptive_frames_most(0, 0), 0);
     }
 }

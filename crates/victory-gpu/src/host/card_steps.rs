@@ -303,11 +303,23 @@ pub(super) enum FillTo {
     /// Multiple descriptor slots sharing one deduplicated constant-buffer copy
     /// (`VICTORY_CBV_ONCE=1`): every slot is pointed at the same card buffer slice.
     Slots(Vec<(usize, u32)>),
+    /// Same as [`FillTo::Slots`] past 16 sharing slots, with an `AddressHash`
+    /// set so deduplicating per-frame CBVs across 1,000+ draws stays O(1)
+    /// without increasing `size_of::<Step>()`.
+    Many(
+        Box<(
+            Vec<(usize, u32)>,
+            std::collections::HashSet<(usize, u32), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+        )>,
+    ),
     /// A buffer the card can write, filled from its beginning.
     Buffer(ID3D12Resource),
 }
 
 impl FillTo {
+    /// Threshold at which [`FillTo::Slots`] promotes to [`FillTo::Many`] for O(1) dedup.
+    const MANY_AT: usize = 16;
+
     /// Attaches another sharing CBV descriptor `slot` to this fill target.
     /// Returns `false` if the target is a `Buffer` fill rather than CBV slots.
     pub(super) fn add_slot(&mut self, slot: (usize, u32)) -> bool {
@@ -321,7 +333,28 @@ impl FillTo {
             }
             FillTo::Slots(slots) => {
                 if !slots.contains(&slot) {
-                    slots.push(slot);
+                    if slots.len() >= Self::MANY_AT {
+                        let mut vec = std::mem::take(slots);
+                        let mut set: std::collections::HashSet<
+                            (usize, u32),
+                            std::hash::BuildHasherDefault<crate::host::AddressHash>,
+                        > = std::collections::HashSet::with_capacity_and_hasher(
+                            vec.len() * 2,
+                            Default::default(),
+                        );
+                        set.extend(vec.iter().copied());
+                        set.insert(slot);
+                        vec.push(slot);
+                        *self = FillTo::Many(Box::new((vec, set)));
+                    } else {
+                        slots.push(slot);
+                    }
+                }
+                true
+            }
+            FillTo::Many(many) => {
+                if many.1.insert(slot) {
+                    many.0.push(slot);
                 }
                 true
             }
@@ -1410,6 +1443,7 @@ impl Host {
                     match found.map(|idx| &fills[idx].1) {
                         Some(&FillTo::Slot(heap, index)) => To::Slot(heap, index),
                         Some(FillTo::Slots(slots)) => To::Slots(slots.clone()),
+                        Some(FillTo::Many(many)) => To::Slots(many.0.clone()),
                         Some(FillTo::Buffer(buffer)) => To::Buffer(buffer.clone()),
                         None => continue,
                     }
@@ -2169,6 +2203,23 @@ mod tests {
         match target {
             FillTo::Slots(slots) => assert_eq!(slots, vec![(0x1000, 10), (0x1000, 11), (0x2000, 3)]),
             _ => panic!("expected FillTo::Slots"),
+        }
+        // Promoting past 16 unique slots switches to O(1) HashSet-backed `FillTo::Many`
+        // while preserving exact insertion order and deduplicating both early and late slots.
+        let mut many = FillTo::Slot(0x1000, 0);
+        for i in 1..25u32 {
+            assert!(many.add_slot((0x1000, i)));
+        }
+        assert!(many.add_slot((0x1000, 0)));
+        assert!(many.add_slot((0x1000, 15)));
+        assert!(many.add_slot((0x1000, 24)));
+        match many {
+            FillTo::Many(ref inner) => {
+                let expected: Vec<(usize, u32)> = (0..25u32).map(|i| (0x1000, i)).collect();
+                assert_eq!(inner.0, expected);
+                assert_eq!(inner.1.len(), 25);
+            }
+            _ => panic!("expected FillTo::Many past 16 slots"),
         }
     }
 

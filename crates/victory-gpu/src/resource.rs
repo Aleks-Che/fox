@@ -1210,6 +1210,10 @@ pub(crate) struct HostTexture {
     /// Made in place of one with fewer levels: the slots that show that one
     /// are made again once this one was filled whole.
     pub(crate) grown: std::sync::atomic::AtomicBool,
+    /// Monotonic generation bumped when this host copy is replaced (`want_level`),
+    /// evicted (`let_go_idle`), or changes its tiled `first_shown` clamp so
+    /// worker `ListViews` caches invalidate only this texture without a global wipe.
+    pub(crate) view_gen: std::sync::atomic::AtomicU32,
     /// What the last submitted upload put in it.
     pub(crate) holds: std::sync::Arc<Holds>,
     /// Who makes its first upload (`crate::texture::ahead`).
@@ -1265,6 +1269,9 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// A placed view in another format aliases this target texture's memory
+    /// (`alias_of` matched this resource as its source).
+    aliased: std::sync::atomic::AtomicBool,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1403,6 +1410,7 @@ pub(crate) fn want_level(this: This, first: u32) {
     r.host.grown.store(true, Relaxed);
     HELD[2].fetch_add(1, Relaxed);
     if let Some(old) = made.take() {
+        old.0.view_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
         REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
     }
 }
@@ -1458,8 +1466,9 @@ pub(crate) fn hold(this: This) -> Option<Held> {
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
 #[cfg(windows)]
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static TARGETS_AT: std::sync::RwLock<
+    Option<std::collections::HashMap<u64, usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>>,
+> = std::sync::RwLock::new(None);
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1505,9 +1514,9 @@ pub(crate) fn alias_of(this: This) -> Option<Held> {
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
         return None;
     }
-    // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
+    // Under the table's shared lock: a texture leaves it before it is freed.
+    let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
+    let other = *targets.as_ref()?.get(&(r.data() as u64))? as This;
     let o = resource(other);
     const DEPTH: u32 = 0x2;
     let same = one(&o.desc)
@@ -1548,7 +1557,18 @@ pub(crate) fn alias_of(this: This) -> Option<Held> {
     if !same || !crate::object::add_ref_alive(other) {
         return None;
     }
+    o.host.aliased.store(true, Relaxed);
     Some(Held(other))
+}
+
+/// Whether another format-aliased placed view reads from this target texture
+/// via `texture::alias`.
+#[cfg(windows)]
+pub(crate) fn is_alias_source(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    resource(this).host.aliased.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether host copies are made on first use. On by default;
@@ -2187,6 +2207,7 @@ pub(crate) fn let_go_idle() {
     let mut looked = 0;
     let mut unmapped_checked = 0usize;
     let began = std::time::Instant::now();
+    let mut pinned_by_refs = false;
     for at in sweep_batch(&all, from, part).chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
@@ -2221,9 +2242,12 @@ pub(crate) fn let_go_idle() {
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), min_idle, IDLE_FRAMES)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
+                let old = crate::host::long_ago(r.host.used.load(Relaxed), min_idle, IDLE_FRAMES)
+                    && std::sync::Arc::strong_count(host) == 1;
+                if old && crate::host::references(&host.texture) > 1 {
+                    pinned_by_refs = true;
+                }
+                old && crate::host::references(&host.texture) == 1
             });
             if idle {
                 // Under the lock: the next use must not find the staging
@@ -2236,6 +2260,7 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
+            host.view_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
             r.host.gone.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
@@ -2246,6 +2271,9 @@ pub(crate) fn let_go_idle() {
             }
             crate::host::retire(host);
         }
+    }
+    if went > 0 || pinned_by_refs {
+        crate::descriptor::host::bump_texture_view_epoch();
     }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -2400,6 +2428,29 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 
 #[cfg(windows)]
 impl HostTexture {
+    #[cfg(test)]
+    pub(crate) fn plain_for_test(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        flags: u32,
+    ) -> Self {
+        Self {
+            texture,
+            state: std::sync::atomic::AtomicU32::new(0),
+            march_uav: std::sync::OnceLock::new(),
+            bytes: 0,
+            filled: false,
+            tiled: None,
+            base: 0,
+            serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            grown: std::sync::atomic::AtomicBool::new(false),
+            view_gen: std::sync::atomic::AtomicU32::new(0),
+            holds: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            ahead: std::sync::atomic::AtomicU8::new(0),
+            flags,
+            single_subresource: true,
+        }
+    }
+
     /// The march clamp has a fixed format and subresource. A recorded list can
     /// be submitted repeatedly, so its slot is never rewritten for another copy.
     pub(crate) fn march_uav(
@@ -2465,6 +2516,7 @@ impl HostTexture {
             base: 0,
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
+            view_gen: std::sync::atomic::AtomicU32::new(0),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
@@ -2495,6 +2547,7 @@ impl HostTexture {
             base: 0,
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
+            view_gen: std::sync::atomic::AtomicU32::new(0),
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
@@ -2784,6 +2837,7 @@ impl OnDemand {
         };
         let (changed, waiting) = tiled.uploaded(&self.0.texture, held, room(crate::host::host().and_then(|h| h.video_memory())));
         if changed {
+            self.0.view_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
             crate::descriptor::host::levels_changed(memory);
         }
         if waiting {
@@ -2797,6 +2851,7 @@ impl OnDemand {
         if let Some(tiled) = &self.0.tiled
             && tiled.card_wrote(&self.0.texture, levels)
         {
+            self.0.view_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
             crate::descriptor::host::levels_changed(memory);
         }
     }
@@ -2883,6 +2938,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            aliased: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -2892,10 +2948,15 @@ fn hand_out_resource(
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
         if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+            let replaced = {
+                let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
+                targets
+                    .get_or_insert_with(Default::default)
+                    .insert(resource.data() as u64, at)
+            };
+            if replaced.is_some_and(|prev| prev != at) {
+                crate::descriptor::host::bump_texture_view_epoch();
+            }
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -2919,10 +2980,12 @@ impl Drop for Resource {
             crate::texback::released(address);
             textures().remove(&address);
             if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let mut targets = TARGETS_AT.write().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
-                    targets.remove(&at);
+                if let Some(map) = targets.as_mut()
+                    && map.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize))
+                {
+                    map.remove(&at);
                 }
             }
         }
@@ -2952,6 +3015,7 @@ impl Drop for Resource {
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
+            host.view_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
             crate::host::retire(host);
             if let Some(twin) = twin {
                 crate::host::retire(twin);
@@ -3333,8 +3397,8 @@ pub(crate) fn uav_texture_at(address: u64, desc: &[u32; 14], view_format: u32) -
         pc_format(view_format)
     };
     {
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&other) = targets.get(&address) {
+        let targets = TARGETS_AT.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&other) = targets.as_ref().and_then(|map| map.get(&address)) {
             let o = resource(other as This);
             let o_fmt = target_format(pc_format(o.desc.format));
             let w_fmt = target_format(wanted);
@@ -3369,8 +3433,9 @@ pub(crate) fn uav_texture_at(address: u64, desc: &[u32; 14], view_format: u32) -
         // A temporary target at this address may have replaced this texture
         // and since been released. Restore the alias only if the slot is vacant.
         TARGETS_AT
-            .lock()
+            .write()
             .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
             .entry(address)
             .or_insert(existing);
         return Some(existing as This);

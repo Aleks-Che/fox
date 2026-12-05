@@ -366,6 +366,11 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// Precomputed: whether this stage binds `SLOT_MEMORY`.
+    pub(crate) uses_memory: bool,
+    /// Precomputed bitmask of title root slots `< 128` that carry a
+    /// `USER_VIEW_BIAS` user-data word (avoids per-draw linear scans).
+    pub(crate) biased_srvs: u128,
 }
 
 impl Stage {
@@ -373,6 +378,18 @@ impl Stage {
         self.shader
             .translated()
             .expect("host pipelines are made from translated shaders")
+    }
+
+    #[inline]
+    pub(crate) fn srv_biased(&self, slot: u8) -> bool {
+        if slot < 128 {
+            self.biased_srvs & (1u128 << slot) != 0
+        } else {
+            self.translated().host.user_data.iter().any(|u| {
+                u.slot == slot
+                    && u.root == victory_shader::RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
+            })
+        }
     }
 }
 
@@ -395,6 +412,10 @@ pub(crate) struct HostPipeline {
     /// Precomputed check: whether any stage matches the known decoration-bake
     /// shader hashes (`BAKE_PIXEL_SHADERS` / `BAKE_GEOMETRY_SHADERS`).
     pub(crate) is_bake_shader: bool,
+    /// Precomputed check: whether `>= 2` stages share a descriptor-table slot
+    /// with differing static lengths or root-indexed views, requiring
+    /// cross-stage `State::table_extents` computation per draw.
+    pub(crate) needs_table_extents: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -467,12 +488,22 @@ impl HostPipeline {
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
+            let mut biased_srvs = 0u128;
+            for u in &t.user_data {
+                if u.root == victory_shader::RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
+                    && u.slot < 128
+                {
+                    biased_srvs |= 1u128 << u.slot;
+                }
+            }
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                uses_memory: t.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY),
+                biased_srvs,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -663,6 +694,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 is_bake_shader: false,
+                needs_table_extents: false,
                 state: String::new(),
             });
         }
@@ -711,6 +743,8 @@ impl HostPipeline {
                 crate::draw::BAKE_PIXEL_SHADERS.contains(&h)
                     || crate::draw::BAKE_GEOMETRY_SHADERS.contains(&h)
             });
+            let needs_table_extents = bound.len() > 1
+                && crate::draw::TablePlan::needs_extents(bound.iter().map(|s| &s.translated().tables));
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -722,6 +756,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 is_bake_shader,
+                needs_table_extents,
                 state: String::new(),
             });
         }
@@ -833,6 +868,8 @@ impl HostPipeline {
             crate::draw::BAKE_PIXEL_SHADERS.contains(&h)
                 || crate::draw::BAKE_GEOMETRY_SHADERS.contains(&h)
         });
+        let needs_table_extents = bound.len() > 1
+            && crate::draw::TablePlan::needs_extents(bound.iter().map(|s| &s.translated().tables));
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -844,6 +881,7 @@ impl HostPipeline {
             inputs: g.elements(),
             rects: rect_gs.is_some(),
             is_bake_shader,
+            needs_table_extents,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

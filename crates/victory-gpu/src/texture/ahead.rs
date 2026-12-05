@@ -31,10 +31,23 @@ const DONE: u8 = 2;
 pub(crate) const LISTED: u8 = 3;
 
 /// Bytes of title memory on their way at most: past it uploads go into the
-/// lists, as before.
-const MOST: u64 = 96 << 20;
+/// lists, as before. Bounded at 64 MiB (32 MiB on `limited_host_ram`) so async
+/// COPY-queue uploads keep streaming smooth without flooding PCIe/VRAM or
+/// contending with `victory-submit`'s kernel page locks.
+const MOST: u64 = 64 << 20;
 /// Bytes and textures of one submission at most.
 const BATCH: (u64, usize) = (16 << 20, 64);
+
+/// Number of async copy-queue upload workers (`VICTORY_UPLOAD_AHEAD_THREADS`,
+/// 1..=8; default 2 so background detiling does not starve `victory-submit` or
+/// `wide` refresh workers).
+fn worker_count() -> usize {
+    std::env::var("VICTORY_UPLOAD_AHEAD_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(2)
+        .clamp(1, 8)
+}
 
 /// Whether it is on (`VICTORY_UPLOAD_AHEAD`; off).
 pub(crate) fn on() -> bool {
@@ -87,6 +100,21 @@ static BYTES: AtomicU64 = AtomicU64::new(0);
 /// copy had run, the longest; askings turned down; waits of lists.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// Whether the async COPY-queue staging byte budget is currently saturated.
+pub(crate) fn is_full() -> bool {
+    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
+    BYTES.load(Relaxed) >= most
+}
+
+/// Whether mip-upgrade replacements (`copy.grown` / `shows_other`) are routed
+/// through the async COPY queue (`VICTORY_UPLOAD_AHEAD_GROWN=1`; off by default
+/// so upgraded mip levels go through the command list prelude and respect
+/// `VICTORY_SHOW_NEW_LATER` without risking zeroed partial-mip overwrites).
+pub(crate) fn grown_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_AHEAD_GROWN").is_some_and(|v| v == "1"))
+}
+
 /// Takes the first upload of `resource`'s levels from `first` on, `there` of
 /// whose bytes are mapped (`u64::MAX`: not known). `None`: the list's.
 pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
@@ -94,22 +122,33 @@ pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
 }
 
 fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
+    claim_with(resource, first, there, grown_on())
+}
+
+fn claim_with(resource: This, first: u32, there: u64, allow_grown: bool) -> Option<Taken> {
     workers()?;
     let turned_down = || {
         STATS[4].fetch_add(1, Relaxed);
         None
     };
     let copy = crate::resource::host_copy(resource)?;
-    if copy.ahead.load(Relaxed) == PENDING {
-        let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
+    match copy.ahead.load(Relaxed) {
+        PENDING => {
+            let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+            return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
+        }
+        NONE => {}
+        // Already uploaded or claimed by a list (common for `shows_other`
+        // views reusing an existing copy): skip without taking locks or
+        // inflating `turned down`.
+        _ => return None,
     }
     let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
     if !crate::residency::allow_staging_growth(false)
         || BYTES.load(Relaxed) >= most
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
-        || copy.grown.load(Relaxed)
+        || (!allow_grown && copy.grown.load(Relaxed))
         || copy.tiled.is_some()
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || !crate::pool::fresh(&copy.texture)
@@ -203,10 +242,12 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
                     })
                     .ok()?
             };
-            for n in 0..2 {
+            let count = worker_count();
+            for n in 0..count {
                 let worker = Worker::new(&host.device, queue.clone()).ok()?;
                 std::thread::Builder::new().name(format!("uploads ahead {n}")).spawn(move || worker.work()).ok()?;
             }
+            tracing::info!(workers = count, max_mb = MOST >> 20, "async texture copy-queue workers started (VICTORY_UPLOAD_AHEAD=1)");
             Some(Queue(queue))
         })
         .as_ref()
@@ -218,10 +259,21 @@ struct Worker {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
+    event: windows::Win32::Foundation::HANDLE,
 }
 
-// SAFETY: a worker's objects are its thread's own; the queue is free-threaded.
+// SAFETY: a worker's objects and Win32 event handle belong to its thread alone;
+// the command queue is free-threaded.
 unsafe impl Send for Worker {}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if !self.event.is_invalid() {
+            // SAFETY: handle created by `CreateEventW` in `Worker::new`.
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.event) };
+        }
+    }
+}
 
 impl Worker {
     fn new(device: &ID3D12Device, queue: ID3D12CommandQueue) -> windows::core::Result<Worker> {
@@ -231,11 +283,25 @@ impl Worker {
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.Close()?;
-            Ok(Worker { queue, allocator, list, fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? })
+            let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None)?;
+            Ok(Worker {
+                queue,
+                allocator,
+                list,
+                fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
+                event,
+            })
         }
     }
 
     fn work(self) {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // Keep background texture detiling and kernel reads below `victory-submit`
+        // and `wide` refresh workers so streaming never stalls frame pacing.
+        // SAFETY: adjusts only this worker thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();
@@ -275,8 +341,13 @@ impl Worker {
             self.list.Close()?;
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
             self.queue.Signal(&self.fence, value)?;
-            // (Without an event: this waits.)
-            self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            if self.fence.GetCompletedValue() < value {
+                self.fence.SetEventOnCompletion(value, self.event)?;
+                windows::Win32::System::Threading::WaitForSingleObject(
+                    self.event,
+                    windows::Win32::System::Threading::INFINITE,
+                );
+            }
         }
         Ok(())
     }
@@ -316,6 +387,9 @@ fn finish(jobs: Vec<Arc<Job>>) {
         job.staging.note_held();
         job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        if job.staging.first == job.staging.level0 && job.copy.grown.swap(false, Relaxed) {
+            crate::descriptor::host::levels_changed_after(job.staging.memory as u64);
+        }
     }
     for job in &jobs {
         let us = job.asked.elapsed().as_micros() as u64;
@@ -469,5 +543,35 @@ mod tests {
         assert!(drain() >= 1);
         assert!(ran.load(std::sync::atomic::Ordering::Acquire), "job.then callback must run before drain() returns");
         assert_eq!(drain(), 0);
+    }
+
+    #[test]
+    fn grown_mip_upgrade_uploads_ahead_and_clears_grown_flag() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let Some(_host) = crate::host::host() else { return };
+        let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: memory of our own that stays for the test.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(at, 0x3c, whole) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        if !crate::pool::fresh(&copy.texture) {
+            return;
+        }
+        copy.grown.store(true, Relaxed);
+        assert!(
+            claim_with(texture, 0, u64::MAX, false).is_none(),
+            "grown copy must be declined by default when VICTORY_UPLOAD_AHEAD_GROWN is off"
+        );
+        let Some(Taken::New(job)) = claim_with(texture, 0, u64::MAX, true) else {
+            panic!("grown copy should be accepted when allow_grown is true");
+        };
+        send(&job);
+        let _ = drain();
+        assert!(!copy.grown.load(Relaxed), "finish() must clear grown flag and notify levels_changed_after");
+        assert_eq!(copy.ahead.load(Relaxed), DONE);
     }
 }

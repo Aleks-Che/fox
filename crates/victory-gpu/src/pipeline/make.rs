@@ -128,10 +128,11 @@ fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
         Some(DeadRtKind::Skin)
     } else if has(b"CSGenerateHairVB") || has(b"CSGenerateHairIB") {
         Some(DeadRtKind::Hair)
-    } else if has(b"CS_ScreenProbes_TraceRays")
+    } else if (has(b"CS_ScreenProbes_TraceRays")
         && has(b"_BVH")
         && !has(b"Voxels")
-        && !has(b"Fallback")
+        && !has(b"Fallback"))
+        || has(b"CS_DeferredFallback_BVH")
     {
         Some(DeadRtKind::ProbeTraceBvh)
     } else if has(b"CS_RaytraceVBuffer") && !has(b"Voxels") && !has(b"Fallback") {
@@ -155,6 +156,7 @@ fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
         || has(b"CS_Alpha_GenerateShaderBins")
         || has(b"CS_ShadeAlpha_")
         || has(b"CS_ScreenProbes_GenerateShaderBins")
+        || (has(b"CS_ResolveVBuffer_") && !has(b"Voxels") && !has(b"Fallback"))
     {
         Some(DeadRtKind::ProbeHitShade)
     } else if has(b"CS_Primary_ShadeCopy")
@@ -179,11 +181,42 @@ fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
         || has(b"CS_Primary_RegisterAllocationRequests")
         || has(b"CS_Primary_UpdateVirtualTable")
         || has(b"CS_Primary_Activation_Voxels")
+        || has(b"CS_Primary_GenerateShadeArgs")
+        || has(b"CS_Primary_GenerateShaderBins")
+        || has(b"CS_Primary_ClearShadingChangeSignals")
+        || has(b"CS_IrradianceCache_GatherVBuffer")
+        || has(b"CS_IrradianceCache_Gather_Voxels")
+        || has(b"CS_IrradianceCache_Schedule")
+        || has(b"CS_IrradianceCache_GenerateArgs")
+        || has(b"CS_IrradianceCache_GenerateSchedulerDispatchArgs")
+        || has(b"CS_IrradianceCache_GenerateAllocatorDispatchArgs")
+        || has(b"CS_IrradianceCache_GenerateShadeArgs")
+        || has(b"CS_IrradianceCache_GenerateShadeSignalArgs")
+        || has(b"CS_IrradianceCache_GenerateShaderBins")
+        || has(b"CS_IrradianceCache_ClearShadingChangeSignals")
+        || has(b"CS_IrradianceCache_ClearActivation")
+        || has(b"CS_IrradianceCache_InsideGeometryCheck")
+        || has(b"CS_IrradianceCache_ConsumeProbeShadingSignal")
+        || has(b"CS_IrradianceCache_PropagateProbeShadingSignal")
+        || has(b"CS_IrradianceCache_RegisterAllocationRequests")
+        || has(b"CS_IrradianceCache_UpdateVirtualTable")
+        || has(b"CS_IrradianceCache_UpdateActivation")
+        || has(b"CS_IrradianceCache_RadianceCopy")
+        || has(b"CS_IrradianceCache_SpatialFilter")
+        || has(b"CS_Alpha_GenerateArgs")
+        || has(b"CS_Alpha_GenerateShaderBins")
+        || has(b"CS_Alpha_Schedule")
+        || has(b"CS_VirtualTable_SortJobs")
+        || has(b"CS_GatherAlphaVBuffer")
+        || has(b"CS_SpatialFilterAlpha")
+        || has(b"CS_VarianceFilterAlpha")
     {
         Some(DeadRtKind::ConstAmbientPrimaryProbes)
     } else if has(b"CS_ScreenProbes_ActivateProbes")
+        || has(b"CS_ScreenProbes_ActivateRays")
         || has(b"CS_ScreenProbes_EvaluateRayRequests")
         || has(b"CS_ScreenProbes_GenerateRayBins")
+        || has(b"CS_ScreenProbes_GenerateShaderBins")
         || has(b"CS_ScreenProbes_TraceRays_Fallback")
         || has(b"CS_ScreenProbes_TraceRays_Voxels")
         || has(b"CS_ScreenProbe_RayMiss")
@@ -220,6 +253,7 @@ struct DeadRtPolicy {
     skip_dead: bool,
     skip_gather_copy: bool,
     skip_const_gi: bool,
+    skip_screen_probes: bool,
 }
 
 impl DeadRtPolicy {
@@ -229,17 +263,20 @@ impl DeadRtPolicy {
         skip_gather_copy_env: Option<&std::ffi::OsStr>,
         ambient_env: Option<&std::ffi::OsStr>,
         skip_const_gi_env: Option<&std::ffi::OsStr>,
+        skip_screen_probes_env: Option<&std::ffi::OsStr>,
     ) -> Self {
         let builder_on = builder_env.is_some_and(|v| v == "1");
         let skip_dead = !builder_on && skip_dead_env.is_some_and(|v| v == "1");
         let skip_gather_copy = !builder_on && skip_gather_copy_env.is_some_and(|v| v == "1");
-        let skip_const_gi = skip_dead
-            && ambient_is_constant(ambient_env)
-            && skip_const_gi_env.is_some_and(|v| v == "1");
+        let const_amb = skip_dead && ambient_is_constant(ambient_env);
+        let skip_const_gi = const_amb && skip_const_gi_env.is_some_and(|v| v == "1");
+        let skip_screen_probes =
+            skip_const_gi || (const_amb && skip_screen_probes_env.is_some_and(|v| v == "1"));
         Self {
             skip_dead,
             skip_gather_copy,
             skip_const_gi,
+            skip_screen_probes,
         }
     }
 
@@ -252,12 +289,14 @@ impl DeadRtPolicy {
                 std::env::var_os("VICTORY_RT_SKIP_GATHER_COPY").as_deref(),
                 std::env::var_os("VICTORY_AMBIENT").as_deref(),
                 std::env::var_os("VICTORY_RT_SKIP_CONST_GI").as_deref(),
+                std::env::var_os("VICTORY_RT_SKIP_SCREEN_PROBES").as_deref(),
             );
             if policy.skip_dead || policy.skip_gather_copy {
                 tracing::info!(
                     skip_dead = policy.skip_dead,
                     skip_gather_copy = policy.skip_gather_copy,
                     skip_const_gi = policy.skip_const_gi,
+                    skip_screen_probes = policy.skip_screen_probes,
                     "opt-in ray-tracing compute pass skipping enabled while BVH builder is off"
                 );
             }
@@ -296,7 +335,7 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
             Some(DeadRtKind::ConstAmbientPrimaryProbes) if policy.skip_const_gi => {
                 return Some("primary diffuse probe pass under constant ambient without BVH, left out");
             }
-            Some(DeadRtKind::ConstAmbientScreenProbes) if policy.skip_const_gi => {
+            Some(DeadRtKind::ConstAmbientScreenProbes) if policy.skip_screen_probes => {
                 return Some("screen-probe diffuse GI pass under constant ambient without BVH, left out");
             }
             _ => {}
@@ -1217,6 +1256,22 @@ mod tests {
             Some(DeadRtKind::ProbeHitShade)
         );
         assert_eq!(
+            dead_rt_kind(b"..\0sr_tracing:CS_ResolveVBuffer_ddc66de0_Wrapped\0.."),
+            Some(DeadRtKind::ProbeHitShade)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0indirect_diffuse_lighting:CS_ResolveVBuffer_ce96dfbc_Wrapped\0.."),
+            Some(DeadRtKind::ProbeHitShade)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0sr_tracing:CS_ResolveVBuffer_Voxels_8e44c65a_Wrapped\0.."),
+            None
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0indirect_diffuse_lighting:CS_ResolveVBuffer_Voxels_07b1ef79_Wrapped\0.."),
+            None
+        );
+        assert_eq!(
             dead_rt_kind(b"..\0indirect_light_probes:CS_Primary_ShadeCopy_a40799d4_Wrapped\0.."),
             Some(DeadRtKind::ConstAmbientPrimaryProbes)
         );
@@ -1255,7 +1310,7 @@ mod tests {
         );
         assert_eq!(
             dead_rt_kind(b"..\0indirect_light_probes:CS_SpatialFilterAlpha_08e7839f_Wrapped\0.."),
-            None
+            Some(DeadRtKind::ConstAmbientPrimaryProbes)
         );
         assert_eq!(
             dead_rt_kind(b"..\0indirect_light_probes:CS_IrradianceCache_IntegrateIrradianceSH_cb05754f_Wrapped\0.."),
@@ -1264,6 +1319,22 @@ mod tests {
         assert_eq!(
             dead_rt_kind(b"..\0indirect_light_probes:CS_LightMixer_SampleIrradianceCache_72e643bc_Wrapped\0.."),
             None
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0indirect_diffuse_lighting:CS_DeferredFallback_BVH_12345678_Wrapped\0.."),
+            Some(DeadRtKind::ProbeTraceBvh)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0indirect_light_probes:CS_IrradianceCache_GatherVBuffer_WithFar_12345678_Wrapped\0.."),
+            Some(DeadRtKind::ConstAmbientPrimaryProbes)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0indirect_light_probes:CS_Alpha_GenerateArgs_5b659025_Wrapped\0.."),
+            Some(DeadRtKind::ConstAmbientPrimaryProbes)
+        );
+        assert_eq!(
+            dead_rt_kind(b"..\0indirect_diffuse_lighting:CS_ScreenProbes_ActivateRays_39f0e9ae_Wrapped\0.."),
+            Some(DeadRtKind::ConstAmbientScreenProbes)
         );
         assert_eq!(
             dead_rt_kind(b"..\0rtdirectionalshadows:CS_RTDistantShadowTrace32_Tiled_d6296256_Wrapped\0.."),
@@ -1282,27 +1353,48 @@ mod tests {
     #[test]
     fn dead_rt_policy_respects_bvh_builder_and_opt_in_flags() {
         use std::ffi::OsStr;
-        let off = DeadRtPolicy::from_env(None, None, None, None, None);
-        assert!(!off.skip_dead && !off.skip_gather_copy && !off.skip_const_gi);
+        let off = DeadRtPolicy::from_env(None, None, None, None, None, None);
+        assert!(!off.skip_dead && !off.skip_gather_copy && !off.skip_const_gi && !off.skip_screen_probes);
         let dead_dynamic = DeadRtPolicy::from_env(
             Some(OsStr::new("0")),
             Some(OsStr::new("1")),
             None,
             Some(OsStr::new("0.8")),
             None,
+            Some(OsStr::new("1")),
         );
-        assert!(dead_dynamic.skip_dead && !dead_dynamic.skip_gather_copy && !dead_dynamic.skip_const_gi);
+        assert!(
+            dead_dynamic.skip_dead
+                && !dead_dynamic.skip_gather_copy
+                && !dead_dynamic.skip_const_gi
+                && !dead_dynamic.skip_screen_probes
+        );
         let dead_const_default = DeadRtPolicy::from_env(
             Some(OsStr::new("0")),
             Some(OsStr::new("1")),
             None,
             Some(OsStr::new("constant:0.55")),
             None,
+            None,
         );
         assert!(
             dead_const_default.skip_dead
                 && !dead_const_default.skip_gather_copy
                 && !dead_const_default.skip_const_gi
+                && !dead_const_default.skip_screen_probes
+        );
+        let dead_screen_probes_only = DeadRtPolicy::from_env(
+            Some(OsStr::new("0")),
+            Some(OsStr::new("1")),
+            None,
+            Some(OsStr::new("constant:0.55")),
+            None,
+            Some(OsStr::new("1")),
+        );
+        assert!(
+            dead_screen_probes_only.skip_dead
+                && !dead_screen_probes_only.skip_const_gi
+                && dead_screen_probes_only.skip_screen_probes
         );
         let dead_const_opt_in = DeadRtPolicy::from_env(
             Some(OsStr::new("0")),
@@ -1310,11 +1402,13 @@ mod tests {
             None,
             Some(OsStr::new("constant:0.55")),
             Some(OsStr::new("1")),
+            None,
         );
         assert!(
             dead_const_opt_in.skip_dead
                 && !dead_const_opt_in.skip_gather_copy
                 && dead_const_opt_in.skip_const_gi
+                && dead_const_opt_in.skip_screen_probes
         );
         let const_disabled = DeadRtPolicy::from_env(
             Some(OsStr::new("0")),
@@ -1322,15 +1416,27 @@ mod tests {
             Some(OsStr::new("1")),
             Some(OsStr::new("constant:0.55")),
             Some(OsStr::new("0")),
+            Some(OsStr::new("0")),
         );
-        assert!(const_disabled.skip_dead && const_disabled.skip_gather_copy && !const_disabled.skip_const_gi);
+        assert!(
+            const_disabled.skip_dead
+                && const_disabled.skip_gather_copy
+                && !const_disabled.skip_const_gi
+                && !const_disabled.skip_screen_probes
+        );
         let with_bvh = DeadRtPolicy::from_env(
             Some(OsStr::new("1")),
             Some(OsStr::new("1")),
             Some(OsStr::new("1")),
             Some(OsStr::new("constant:0.55")),
             Some(OsStr::new("1")),
+            Some(OsStr::new("1")),
         );
-        assert!(!with_bvh.skip_dead && !with_bvh.skip_gather_copy && !with_bvh.skip_const_gi);
+        assert!(
+            !with_bvh.skip_dead
+                && !with_bvh.skip_gather_copy
+                && !with_bvh.skip_const_gi
+                && !with_bvh.skip_screen_probes
+        );
     }
 }

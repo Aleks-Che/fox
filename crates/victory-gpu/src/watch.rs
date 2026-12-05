@@ -1662,7 +1662,7 @@ pub(crate) fn ask_more_all(ranges: &[(usize, usize)], view_ranges: &[(usize, usi
 /// Maximum span (in 64 KiB pages) queried by a single `GetWriteWatch` task
 /// when `VICTORY_ASK_SPREAD=1`: splits giant contiguous pools (e.g. the 174 MiB
 /// main heap) into ~3 parallel tasks while keeping <=64 MiB streaming buffers
-/// in a single syscall (16 MiB chunking added +91 extra syscalls/frame).
+/// in a single syscall (32/16 MiB chunking amplified kernel MM lock contention).
 const SPREAD_CHUNK: usize = (64 << 20) / PAGE;
 
 /// Single-pass [`ask_once_all`] execution on filtered, start-sorted, non-contained
@@ -8584,6 +8584,9 @@ mod rearm_tests {
             (210, 230),
             (250, 265),
             (280, 285),
+            (300, 340),
+            (360, 390),
+            (410, 415),
         ];
         let buckets = super::split_view_buckets(&merged, true);
         PORT_GUARD_IN_TEST.set(prev_port);

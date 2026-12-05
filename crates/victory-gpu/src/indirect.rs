@@ -640,15 +640,16 @@ fn record_clamp_with(
     let wait = wait && waits;
     if let Some(l7) = list7 {
         // Pure Enhanced `D3D12_BUFFER_BARRIER` path: eliminates global `UAV(NULL)`
-        // stalls and uses a zero-flush `NO_ACCESS` WAR barrier on `dst` when reused.
+        // stalls while using `SYNC_ALL` + `COMMON -> COMMON` on the specific source
+        // and count buffers (safe across compute, graphics, copy, and ClearUAV).
         unsafe {
             let mut pre: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(4);
             if wait {
                 pre.push(D3D12_BUFFER_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
+                    SyncBefore: D3D12_BARRIER_SYNC_ALL,
                     SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                    AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                    AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
                     pResource: std::mem::ManuallyDrop::new(Some(src.clone())),
                     Offset: 0,
                     Size: u64::MAX,
@@ -657,10 +658,10 @@ fn record_clamp_with(
                     && cbuf.as_raw() != src.as_raw()
                 {
                     pre.push(D3D12_BUFFER_BARRIER {
-                        SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING,
+                        SyncBefore: D3D12_BARRIER_SYNC_ALL,
                         SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
                         pResource: std::mem::ManuallyDrop::new(Some(cbuf.clone())),
                         Offset: 0,
                         Size: u64::MAX,
@@ -682,8 +683,8 @@ fn record_clamp_with(
                 pre.push(D3D12_BUFFER_BARRIER {
                     SyncBefore: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
                     SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    AccessBefore: D3D12_BARRIER_ACCESS_NO_ACCESS,
-                    AccessAfter: D3D12_BARRIER_ACCESS_NO_ACCESS,
+                    AccessBefore: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                    AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                     pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
                     Offset: 0,
                     Size: u64::MAX,

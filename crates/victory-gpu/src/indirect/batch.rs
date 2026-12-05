@@ -336,20 +336,20 @@ pub(super) fn record(
     // the sources and the table are read in the common state (promoted).
     unsafe {
         if let (Some(l7), Some(srcs)) = (list7, narrow_sources) {
+            let _ = graphics_stored;
             if wait && (!srcs.is_empty() || budget_res.is_some()) {
-                let sync_before = if graphics_stored {
-                    D3D12_BARRIER_SYNC_ALL_SHADING
-                } else {
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING
-                };
                 let mut barriers: Vec<D3D12_BUFFER_BARRIER> =
                     Vec::with_capacity(srcs.len() + usize::from(budget_res.is_some()));
                 for &res in srcs {
+                    // Per-buffer Enhanced barrier with `SYNC_ALL` + `COMMON -> COMMON`
+                    // eliminates legacy global `UAV(NULL)` full-GPU stalls while safely
+                    // synchronizing Compute, Graphics, `CopyBufferRegion`, and `ClearUAV`
+                    // writes to the title's indirect argument buffers.
                     barriers.push(D3D12_BUFFER_BARRIER {
-                        SyncBefore: sync_before,
+                        SyncBefore: D3D12_BARRIER_SYNC_ALL,
                         SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
                         pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
                         Offset: 0,
                         Size: u64::MAX,
