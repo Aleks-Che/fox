@@ -352,11 +352,11 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                     }));
                 }
                 for &i in &flight.order {
-                    for &(_, at, [row, rows, pitch]) in &flight.lists[i].host().deferred().backs {
+                    for &(_, at, shape) in &flight.lists[i].host().deferred().backs {
                         out.push(Writer {
                             shadow: None,
                             from: at,
-                            to: at + rows.saturating_sub(1) * pitch + row,
+                            to: at + shape.guest_bytes(),
                             copy: false,
                         });
                     }
@@ -1031,10 +1031,14 @@ enum To {
 /// are copied into `between` (source, offset in it, offset in `between`,
 /// bytes), then `writes` out of it (destination, offset in it, offset in
 /// `between`, bytes). `between` is left readable as constants (and must be
-/// so, unless this is the `first` level), the others in the common state,
+/// so, unless this is the first level), the others in the common state,
 /// as the submission's lists expect them.
+///
+/// Pass `first_uav = Some(extra)` for the first level to emit resource-scoped
+/// UAV barriers covering `reads`, `writes`, and any buffers touched only by
+/// later levels (`extra`). Pass `None` for subsequent levels.
 fn record(
-    first: bool,
+    first_uav: Option<&[&ID3D12Resource]>,
     list: &ID3D12GraphicsCommandList,
     between: &ID3D12Resource,
     reads: &[(&ID3D12Resource, u64, u64, u64)],
@@ -1060,17 +1064,15 @@ fn record(
     // them. The buffers start in the common state (the list is the first of
     // its call) and are promoted by their first use.
     unsafe {
-        if first {
-            // What earlier lists' shaders wrote, first.
-            crate::barstat::rb(list, &[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                        pResource: std::mem::ManuallyDrop::new(None),
-                    }),
-                },
-            }]);
+        if let Some(extra_uav) = first_uav {
+            // What earlier lists' shaders wrote to the buffers these levels
+            // read or overwrite, first.
+            let uav = crate::host::scoped_uav_barriers(
+                sources.iter().copied().chain(dests.iter().copied()).chain(extra_uav.iter().copied()),
+            );
+            if !uav.is_empty() {
+                crate::barstat::rb(list, &uav);
+            }
         } else {
             crate::barstat::rb(list, &[transition(between, constants, dest)]);
         }
@@ -1163,28 +1165,119 @@ pub(super) struct Taken {
 /// steps took: 88 ms a frame against 94 without the check, and 95 without card
 /// steps (the frame waits on the card; runs at one place, within their
 /// spread). Only with `VICTORY_CARD_STEPS_LEARN=1`; off by default.
+///
+/// A page learned in loading stays learned, and every submission with a fill
+/// there waits from then on, even when the title never writes it late again.
+/// With `VICTORY_LEARN_FORGET=N` (8 when unset, 0 never) a submission refused
+/// for a learned page keeps what its fills there read when it was refused;
+/// once the wait is over that is compared with title memory, and a page found
+/// the same N times running is forgotten. A difference starts its count
+/// again. A forgotten page is back on the card, compared at landing, and
+/// learned again if it differs. Each time a page is learned again the waits
+/// it needs double, so a page the title really writes late now and then is
+/// drawn with old bytes a few times and then stays learned.
 mod late {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     const PAGE: usize = 4096;
 
-    static PAGES: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+    /// Learned pages, and how many waits running each was found the same
+    /// after ([`waited`]).
+    static PAGES: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
+    /// Pages forgotten ([`waited`]), for counting the ones learned again.
+    static FORGOTTEN: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
+    /// What the refused submission's fills of learned pages read (place,
+    /// bytes) when it was refused.
+    static HELD: Mutex<Vec<(usize, Vec<u8>)>> = Mutex::new(Vec::new());
     /// Fills done on the card compared, found written again, submissions
     /// refused for a learned page; pages learned in all; fills done on the CPU
     /// compared, found written again; fills put off to the card's turn, and
-    /// the submissions with them ([`super::put_off`]).
-    pub(super) static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    /// the submissions with them ([`super::put_off`]); fills of learned pages
+    /// compared after a wait, found written; pages forgotten in all, learned
+    /// again in all.
+    pub(super) static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_STEPS_LEARN").is_some_and(|v| v == "1"))
     }
 
+    /// `VICTORY_LEARN_FORGET`: the waits a learned page is found the same
+    /// after before it is forgotten the first time; 0 never.
+    pub(super) fn forget() -> u32 {
+        static N: OnceLock<u32> = OnceLock::new();
+        *N.get_or_init(|| std::env::var("VICTORY_LEARN_FORGET").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
+    }
+
     /// Whether the title was found writing a page of `[from, to)` late.
     pub(super) fn written(from: usize, to: usize) -> bool {
         let pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
-        pages.as_ref().is_some_and(|p| (from / PAGE..to.div_ceil(PAGE)).any(|page| p.contains(&page)))
+        pages.as_ref().is_some_and(|p| (from / PAGE..to.div_ceil(PAGE)).any(|page| p.contains_key(&page)))
+    }
+
+    /// A submission is refused for a learned page: what its fill of
+    /// `[src, src + len)` reads now is kept for [`waited`].
+    pub(super) fn hold(src: usize, len: usize) {
+        let mut now = vec![0; len];
+        if crate::host::read_into(src as *const u8, &mut now) {
+            HELD.lock().unwrap_or_else(|e| e.into_inner()).push((src, now));
+        }
+    }
+
+    /// The refused submission's wait is over (`waited`), or it did not wait:
+    /// what [`hold`] kept compared with title memory now.
+    pub(super) fn waited(waited: bool) {
+        let held = std::mem::take(&mut *HELD.lock().unwrap_or_else(|e| e.into_inner()));
+        if !waited || held.is_empty() {
+            return;
+        }
+        let n = forget();
+        let mut now = Vec::new();
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pages) = pages.as_mut() else { return };
+        for (src, then) in held {
+            now.clear();
+            now.resize(then.len(), 0);
+            if !crate::host::read_into(src as *const u8, &mut now) {
+                continue;
+            }
+            COUNTS[8].fetch_add(1, Ordering::Relaxed);
+            let same = now == then;
+            if !same {
+                COUNTS[9].fetch_add(1, Ordering::Relaxed);
+            }
+            for page in src / PAGE..(src + then.len()).div_ceil(PAGE) {
+                let Some(clean) = pages.get_mut(&page) else { continue };
+                *clean = if same { *clean + 1 } else { 0 };
+                let mut forgotten = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
+                let times = forgotten.get_or_insert_with(Default::default).entry(page).or_insert(0);
+                if *clean < n.saturating_mul(1 << (*times).min(10)) {
+                    continue;
+                }
+                *times += 1;
+                drop(forgotten);
+                let waits = *clean;
+                pages.remove(&page);
+                COUNTS[10].fetch_add(1, Ordering::Relaxed);
+                tracing::info!(
+                    page = format_args!("{:#x}", page * PAGE),
+                    fill = format_args!("{src:#x}+{:#x}", then.len()),
+                    "card steps: a learned page was found the same after {waits} waits running (VICTORY_LEARN_FORGET); \
+                     fills there go on the card again"
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn forget_pages(from: usize, to: usize) {
+        let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(p) = pages.as_mut() {
+            for page in from / PAGE..to.div_ceil(PAGE) {
+                p.remove(&page);
+            }
+        }
     }
 
     /// The submission has landed: what the fills of `sent` (place, length,
@@ -1251,17 +1344,28 @@ mod late {
         let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
         let pages = pages.get_or_insert_with(Default::default);
         for page in from / PAGE..to.div_ceil(PAGE) {
-            if pages.insert(page) {
+            if pages.insert(page, 0).is_none() {
                 COUNTS[3].fetch_add(1, Ordering::Relaxed);
+                let forgotten = FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
+                let again = forgotten.as_ref().is_some_and(|f| f.get(&page).is_some_and(|&t| t > 0));
+                if again {
+                    COUNTS[11].fetch_add(1, Ordering::Relaxed);
+                }
                 tracing::info!(
                     page = format_args!("{:#x}", page * PAGE),
                     fill = format_args!("{from:#x}+{:#x}", to - from),
                     by,
+                    again,
                     "card steps: the title wrote a constant buffer after the submission that reads it was sent; fills \
                      there wait from now on"
                 );
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset() {
+        *PAGES.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -1278,6 +1382,14 @@ const WRITTEN_LATE: &str = "a fill reads a place the title was found writing aft
 ///
 /// In play every submission that still waited waited for this, with the
 /// card idle behind us.
+/// The submission [`Host::card_steps`] gave nothing for is past its wait for
+/// flights (`waited`), or did not wait ([`late`]).
+pub(super) fn waited(waited: bool) {
+    if late::on() && late::forget() > 0 {
+        late::waited(waited);
+    }
+}
+
 pub(super) mod put_off {
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1422,13 +1534,16 @@ impl Slots {
     /// the same one, in the steps' order.)
     pub(super) fn write(self) {
         let Slots { ops, between, parts } = self;
+        // SAFETY: a live buffer.
+        let buffer_gpu = unsafe { between.GetGPUVirtualAddress() };
         crate::land::each_view(true, parts, &|part| {
-            for &(heap, index, gpu, len) in &ops {
-                if index as usize / 4 % parts == part {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(heap, index, &between, gpu, len);
-                }
-            }
+            crate::descriptor::constant_slots_batch(
+                &between,
+                buffer_gpu,
+                ops.iter()
+                    .copied()
+                    .filter(|&(_, index, _, _)| index as usize / 4 % parts == part),
+            );
         });
     }
 }
@@ -1465,13 +1580,15 @@ impl Taken {
 
     /// The submission has run and landed: the list and its buffer are free.
     pub(super) fn landed(self) {
-        if let Some(back) = &self.own.back {
-            late::landed(&self.sent, back);
+        if late::on() {
+            if let Some(back) = &self.own.back {
+                late::landed(&self.sent, back);
+            }
+            late::landed_cpu(&self.cpu);
         }
-        late::landed_cpu(&self.cpu);
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
-        drop(std::mem::take(&mut *self.own.list.deferred()));
+        self.own.list.deferred().clear();
         POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
     }
 }
@@ -1547,6 +1664,15 @@ impl Host {
                 }))
         {
             late::COUNTS[2].fetch_add(1, Ordering::Relaxed);
+            if late::forget() > 0 {
+                for d in &does {
+                    if let Does::Fill { src, len, .. } = *d
+                        && late::written(src, src + len)
+                    {
+                        late::hold(src, len);
+                    }
+                }
+            }
             return Err(WRITTEN_LATE);
         }
         if chosen.is_empty() && served.is_empty() && forwards.is_empty() {
@@ -1712,6 +1838,21 @@ impl Host {
             Some(level) => level + 1,
             None => u32::from(!forwards.is_empty()),
         };
+        // Collect buffers touched only by later levels so level 0 emits one
+        // deduplicated resource-scoped UAV barrier batch covering all levels.
+        let mut later_uav: Vec<&ID3D12Resource> = Vec::new();
+        if levels > 1 {
+            for s in read_spans.iter().filter(|s| s.level > 0) {
+                later_uav.push(&read_from[s.first].buffer);
+            }
+            for op in ops.iter().filter(|op| op.level > 0) {
+                match &op.to {
+                    To::Copy(to, _) => later_uav.push(&to.buffer),
+                    To::Buffer(buffer, _) => later_uav.push(buffer),
+                    To::Slot(..) => {}
+                }
+            }
+        }
         for level in 0..levels {
             // One copy for each span of places of this level.
             let mut reads: Vec<(&ID3D12Resource, u64, u64, u64)> = read_spans
@@ -1738,7 +1879,8 @@ impl Host {
                     To::Slot(..) => {}
                 }
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
+            let first_uav = (level == 0).then_some(later_uav.as_slice());
+            record(first_uav, &own.list.list, &own.between, &reads, &writes);
         }
         // What the fills read, read back ([`late`]): each place once, and
         // where its bytes are in the buffer between.
@@ -1779,14 +1921,16 @@ impl Host {
             // several threads, a slot always on the same one, in the steps'
             // order.)
             crate::land::each_under(parts, &|part| {
-                for op in &ops {
-                    if let To::Slot(heap, index) = &op.to
-                        && *index as usize / 4 % parts == part
-                    {
-                        // (A heap that is gone: nothing can read the slot.)
-                        crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
-                    }
-                }
+                crate::descriptor::constant_slots_batch(
+                    &own.between,
+                    gpu,
+                    ops.iter().filter_map(|op| match op.to {
+                        To::Slot(heap, index) if index as usize / 4 % parts == part => {
+                            Some((heap, index, gpu + op.at, op.len as u32))
+                        }
+                        _ => None,
+                    }),
+                );
             });
             None
         };
@@ -1937,7 +2081,7 @@ pub(super) fn log(frames: f64) {
         let c: Vec<f64> = late::COUNTS
             .iter()
             .enumerate()
-            .map(|(i, c)| if i == 3 { 0.0 } else { c.swap(0, Ordering::Relaxed) as f64 / frames })
+            .map(|(i, c)| if matches!(i, 3 | 10 | 11) { 0.0 } else { c.swap(0, Ordering::Relaxed) as f64 / frames })
             .collect();
         tracing::info!(
             "card steps, places the title writes after sending (VICTORY_CARD_STEPS_LEARN), per frame: {:.1} fills on the card \
@@ -1953,6 +2097,17 @@ pub(super) fn log(frames: f64) {
             c[6],
             c[7]
         );
+        if late::forget() > 0 {
+            tracing::info!(
+                "card steps, learned pages let go (VICTORY_LEARN_FORGET={}), per frame: {:.2} fills of learned pages \
+                 compared after their wait, {:.2} found written; in all {} pages forgotten, {} learned again",
+                late::forget(),
+                c[8],
+                c[9],
+                late::COUNTS[10].load(Ordering::Relaxed),
+                late::COUNTS[11].load(Ordering::Relaxed)
+            );
+        }
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -2101,13 +2256,25 @@ mod tests {
         plan(does, 2, true, &mut None).unwrap()
     }
 
+    /// The tests of the learned pages run one at a time, the registry
+    /// forgotten between them: the pages are global, and heap reuse gives
+    /// one test's leftovers to the next.
+    fn learned_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        late::reset();
+        guard
+    }
+
     /// A place written between sending and landing is learned, page by page;
     /// one left alone is not.
     #[test]
     fn places_written_after_sending_are_learned() {
+        let _guard = learned_test_lock();
         // Two pages of memory of our own, page-aligned, as title memory.
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
+        late::forget_pages(page, page + 2 * 4096);
         let (kept, changed) = (page, page + 4096 + 64);
         // What the card read: the bytes as they were, at 0 and 256 of the
         // buffer between.
@@ -2128,8 +2295,10 @@ mod tests {
     /// again before landing, is learned; one that still matches is not.
     #[test]
     fn fills_done_on_the_cpu_are_learned_too() {
+        let _guard = learned_test_lock();
         let memory = vec![0u8; 4 * 4096];
         let page = (memory.as_ptr() as usize).next_multiple_of(4096);
+        late::forget_pages(page, page + 2 * 4096);
         let (kept, changed) = (page + 16, page + 4096 + 0xbd0);
         // The upload memory each was filled into: the bytes as they were.
         let upload = vec![0u8; 1024];
@@ -2470,14 +2639,14 @@ mod tests {
         let own = host.own_list().unwrap();
         // Within `a` (there and back), from `a` to `b`, and a read alone.
         record(
-            true,
+            Some(&[]),
             &own.list.list,
             &own.between,
             &[(&a, 33, 0, 100), (&a, 2000, 256, 100), (&a, 5001, 512, 7), (&a, 9, 1024, 4)],
             &[(&a, 2000, 0, 100), (&a, 33, 256, 100), (&b, 77, 512, 7)],
         );
         // A level behind it, of what it wrote.
-        record(false, &own.list.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
+        record(None, &own.list.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
         own.list.close();
         // A list behind it that uses the buffers in other ways.
         let next = host.new_list().unwrap();
@@ -2775,14 +2944,14 @@ void main() {
         let own = host.own_list().unwrap();
         // Level 0: fill slot 0 (`+0`) from `+0x10`, and copy `+0x200 -> +0x50` in `uav_buf`.
         record(
-            true,
+            Some(&[]),
             &own.list.list,
             &own.between,
             &[(&uav_buf, 0x10, 0, 0x20), (&uav_buf, 0x200, 256, 0x20)],
             &[(&chunk0, 0, 0, 0x20), (&uav_buf, 0x50, 256, 0x20)],
         );
         // Level 1: fill slot 2 (`+512`) in the SAME shared_scratch chunk from `+0x50`.
-        record(false, &own.list.list, &own.between, &[(&uav_buf, 0x50, 512, 0x20)], &[(&chunk1, 512, 512, 0x20)]);
+        record(None, &own.list.list, &own.between, &[(&uav_buf, 0x50, 512, 0x20)], &[(&chunk1, 512, 512, 0x20)]);
         own.list.close();
 
         let (out_buf, out_data) = host.shared_buffer(256).unwrap();
@@ -3005,5 +3174,105 @@ void main() {
             assert_eq!(refused, ROUNDS as u64, "expected 1 refusal per round with VICTORY_SCRATCH_SHARED=0");
             assert_eq!(fills_done, 0);
         }
+    }
+
+    #[test]
+    fn scoped_uav_barriers_sync_multilevel_uav_writes_on_gpu() {
+        let Some(host) = host() else {
+            return;
+        };
+        // A compute shader writes two distinct UAV buffers: `src_l0` (read at
+        // level 0) and `src_l1` (read ONLY at level 1). Level 0 passes `src_l1`
+        // via `extra_uav` so its single resource-scoped UAV barrier batch
+        // synchronizes both buffers before any copy runs.
+        const UAV_WRITER: &str = r#"
+#define RS "UAV(u0), UAV(u1)"
+RWByteAddressBuffer a : register(u0);
+RWByteAddressBuffer b : register(u1);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    uint acc = tid.x + 1u;
+    [loop]
+    for (uint i = 0u; i < 4000u; ++i) {
+        acc = acc * 1664525u + 1013904223u;
+    }
+    if (tid.x == 0u && (acc | 1u) != 0u) {
+        a.Store4(0, uint4(0x11223344u, 0x55667788u, 0x99aabbccu, 0xddeeff00u));
+        b.Store4(0, uint4(0x01020304u, 0x05060708u, 0x090a0b0cu, 0x0d0e0f10u));
+    }
+}
+"#;
+        let code = compile(UAV_WRITER, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+        // SAFETY: valid compiled bytecode with embedded root signature.
+        let (root, pso) = unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).unwrap();
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .unwrap();
+            (root, pso)
+        };
+
+        let (src_l0, src_l0_ptr) = host.shared_buffer(4096).unwrap();
+        let (src_l1, src_l1_ptr) = host.shared_buffer(4096).unwrap();
+        let (dst_l0, dst_l0_ptr) = host.shared_buffer(4096).unwrap();
+        let (dst_l1, dst_l1_ptr) = host.shared_buffer(4096).unwrap();
+        // SAFETY: 4096-byte mappings.
+        unsafe {
+            for ptr in [src_l0_ptr, src_l1_ptr, dst_l0_ptr, dst_l1_ptr] {
+                std::ptr::write_bytes(ptr, 0, 4096);
+            }
+        }
+
+        let writer = host.new_list().unwrap();
+        // SAFETY: open list, live root signature, PSO, and UAV buffers.
+        unsafe {
+            writer.list.SetComputeRootSignature(&root);
+            writer.list.SetPipelineState(&pso);
+            writer.list.SetComputeRootUnorderedAccessView(0, src_l0.GetGPUVirtualAddress());
+            writer.list.SetComputeRootUnorderedAccessView(1, src_l1.GetGPUVirtualAddress());
+            writer.list.Dispatch(256, 1, 1);
+        }
+        writer.close();
+
+        let own = host.own_list().unwrap();
+        // Level 0 touches only `src_l0`/`dst_l0`, passing `src_l1`/`dst_l1` as later-level targets.
+        record(
+            Some(&[&src_l1, &dst_l1]),
+            &own.list.list,
+            &own.between,
+            &[(&src_l0, 0, 0, 16)],
+            &[(&dst_l0, 0, 0, 16)],
+        );
+        // Level 1 reads `src_l1` (not in level 0's reads/writes) into `dst_l1`.
+        record(None, &own.list.list, &own.between, &[(&src_l1, 0, 256, 16)], &[(&dst_l1, 0, 256, 16)]);
+        own.list.close();
+
+        // Submit `writer` and `own.list` in back-to-back `ExecuteCommandLists`
+        // without a CPU wait, matching how `card_steps` runs as the first list
+        // of submission N+1 behind submission N's shader UAV writes.
+        // SAFETY: live command lists on `host.queue`.
+        unsafe {
+            let w_cl: ID3D12CommandList = writer.list.cast().unwrap();
+            let o_cl: ID3D12CommandList = own.list.list.cast().unwrap();
+            host.queue.ExecuteCommandLists(&[Some(w_cl)]);
+            host.queue.ExecuteCommandLists(&[Some(o_cl)]);
+        }
+        let drain = host.new_list().unwrap();
+        drain.close();
+        host.execute(&[&drain]);
+        assert_eq!(host.log_messages(), None);
+
+        // SAFETY: GPU execution finished (`host.execute` waited).
+        let got_l0 = unsafe { std::slice::from_raw_parts(dst_l0_ptr.cast::<u32>(), 4) };
+        let got_l1 = unsafe { std::slice::from_raw_parts(dst_l1_ptr.cast::<u32>(), 4) };
+        assert_eq!(got_l0, &[0x1122_3344, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00]);
+        assert_eq!(got_l1, &[0x0102_0304, 0x0506_0708, 0x090a_0b0c, 0x0d0e_0f10]);
+        POOL.lock().unwrap().push(own);
     }
 }

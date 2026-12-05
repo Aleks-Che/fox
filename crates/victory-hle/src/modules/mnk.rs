@@ -2,7 +2,8 @@ use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
     RIGHT_STICK, UP, VIEW, X, Y,
 };
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use victory_core::pad::PadControl;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
@@ -10,6 +11,53 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::GetAsyncKeyState, WindowsAndMessaging as wm},
 };
 
+/// Whether `vk` names a mouse button (`Mouse1`…`Mouse5` are the Windows
+/// virtual-key codes 1, 2, 4, 5 and 6).
+fn is_mouse_button(vk: u8) -> bool {
+    matches!(vk, 1..=6)
+}
+
+/// The mouse buttons the window's message loop has seen down, one bit per
+/// key code: `WM_*BUTTONDOWN` sets a bit, `WM_*BUTTONUP` clears it. Written
+/// on the title's thread (the one that pumps), read by the 8 ms poll on the
+/// worker: a press the poll could race with is still seen, and the release
+/// is the real `WM_*BUTTONUP` rather than a queue's read progress.
+static LATCHED: AtomicU32 = AtomicU32::new(0);
+
+fn latched(vk: u8) -> bool {
+    LATCHED.load(Relaxed) & (1 << vk) != 0
+}
+
+/// Forgets every button: the focus is gone, so no `WM_*BUTTONUP` is coming.
+pub(crate) fn forget_buttons() {
+    LATCHED.store(0, Relaxed);
+}
+
+/// Records a mouse message from the window's loop (`message`, `wparam` as
+/// the hook takes them), for [`latched`]. Returns whether it was a button
+/// message at all.
+pub(crate) fn note_button(message: u32, wparam: usize) -> bool {
+    let (vk, held) = match message {
+        wm::WM_LBUTTONDOWN => (1u8, true),
+        wm::WM_LBUTTONUP => (1u8, false),
+        wm::WM_RBUTTONDOWN => (2, true),
+        wm::WM_RBUTTONUP => (2, false),
+        wm::WM_MBUTTONDOWN => (4, true),
+        wm::WM_MBUTTONUP => (4, false),
+        // `wparam`'s high word: XBUTTON1 is Mouse4, XBUTTON2 is Mouse5.
+        wm::WM_XBUTTONDOWN | wm::WM_XBUTTONUP => {
+            let which = ((wparam >> 16) & 0xffff) as u16;
+            (if which == 2 { 6 } else { 5 }, message == wm::WM_XBUTTONDOWN)
+        }
+        _ => return false,
+    };
+    if held {
+        LATCHED.fetch_or(1 << vk, Relaxed);
+    } else {
+        LATCHED.fetch_and(!(1 << vk), Relaxed);
+    }
+    true
+}
 const BUTTONS: &[(&str, u32)] = &[
     ("A", A),
     ("B", B),
@@ -208,6 +256,48 @@ fn load() -> Option<Bindings> {
     }
 }
 
+/// The keys bound to each gamepad control, first choice first, for the keyboard prompts
+/// (`victory_game::prompts::use_bound_keys`); `None` while mouse and keyboard is off. The right
+/// stick is the mouse, so it has none.
+pub(crate) fn prompt_keys() -> Option<Vec<(PadControl, Vec<u8>)>> {
+    config().map(|b| bound_controls(&b))
+}
+
+/// [`prompt_keys`] for one set of bindings.
+fn bound_controls(b: &Bindings) -> Vec<(PadControl, Vec<u8>)> {
+    const BUTTON_CONTROLS: [(u32, PadControl); 14] = [
+        (A, PadControl::A),
+        (B, PadControl::B),
+        (X, PadControl::X),
+        (Y, PadControl::Y),
+        (LEFT_SHOULDER, PadControl::LeftShoulder),
+        (RIGHT_SHOULDER, PadControl::RightShoulder),
+        (LEFT_STICK, PadControl::LeftStick),
+        (RIGHT_STICK, PadControl::RightStick),
+        (MENU, PadControl::Menu),
+        (VIEW, PadControl::View),
+        (UP, PadControl::Up),
+        (DOWN, PadControl::Down),
+        (LEFT, PadControl::Left),
+        (RIGHT, PadControl::Right),
+    ];
+    // In `AXES`' order.
+    const AXIS_CONTROLS: [PadControl; 6] = [
+        PadControl::LeftTrigger,
+        PadControl::RightTrigger,
+        PadControl::LeftStickLeft,
+        PadControl::LeftStickRight,
+        PadControl::LeftStickDown,
+        PadControl::LeftStickUp,
+    ];
+    let buttons = BUTTON_CONTROLS.iter().map(|&(bit, control)| {
+        let keys = b.buttons.iter().filter(|&&(_, on)| on == bit).map(|&(key, _)| key);
+        (control, keys.collect())
+    });
+    let axes = AXIS_CONTROLS.iter().zip(&b.axes).map(|(&control, keys)| (control, keys.clone()));
+    buttons.chain(axes).collect()
+}
+
 /// The bindings, read again each time F1's KEY BINDINGS wrote the file
 /// (`victory_gpu::MNK_BINDINGS_CHANGED`); a file that no longer reads keeps the last ones.
 fn config() -> Option<Arc<Bindings>> {
@@ -234,6 +324,15 @@ fn refresh<B>(state: &mut (u32, Option<Option<Arc<B>>>), changed: u32, load: imp
         _ => {}
     }
     state.1.clone().flatten()
+}
+
+/// The keys `bindings.ini` binds to gamepad buttons, as (virtual key, button), for the
+/// native mouse path's stand-in pad (`gameinput::fallback_for_seat`); `None` while mouse
+/// and keyboard is off or the file does not read. That path used only its own table, so
+/// the shipped `Y = F` (get in a vehicle) did nothing: F was the left stick's click there
+/// and the Y key the Y button (user report, v2026.11.30.01).
+pub(crate) fn bound_buttons() -> Option<Vec<(u8, u32)>> {
+    config().map(|b| b.buttons.clone())
 }
 
 pub(crate) fn enabled() -> bool {
@@ -374,9 +473,18 @@ pub(super) fn sample() -> Option<PadState> {
     static START: OnceLock<Instant> = OnceLock::new();
     let ms = now.duration_since(*START.get_or_init(|| now)).as_millis() as u64;
     let wheel_key = wheel().poll(ms);
+    // Mouse buttons: the message pump's own record of them, beside the
+    // asynchronous read. The poll runs on a worker that reads no messages,
+    // so a queue-based read there proves nothing; the pump runs on the
+    // title's thread and sees every down and up, so a press the 8 ms poll
+    // races with is not lost and two triggers can be held at once.
+    // Keyboard bindings keep the single read they had.
     let held = |vk: u8| match vk {
         WHEEL_UP | WHEEL_DOWN => wheel_key == Some(vk),
-        _ => (unsafe { GetAsyncKeyState(vk.into()) }) < 0,
+        _ => {
+            let down = (unsafe { GetAsyncKeyState(vk.into()) }) < 0;
+            if is_mouse_button(vk) { down || latched(vk) } else { down }
+        }
     };
     let axes = b
         .axes
@@ -400,6 +508,17 @@ pub(super) fn sample() -> Option<PadState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prompts_name_the_bound_keys() {
+        let b = parse("A = Shift, Enter\nRT = Mouse1\nMoveUp = W").unwrap();
+        let keys = bound_controls(&b);
+        let of = |control| keys.iter().find(|(c, _)| *c == control).map(|(_, k)| k.clone());
+        assert_eq!(of(PadControl::A), Some(vec![16, 13]));
+        assert_eq!(of(PadControl::RightTrigger), Some(vec![1]));
+        assert_eq!(of(PadControl::LeftStickUp), Some(vec![b'W']));
+        assert_eq!(of(PadControl::B), Some(vec![]));
+        assert_eq!(of(PadControl::RightStickUp), None, "the mouse");
+    }
     #[test]
     fn continuous_motion_and_release() {
         let mut m = Mouse::default();

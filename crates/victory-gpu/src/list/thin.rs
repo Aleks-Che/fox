@@ -302,6 +302,7 @@ struct Inner {
     chunks: VecDeque<Vec<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
+    query_objects: std::collections::HashMap<usize, crate::query::Reference>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
     /// The list of ours (0: none yet).
@@ -488,7 +489,16 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    // Cap default workers at half the logical processors (2..=8) so 8-vCPU
+    // machines are not oversubscribed while 16+-vCPU rigs keep 8 workers.
+    let default_threads = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 8))
+        .unwrap_or(4);
+    let threads = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default_threads)
+        .clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_list_worker("victory-list");
@@ -652,6 +662,7 @@ plain! {
     COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
     GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
     SET_PIPELINE put_pipeline = super::set_pipeline, (pipeline: This);
+    CLEAR_STATE put_clear_state = super::clear_state, (pipeline: This);
     DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
     DISPATCH dispatch = state::dispatch, (x: u32, y: u32, z: u32);
@@ -663,7 +674,6 @@ plain! {
     COPY_RESOURCE_X copy_resource_x = super::copy_resource_x, (dst: This, src: This, flags: u32);
     COPY_MEMORY copy_memory = super::copy_memory, (dst: u64, src: u64, len: u64, flags: u32);
     RESOLVE resolve = super::resolve, (dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32);
-    RESOLVE_QUERIES resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
@@ -671,6 +681,39 @@ plain! {
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
     SAMPLE_MASK sample_mask = super::sample_mask_x, (mask: u64);
+    BEGIN_QUERY record_begin_query = super::begin_query, (heap: This, kind: u32, index: u32);
+    END_QUERY record_end_query = super::end_query, (heap: This, kind: u32, index: u32);
+    RESOLVE_QUERIES record_resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
+}
+
+fn hold_query_objects(this: This, heap: This, kind: u32, buffer: This) {
+    if kind > 1 || !crate::query::enabled() {
+        return;
+    }
+    if let Some(recording) = &front(this).recording {
+        let mut inner = held(&recording.inner);
+        if !heap.is_null() {
+            inner.query_objects.entry(heap as usize).or_insert_with(|| crate::query::Reference::heap(heap));
+        }
+        if !buffer.is_null() {
+            inner.query_objects.entry(buffer as usize).or_insert_with(|| crate::query::Reference::buffer(buffer));
+        }
+    }
+}
+
+extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
+    hold_query_objects(this, heap, kind, std::ptr::null());
+    record_begin_query(this, heap, kind, index);
+}
+
+extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+    hold_query_objects(this, heap, kind, std::ptr::null());
+    record_end_query(this, heap, kind, index);
+}
+
+extern "system" fn resolve_queries(this: This, heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64) {
+    hold_query_objects(this, heap, kind, buffer);
+    record_resolve_queries(this, heap, kind, first, count, buffer, offset);
 }
 
 const fn after(n: u64) -> u64 {
@@ -749,6 +792,10 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     // the call, or the first written down again ([`in_order`]).
     front(this).bound(bakes(pipeline));
     put_pipeline(this, pipeline);
+}
+pub(super) extern "system" fn clear_state(this: This, pipeline: This) {
+    front(this).bound(bakes(pipeline));
+    put_clear_state(this, pipeline);
 }
 extern "system" fn list_close(this: This) -> HRESULT {
     front(this).close();
@@ -899,7 +946,7 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
-    if handle == 0 {
+    if handle == 0 || flags & 3 == 0 {
         return;
     }
     let count = if rects.is_null() { 0 } else { count };
@@ -943,11 +990,59 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+/// Calls that only bind or set state: the card runs nothing for them, so a
+/// full wait after them waits for no more than one before them
+/// ([`super::wait_share`]).
+fn binds_only(op: u64) -> bool {
+    [
+        Plain::TOPOLOGY as u64,
+        Plain::STENCIL_REF as u64,
+        Plain::DEPTH_BOUNDS as u64,
+        Plain::COMPUTE_TABLE as u64,
+        Plain::GRAPHICS_TABLE as u64,
+        Plain::COMPUTE_CONSTANT as u64,
+        Plain::GRAPHICS_CONSTANT as u64,
+        Plain::COMPUTE_VIEW as u64,
+        Plain::GRAPHICS_VIEW as u64,
+        Plain::SET_PIPELINE as u64,
+        Plain::CLEAR_STATE as u64,
+        Plain::SAMPLE_MASK as u64,
+        VIEWPORTS,
+        SCISSORS,
+        BLEND_FACTOR,
+        HEAPS,
+        COMPUTE_CONSTANTS,
+        GRAPHICS_CONSTANTS,
+        INDEX_BUFFER,
+        VERTEX_BUFFERS,
+    ]
+    .contains(&op)
+}
+
+/// The calls that may record a full wait, and nothing else on the card.
+fn waits(op: u64) -> bool {
+    op == BARRIER || op == BARRIER_GROUPS || op == Plain::SYNC as u64
+}
+
+/// Ends [`super::QUIET`] when a stream is done, also if it unwinds.
+struct Quiet;
+
+impl Drop for Quiet {
+    fn drop(&mut self) {
+        super::QUIET.set(None);
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    let share = super::wait_share();
+    let _quiet = share.then(|| {
+        super::QUIET.set(Some(0));
+        Quiet
+    });
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -967,6 +1062,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if op == EXTERNAL {
             // SAFETY: made by `put_external`, named once.
             let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
+            if share {
+                super::QUIET.set(Some(0));
+            }
             // (A recording let go of drops it unrun.)
             if !skip {
                 super::run_external(list, work);
@@ -975,6 +1073,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         if skip && op != CLOSE && op != RESET {
             continue;
+        }
+        if share && !binds_only(op) && !waits(op) {
+            super::QUIET.set(Some(0));
         }
         if run_plain(op, list, w) {
             continue;
@@ -1083,9 +1184,10 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 52] = [
+const MINE: [(usize, *const ()); 55] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
+    (11, clear_state as *const ()),
     (12, draw as *const ()),
     (13, draw_indexed as *const ()),
     (14, dispatch as *const ()),
@@ -1100,6 +1202,8 @@ const MINE: [(usize, *const ()); 52] = [
     (24, stencil_ref as *const ()),
     (25, set_pipeline as *const ()),
     (26, barrier as *const ()),
+    (28, begin_query as *const ()),
+    (29, end_query as *const ()),
     (30, resolve_queries as *const ()),
     (32, heaps as *const ()),
     (35, compute_table as *const ()),
@@ -1446,7 +1550,7 @@ mod tests {
     /// left in both tables alike records nothing.
     #[test]
     fn every_recording_method_is_written_down() {
-        const NOTHING: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 73, 99, 124];
+        const NOTHING: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 73, 99, 124];
         let mine: Vec<usize> = MINE.iter().map(|m| m.0).collect();
         for (slot, _) in METHODS.iter().chain(MORE_METHODS.iter()) {
             assert!(mine.contains(slot) != NOTHING.contains(slot), "slot {slot}");
@@ -1520,6 +1624,50 @@ mod tests {
         assert_eq!(super::translate(std::ptr::null(), &s, || false), (1, false));
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 3));
         f.recording = None;
+    }
+
+    /// Of the calls a stream holds, only those that leave the card idle
+    /// count as bindings, and waits are told apart from them.
+    #[test]
+    fn bindings_record_no_work() {
+        let work = [
+            Plain::DRAW as u64,
+            Plain::DRAW_INDEXED as u64,
+            Plain::DISPATCH as u64,
+            Plain::DISPATCH_X as u64,
+            Plain::DISPATCH_MESH as u64,
+            Plain::DISPATCH_MESH_X as u64,
+            Plain::COPY_BUFFER as u64,
+            Plain::COPY_RESOURCE as u64,
+            Plain::COPY_RESOURCE_X as u64,
+            Plain::COPY_MEMORY as u64,
+            Plain::RESOLVE as u64,
+            Plain::RESOLVE_QUERIES as u64,
+            // (A query's begin and end bracket draws: counted as work, as the
+            // waits take them, until someone shows the card runs nothing for them.)
+            Plain::BEGIN_QUERY as u64,
+            Plain::END_QUERY as u64,
+            Plain::EXECUTE_INDIRECT as u64,
+            Plain::WRITE32 as u64,
+            Plain::WRITE64 as u64,
+            Plain::WAIT_VALUE as u64,
+            Plain::WAIT_VALUE64 as u64,
+            RESET,
+            CLOSE,
+            UPLOAD,
+            TARGETS,
+            CLEAR_RTV,
+            CLEAR_DSV,
+            COPY_TEXTURE,
+        ];
+        for op in work {
+            assert!(!binds_only(op) && !waits(op), "op {op}");
+        }
+        for op in [BARRIER, BARRIER_GROUPS, Plain::SYNC as u64] {
+            assert!(waits(op) && !binds_only(op), "op {op}");
+        }
+        let named = (0..=COPY_TEXTURE).filter(|&op| binds_only(op) || waits(op) || work.contains(&op)).count();
+        assert_eq!(named as u64, COPY_TEXTURE + 1, "a call is in no list");
     }
 
     /// A view's record is the one at the call, also if its slot is written

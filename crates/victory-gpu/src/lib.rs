@@ -35,6 +35,14 @@ mod compose;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
+
+/// mimalloc instead of the Windows heap: our threads make and free many
+/// small blocks a frame (lists, steps, tables). Diagnostics builds count
+/// every block over it (`copystat`'s `Counting`). After HotScarlett (GPL-3.0),
+/// which measured it with fat LTO; mimalloc is MIT.
+#[cfg(not(all(windows, feature = "diagnostics")))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod memprobe;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -50,6 +58,15 @@ pub mod dxr;
 pub mod dxgi;
 #[cfg(windows)]
 mod external;
+#[cfg(windows)]
+mod fileback;
+/// Configure optional file-backed CPU mirrors before the GPU is initialised.
+/// The caller must validate this absolute folder with `ensure_outside_repo`.
+/// Only submission-owned two-sided copies use it; no file is imported by D3D12.
+#[cfg(windows)]
+pub fn cpu_mirror_files(folder: std::path::PathBuf) -> std::io::Result<()> {
+    shadow::cpu_mirror_files(folder)
+}
 pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -87,6 +104,43 @@ pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic
 /// Counts the times F1's KEY BINDINGS wrote the mouse and keyboard bindings file: the input
 /// module reads the file again when it changes.
 pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Accumulated `WM_MOUSEWHEEL` delta (`WHEEL_DELTA = 120` per notch) while [`SETTINGS_MENU_OPEN`]
+/// is true (pushed by the window procedure, drained by `host/menu.rs`).
+pub static SETTINGS_MENU_WHEEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Accumulates a `WM_MOUSEWHEEL` delta for the F1 settings menu when it is open.
+pub fn push_settings_menu_wheel(delta: i16) {
+    if SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+        SETTINGS_MENU_WHEEL.fetch_add(i32::from(delta), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Drains whole wheel notches (`delta / 120`, keeping any sub-notch remainder) queued for the F1
+/// settings menu. Positive values scroll up (away from the user); negative values scroll down.
+pub fn take_settings_menu_wheel_notches() -> i32 {
+    const WHEEL_DELTA: i32 = 120;
+    let mut cur = SETTINGS_MENU_WHEEL.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        let notches = cur / WHEEL_DELTA;
+        if notches == 0 {
+            return 0;
+        }
+        let rem = cur % WHEEL_DELTA;
+        match SETTINGS_MENU_WHEEL.compare_exchange_weak(
+            cur,
+            rem,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return notches,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+/// Hardware ray tracing (`VICTORY_HW_RT=1`): DXR 1.1 structures for the
+/// title's `XboxBvhBuilder` calls (`victory-hle`'s `xboxbvh` module).
+#[cfg(windows)]
+pub mod hwrt;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -96,6 +150,15 @@ mod mesh_rest;
 mod inplace;
 #[cfg(windows)]
 mod port;
+
+/// Whether renderer port 1 (`VICTORY_PORT_CONSTANTS`) is on, as the GPU side
+/// decides it (unset: on, except on Ampere cards). The runtime's memory side
+/// asks this, so both halves agree (xmem arranges the 32-bit heap's pages
+/// only when the port will open it).
+#[cfg(windows)]
+pub fn port_constants_on() -> bool {
+    port::on()
+}
 #[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
@@ -153,6 +216,19 @@ mod hot;
 // Also in builds with the `ab` feature alone (A/B in a release build).
 #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
 mod ab;
+
+/// Whether `switch` is on now, if `VICTORY_AB` names it (switches another
+/// crate reads, as `victory-hle` the title's processors).
+#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+pub fn ab_pick(switch: &str) -> Option<bool> {
+    ab::pick(switch)
+}
+
+/// `hook` is told each change of a switch `VICTORY_AB` names, after it changed.
+#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+pub fn ab_on_change(hook: fn(&str, bool)) {
+    ab::on_change(hook);
+}
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
@@ -241,6 +317,8 @@ pub(crate) fn world_frame(drawn: u64) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static LAST: AtomicU64 = AtomicU64::new(0);
     let before = LAST.swap(drawn, Relaxed);
+    // `VICTORY_FRAME_INTERVAL_DRAWS`: the clock by the frame's draws.
+    crate::frame::frame_drew(drawn.saturating_sub(before));
     if WORLD_SINCE.get().is_none() && world_reached(before, drawn) && WORLD_SINCE.set(std::time::Instant::now()).is_ok() {
         tracing::info!(frames = frames_begun(), "the world: the first frame of 500 draws or more");
     }
@@ -255,15 +333,19 @@ fn world_reached(before: u64, drawn: u64) -> bool {
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use shadow::{
-    title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_write_combined,
+    title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_protection, title_memory_write_combined,
 };
 #[cfg(windows)]
 pub use watch::{
     SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
-    title_memory_by_range, title_memory_reading, title_memory_reading_of, title_memory_reading_of_now,
+    title_memory_by_range, title_memory_notes_gathered, title_memory_reading, title_memory_reading_of, title_memory_reading_of_now,
     title_memory_remapped, title_memory_remapping, title_memory_remapping_of, title_memory_splitting, title_memory_unmapping,
-    title_memory_written, title_placeholder_reserved, use_lazy_views, use_soft_views, writing as kernel_will_write, Remapping,
+    title_memory_written, title_placeholder_reserved, use_lazy_views, use_soft_views,
+    stream_written as stream_memory_written, writing as kernel_will_write, Remapping,
 };
+
+#[doc(hidden)]
+pub use watch::set_range_lock;
 
 #[cfg(test)]
 mod world_tests {
@@ -276,5 +358,3 @@ mod world_tests {
         assert!(!super::world_reached(10_000, 20));
     }
 }
-#[doc(hidden)]
-pub use watch::set_range_lock;

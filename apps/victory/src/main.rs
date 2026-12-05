@@ -599,6 +599,8 @@ fn main() -> Result<()> {
     // Before anything else can take the address space it needs.
     #[cfg(windows)]
     victory_hle::reserve_upload_space();
+    #[cfg(windows)]
+    victory_hle::modules::xmem::reserve_title_spare();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if std::env::var_os("VICTORY_AUDIO_CAPTURE").is_some() {
@@ -617,17 +619,19 @@ fn main() -> Result<()> {
         // (Read before `prepare` clears the `VICTORY_...` variables: the menu's restart sets it.)
         let preload = options.preload || std::env::var_os("VICTORY_PRELOAD").is_some_and(|v| v == "1");
         let clear = std::env::var_os("VICTORY_CLEAR_SHADERS").is_some_and(|v| v == "1");
+        let named_cache = std::env::var_os("VICTORY_CACHE_DIR").is_some();
         let done = play::prepare(options).and_then(|ready| {
+            // Shaders of an earlier translator are never read again: deleted (and the preload makes them).
+            play::clear_stale_shaders(named_cache);
             // Not clearing is said and the start goes on: the game makes what it finds missing.
             if clear && let Err(e) = play::clear_shaders() {
                 println!("The shader cache was not cleared: {e:#}. Starting the game.");
             }
-            // `preload` is the one asked for by a start that already named it (`--preload`, the F1
-            // menu's restart, `scripts\play-foxhound.ps1`); `ready.preload` is the first start of
-            // this victory.exe, which `prepare` decides and marks. Setting `VICTORY_PRELOAD` for
-            // it there would not work: it is read above, before `prepare` runs.
-            if preload || ready.preload {
-                play::preload(&ready.exe);
+            // An explicit request also runs when the automatic preload already completed.
+            // (After the clearing above: a cache left without made pipelines is preloaded as well, #4176.)
+            let mark = play::preload_needed(&ready);
+            if preload || mark.is_some() {
+                play::preload(&ready.exe, mark.as_deref());
             }
             victory_core::logging::init("info");
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
@@ -644,6 +648,17 @@ fn main() -> Result<()> {
             play::hold_window();
         }
         return done;
+    }
+    // Their shader cache key and pipelines must be the ones a start uses,
+    // and standalone shaders/warm/preload clear stale translator artifacts and
+    // stamp `translator.txt` so the next `victory play` keeps what they built.
+    #[cfg(windows)]
+    if matches!(cli.command, Command::Shaders { .. } | Command::Warm { .. } | Command::Preload { .. }) {
+        let named_cache = std::env::var_os("VICTORY_CACHE_DIR").is_some();
+        play::apply_defaults();
+        if !matches!(cli.command, Command::Warm { these: Some(_), .. }) {
+            play::clear_stale_shaders(named_cache);
+        }
     }
     victory_core::logging::init("info");
     match cli.command {
@@ -710,7 +725,7 @@ fn main() -> Result<()> {
                 } else if recorded {
                     "every known pipeline (--all)"
                 } else {
-                    "every known pipeline (no earlier-run list found; --used skips the full warm-up)"
+                    "every known pipeline (no earlier run left a list of enough pipelines; --used skips the full warm-up)"
                 }
             );
             warm::run(jobs, None, false, used, None)?;
@@ -759,11 +774,11 @@ fn main() -> Result<()> {
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
-            // MFG Unlocker named by the script launcher (`play-foxhound.ps1 -ForceMfg` sets
+            // MFG Unlocker named by the script launcher (`play-nvidia.ps1 -ForceMfg` sets
             // VICTORY_MFG_UNLOCKER_DLL), loaded as `play` loads it: before the device and Streamline.
             // MFG Unlocker when the F1 menu (or victory-settings.txt) turned it on: `victory play`
             // names the DLL itself in `VICTORY_MFG_UNLOCKER_DLL`, while this path — what
-            // scripts\play-foxhound.ps1 and the Steam program that runs it use — only ever set
+            // scripts\play-nvidia.ps1 and the Steam program that runs it use — only ever set
             // `VICTORY_MFG_UNLOCKER=1`, so the mod was on in the settings and never loaded in the
             // game. Only a start that runs the title loads it (`victory run` without `--execute`
             // binds the image and stops).

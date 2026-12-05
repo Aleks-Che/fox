@@ -1128,6 +1128,15 @@ extern "system" fn resume_x(_: This) -> HRESULT {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Written {
     Value(u64),
+    #[cfg(windows)]
+    OcclusionFallback(u64),
+    #[cfg(windows)]
+    InvalidateOcclusion,
+    /// Address in the originating host list's retained readback buffer.
+    #[cfg(windows)]
+    PublishOcclusion { address: usize, kind: u32 },
+    #[cfg(windows)]
+    ResolveOcclusion { slot: usize, kind: u32, visible: u64 },
     /// The GPU clock: [`TIMESTAMP_FREQUENCY`] ticks per second since the
     /// process started (our GPU work is done on the CPU's timeline).
     GpuTimestamp,
@@ -1157,6 +1166,38 @@ impl Written {
                 return;
             }
             Written::Value(v) => v,
+            #[cfg(windows)]
+            Written::OcclusionFallback(v) => {
+                crate::query::note_result(false);
+                v
+            }
+            #[cfg(windows)]
+            Written::InvalidateOcclusion => {
+                // SAFETY: this list retains the slot until its completion writes run.
+                unsafe { &*at.cast::<crate::query::Slot>() }.invalidate();
+                return;
+            }
+            #[cfg(windows)]
+            Written::PublishOcclusion { address, kind } => {
+                let healthy = crate::host::host_made().is_some_and(|host| {
+                    // SAFETY: read-only status query on our live device.
+                    unsafe { host.device.GetDeviceRemovedReason() }.is_ok()
+                });
+                if healthy {
+                    // SAFETY: the submission has completed and its list owns the mapped slot.
+                    let value = unsafe { (address as *const u64).read() };
+                    // SAFETY: the list retains the result slot through completion as well.
+                    unsafe { &*at.cast::<crate::query::Slot>() }.publish(kind, value);
+                }
+                return;
+            }
+            #[cfg(windows)]
+            Written::ResolveOcclusion { slot, kind, visible } => {
+                // SAFETY: the resolving list retains the slot through completion.
+                let measured = unsafe { &*(slot as *const crate::query::Slot) }.result(kind);
+                crate::query::note_result(measured.is_some());
+                measured.unwrap_or(visible)
+            }
             Written::GpuTimestamp => {
                 let now = gpu_clock();
                 #[cfg(all(windows, feature = "diagnostics"))]
@@ -1275,6 +1316,8 @@ extern "system" fn present(
         release_at_present(this);
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    crate::texture::ahead::presented();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::capture::poll_request(frame);
     #[cfg(windows)]
@@ -1315,7 +1358,7 @@ extern "system" fn present(
                     given,
                     off,
                     exports,
-                    "pixel programs translated so far whose console code tests depth before them: given the host's early test (VICTORY_EARLY_DEPTH=1), left with the late test (switch off), left with it as they write depth or stencil"
+                    "pixel programs translated so far whose console code tests depth before them: given the host's early test (VICTORY_EARLY_DEPTH=1), left with the late test (switch off), left with it as they write depth, stencil or coverage"
                 );
             }
         }
@@ -1636,6 +1679,28 @@ pub(crate) struct PageBatch {
 /// Bytes per mapped page.
 const PAGE: u64 = 64 << 10;
 
+/// Contiguous `(address, bytes)` spans of `ranges` from `destination` on that
+/// change page mappings (`kind <= 2`), leaving out ranges left as they are
+/// (`kind == 3`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn remapped_spans(destination: u64, ranges: &[PageRange]) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    let mut at = destination;
+    for r in ranges {
+        let len = u64::from(r.count) * PAGE;
+        if r.kind <= 2 && len > 0 {
+            match out.last_mut() {
+                Some((start, slen)) if start.saturating_add(*slen) == at => {
+                    *slen = slen.saturating_add(len);
+                }
+                _ => out.push((at, len)),
+            }
+        }
+        at = at.saturating_add(len);
+    }
+    out
+}
+
 /// Whether what the queues' line holds and is free to run is run from the
 /// caller's thread before each of the title's page-mapping copies
 /// (`VICTORY_REMAP_SYNC=1`; off). Without it, a submission the title made
@@ -1726,8 +1791,9 @@ extern "system" fn copy_page_mappings(
         }
         // SAFETY: each batch holds `count` ranges.
         let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
-        let len: u64 = ranges.iter().map(|r| u64::from(r.count) * PAGE).sum();
-        crate::host::land_before_remap(b.destination, len);
+        for (start, len) in remapped_spans(b.destination, ranges) {
+            crate::host::land_before_remap(start, len);
+        }
     }
     let landed = started.map(|_| std::time::Instant::now());
     let mut ok = true;
@@ -2229,5 +2295,24 @@ mod tests {
         let _also = none.clone();
         drop(none);
         title_release(f);
+    }
+
+    #[test]
+    fn remapped_spans_skips_untouched_ranges_and_joins_adjacent_ones() {
+        let base = 0x5_0000_0000;
+        let ranges = [
+            PageRange { kind: 3, start: 0, count: 1024 },
+            PageRange { kind: 0, start: 10, count: 2 },
+            PageRange { kind: 1, start: 12, count: 3 },
+            PageRange { kind: 3, start: 0, count: 500 },
+            PageRange { kind: 2, start: 0, count: 4 },
+        ];
+        assert_eq!(
+            remapped_spans(base, &ranges),
+            vec![
+                (base + 1024 * PAGE, 5 * PAGE),
+                (base + (1024 + 5 + 500) * PAGE, 4 * PAGE),
+            ]
+        );
     }
 }

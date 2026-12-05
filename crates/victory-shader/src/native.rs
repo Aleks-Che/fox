@@ -618,6 +618,10 @@ pub fn loose_metadata(meta: &[u8]) -> Result<LooseMetadata, ShaderError> {
     let (head, from) = match version {
         2 => (0xc, 0x10),
         3 => (0x14, 0x38),
+        // u32 0x403, u32 size - 0x14, u32 code dwords, u32 0, u32 0, u8 0x40,
+        // u8 first user-data dword, u8 count of 0x41 records, u8 0; records
+        // from +0x18 (compute, issue 3831).
+        0x403 => (0x14, FSPX_RECORDS),
         _ => return Err(Malformed("unknown loose metadata version")),
     };
     if u32_at(meta, 4)? as usize + head != meta.len() {
@@ -1652,6 +1656,7 @@ mod tests {
     }
 
     /// A 32-byte metadata record.
+    #[allow(clippy::too_many_arguments)]
     fn record(tag: u8, kind: u8, root: u8, offset: u32, register: u32, dwords: u8, user: u8, slot: u8) -> [u8; 32] {
         let mut r = [0u8; 32];
         r[0] = tag;
@@ -1707,6 +1712,48 @@ mod tests {
         assert_eq!((m.version, m.code_dwords, m.used[0].kind), (2, 0x66, ResourceType::Cbv));
         v2.push(0);
         assert!(loose_metadata(&v2).is_err());
+    }
+
+    /// Version 0x403 metadata shaped as issue 3831 describes (built here, not
+    /// taken from a title): the 0x18-byte header, a sampler, SRV and UAV
+    /// table, a CBV, a declaration, an immediate sampler, the end.
+    fn loose_v403() -> Vec<u8> {
+        let mut m = vec![0u8; FSPX_RECORDS];
+        m[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        m[8..12].copy_from_slice(&0x60u32.to_le_bytes());
+        m[20..24].copy_from_slice(&[0x40, 2, 5, 0]);
+        m.extend(record(0x41, 1, 3, 0, 3, 8, 2, 0));
+        m.extend(record(0x41, 0, 3, 0, 17, 8, 3, 1));
+        m.extend(record(0x41, 3, 3, 0, 5, 8, 4, 2));
+        m.extend(record(0x42, 0, 0, 0, 17, 0, 0, 0));
+        m.extend(record(0x41, 2, 1, 0, 0, 4, 5, 3));
+        // The root signature fixes this one: no user data, no root parameter.
+        m.extend(record(0x41, 1, 4, 0, 5, 4, 0, 9));
+        m.extend(record(0x43, 0, 0, 0, 0, 0, 0, 0));
+        let size = (m.len() - 0x14) as u32;
+        m[4..8].copy_from_slice(&size.to_le_bytes());
+        m
+    }
+
+    #[test]
+    fn loose_metadata_reads_version_0x403() {
+        let meta = loose_v403();
+        let m = loose_metadata(&meta).unwrap();
+        assert_eq!((m.version, m.code_dwords, m.used.len()), (0x403, 0x60, 5));
+        assert_eq!(m.used.iter().map(|u| u.kind).collect::<Vec<_>>(),
+            [ResourceType::Sampler, ResourceType::Srv, ResourceType::Uav, ResourceType::Cbv, ResourceType::Sampler]);
+        assert_eq!(m.used.iter().map(|u| u.lower_bound).collect::<Vec<_>>(), [3, 17, 5, 0, 5]);
+        assert_eq!((m.used[4].root, m.used[4].slot), (RootType::ImmediateSampler, 9));
+        // The immediate sampler is read but takes no root parameter.
+        assert_eq!(m.layout.iter().map(|p| (p.root, p.sgprs, p.user_data)).collect::<Vec<_>>(),
+            [(RootType::Table, 1, 2), (RootType::Table, 1, 3), (RootType::Table, 1, 4), (RootType::Descriptor, 2, 5)]);
+        // A 0x60-dword program with this metadata makes a container.
+        let mut code = vec![0u8; 0x60 * 4];
+        code[0x17c..].copy_from_slice(&0xbf81_0000u32.to_le_bytes());
+        assert!(loose_compute(&packet([64, 1, 1], 0x8c), &code, &meta).is_ok());
+        let mut long = meta.clone();
+        long.push(0);
+        assert!(loose_metadata(&long).is_err());
     }
 
     #[test]

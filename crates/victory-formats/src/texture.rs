@@ -464,6 +464,88 @@ fn xor_offset(pattern: &XorPattern, bits: u32, x: u32, y: u32, z: u32) -> u64 {
         .sum()
 }
 
+/// Invert the low address bits in a standard XOR block. The block and slice
+/// give the high coordinate bits. In each equation with just one coordinate
+/// bit still unknown, that bit is the address bit XOR the known parity.
+fn xor_coordinate(
+    pattern: &XorPattern,
+    block: [u32; 3],
+    origin: [u32; 3],
+    within: u32,
+) -> Option<[u32; 3]> {
+    // Each equation holds three 16-bit masks. Keep x, y and z separate even
+    // when an equation uses the same bit index on more than one axis.
+    let pack = |[x, y, z]: [u32; 3]| u64::from(x) | (u64::from(y) << 16) | (u64::from(z) << 32);
+    let mut coordinate = pack(origin);
+    let mut unknown = pack(block.map(|size| size - 1));
+    while unknown != 0 {
+        let before = unknown;
+        for (bit, row) in pattern.iter().enumerate() {
+            let mask = pack(row.map(u32::from));
+            let missing = mask & unknown;
+            if missing.is_power_of_two() {
+                if ((within >> bit) ^ (coordinate & mask).count_ones()) & 1 != 0 {
+                    coordinate |= missing;
+                }
+                unknown ^= missing;
+            }
+        }
+        if unknown == before {
+            return None;
+        }
+    }
+    Some([0, 16, 32].map(|shift| ((coordinate >> shift) as u16).into()))
+}
+
+/// `xor_offset` split by axis: each coordinate bit flips a fixed set of
+/// address bits, so an axis's part is the XOR of its set bits' columns.
+struct XorAxes {
+    /// Per axis and coordinate bit, the address bits it flips.
+    columns: [[u64; 16]; 3],
+    /// x's part by its low and high byte.
+    x_lo: [u64; 256],
+    x_hi: [u64; 256],
+}
+
+impl XorAxes {
+    fn new(pattern: &XorPattern, bits: u32) -> XorAxes {
+        let mut columns = [[0u64; 16]; 3];
+        for (i, entry) in pattern[..bits as usize].iter().enumerate() {
+            for (a, &mask) in entry.iter().enumerate() {
+                for (k, column) in columns[a].iter_mut().enumerate() {
+                    *column |= u64::from((mask >> k) & 1) << i;
+                }
+            }
+        }
+        let byte = |shift: usize| {
+            let mut t = [0u64; 256];
+            for (v, out) in t.iter_mut().enumerate() {
+                *out = (0..8)
+                    .filter(|k| (v >> k) & 1 != 0)
+                    .fold(0, |acc, k| acc ^ columns[0][shift + k]);
+            }
+            t
+        };
+        XorAxes {
+            columns,
+            x_lo: byte(0),
+            x_hi: byte(8),
+        }
+    }
+
+    /// The part of axis `a` (0 x, 1 y, 2 z) for coordinate `v`.
+    fn part(&self, a: usize, v: u32) -> u64 {
+        (0..16)
+            .filter(|k| (v >> k) & 1 != 0)
+            .fold(0, |acc, k| acc ^ self.columns[a][k])
+    }
+
+    #[inline(always)]
+    fn x(&self, x: u32) -> u64 {
+        self.x_lo[(x & 255) as usize] ^ self.x_hi[((x >> 8) & 255) as usize]
+    }
+}
+
 type SwizzlePattern = [Vec<u32>; 3];
 static EMPTY_PATTERN: SwizzlePattern = [const { Vec::new() }; 3];
 
@@ -1010,15 +1092,19 @@ impl Layout {
             let at = r - m.offset;
             let block = at >> self.alignment.trailing_zeros();
             let within = (at & (self.alignment - 1)) as u32 & !(self.desc.element_bytes - 1);
+            let x_base = (block % per_row) as u32 * bw;
+            let y_base = (block / per_row) as u32 * bh;
+            if let Some(pattern) = self.xor {
+                let [x, y, z] = xor_coordinate(pattern, self.block, [x_base, y_base, z_of(0)], within)?;
+                return holds(i, x, y, z);
+            }
             let part = |axis: usize| -> Option<u32> {
                 let mask = self.pattern[axis].iter().fold(0, |m, &v| m | v);
                 let bits = within & mask;
                 self.pattern[axis].iter().position(|&v| v == bits).map(|p| p as u32)
             };
             let (xi, yi, zi) = (part(0)?, part(1)?, part(2).unwrap_or(0));
-            let x = (block % per_row) as u32 * bw + xi;
-            let y = (block / per_row) as u32 * bh + yi;
-            return holds(i, x, y, z_of(zi));
+            return holds(i, x_base + xi, y_base + yi, z_of(zi));
         }
         // The tail: one block at the start of the slice, its mips searched.
         if r >= self.alignment {
@@ -1243,20 +1329,45 @@ impl Layout {
                 })
         };
         let run = 1u32 << (0..16).take_while(|&i| plain(i)).count();
-        let tail_x = m.tail.map_or(0, |t| t.x);
+        let (tail_x, tail_y) = m.tail.map_or((0, 0), |t| (t.x, t.y));
+        // An address bit is the parity of masked x, y and z bits, so the
+        // offset is the XOR of one part per axis (`xor_offset`): y's once a
+        // row, z's once a slice, x's from two 256-entry tables.
+        let axis = XorAxes::new(pattern, bits as u32);
+        let [bw, bh, _] = self.block;
+        let log2 = bits as u32;
+        let columns = u64::from(m.pitch / bw);
+        // Block widths and runs are powers of two: shifts and masks, not
+        // divisions, in the loop.
+        debug_assert!(bw.is_power_of_two() && run.is_power_of_two());
+        let bw_log2 = bw.trailing_zeros();
         for z in 0..m.depth {
+            let (slice, _) = self.split(first + z);
+            let slice_base = u64::from(slice) * self.slice_size + m.offset;
+            let oz = axis.part(2, first + z);
             for y in 0..m.height {
                 let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                let ty = y + tail_y;
+                let row_base = slice_base + ((u64::from(ty / bh) * columns) << log2);
+                let oyz = axis.part(1, ty) ^ oz;
                 let mut x = 0;
                 while x < m.width {
-                    let len = if (x + tail_x).is_multiple_of(run) && x + run <= m.width {
+                    let len = if (x + tail_x) & (run - 1) == 0 && x + run <= m.width {
                         run
                     } else {
                         1
                     };
-                    let tiled = self.xor_address(pattern, m, x, y, first + z) as usize;
+                    let tx = x + tail_x;
+                    let tiled = row_base + (u64::from(tx >> bw_log2) << log2) + (axis.x(tx) ^ oyz);
                     let at = linear_row + x as usize * n;
-                    copy_run::<DETILE>(src, dst, tiled, at, len as usize * n);
+                    let bytes = len as usize * n;
+                    // Nearly every run of these modes is 16 bytes: a fixed
+                    // copy instead of a call sized at run time.
+                    if bytes == 16 {
+                        copy_fixed::<16, DETILE>(src, dst, tiled as usize, at);
+                    } else {
+                        copy_run::<DETILE>(src, dst, tiled as usize, at, bytes);
+                    }
                     x += len;
                 }
             }
@@ -1309,6 +1420,23 @@ impl DetileParams {
             + u64::from(tables[1][(y % self.block_h) as usize] | tables[2][inner as usize])
             + u64::from(tables[0][(x % self.block_w) as usize])
     }
+}
+
+/// [`copy_run`] of a length known when compiling.
+#[inline(always)]
+fn copy_fixed<const N: usize, const DETILE: bool>(
+    src: &[u8],
+    dst: &mut [u8],
+    tiled: usize,
+    linear: usize,
+) {
+    let (from, to) = if DETILE {
+        (tiled, linear)
+    } else {
+        (linear, tiled)
+    };
+    let chunk: [u8; N] = src[from..from + N].try_into().unwrap();
+    dst[to..to + N].copy_from_slice(&chunk);
 }
 
 fn copy_run<const DETILE: bool>(
@@ -1665,6 +1793,47 @@ mod tests {
             layout.detile(&tiled, 0, 0, &mut round_trip, pitch, 256 * pitch).unwrap();
             assert_eq!(round_trip, linear);
         }
+    }
+
+    #[test]
+    fn coordinates_invert_configured_xor_standard_blocks() {
+        use Dimension::{Tex2d, Tex3d};
+        let mut checked = 0;
+        let mut mismatches = 0;
+        for config in [PipeConfig::Pipes8Packers4, PipeConfig::Pipes32Packers8] {
+            for (dimension, modes) in [
+                (Tex2d, &[17, 18, 21, 22, 24, 25, 26, 27][..]),
+                (Tex3d, &[17, 21, 24, 25, 26, 27][..]),
+            ] {
+                for &mode in modes {
+                    for bytes in [1, 2, 4, 8, 16] {
+                        let mut layout = Layout::new(&Desc {
+                            dimension, depth: 33, ..desc(301, 273, 2, bytes, Swizzle(mode))
+                        }).unwrap();
+                        layout.configure_xor(config);
+                        for (mip, m) in layout.mips.iter().enumerate() {
+                            assert!(m.tail.is_none());
+                            let mip = mip as u32;
+                            let depth = if dimension == Tex3d { m.depth } else { layout.slices };
+                            for (x, y, z) in [(0, 0, 0), (9, 13, 3), (m.width - 1, m.height - 1, depth - 1)] {
+                                let at = layout.offset(mip, x, y, z).unwrap();
+                                for byte in [at, at + u64::from(bytes - 1)] {
+                                    checked += 1;
+                                    if layout.coordinate(byte) != Some((mip, x, y, z)) {
+                                        mismatches += 1;
+                                    }
+                                }
+                            }
+                        }
+                        // The last standard block has padding beside the final column.
+                        let m = &layout.mips[0];
+                        let padding = layout.xor_address(layout.xor.unwrap(), m, m.width, 0, 0);
+                        assert_eq!(layout.coordinate(padding), None);
+                    }
+                }
+            }
+        }
+        assert_eq!(mismatches, 0, "wrong coordinates among {checked} XOR byte queries");
     }
 
     #[test]

@@ -265,14 +265,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     } else {
         crate::shader_cache::host_shader(container)?
     };
-    let (stores, stores_by_address) = if programs.is_empty() {
-        (true, true)
-    } else {
-        programs.iter().fold((false, false), |(s, sa), prog| {
-            let (ps, psa) = classify_stores(prog);
-            (s || ps, sa || psa)
-        })
-    };
+    let (stores, stores_by_address) = store_kinds(&programs);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
         _ => None,
@@ -289,6 +282,7 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    crate::hwrt::note_program(container, &host.ray_queries);
     let mesh_requires_link = host.stage == HwStage::Ms
         && victory_shader::emit::mesh_link_enabled()
         && victory_shader::emit::mesh_requires_link(&host.dxil).map_err(|e| e.to_string())?;
@@ -402,6 +396,15 @@ pub(crate) fn builder_allowed() -> bool {
     *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
 }
 
+/// Whether the title's rays find what is there this frame: its structure
+/// builder runs, or hardware ray tracing (`VICTORY_HW_RT=1`, [`crate::hwrt`])
+/// builds the structures. The stand-ins for traced light
+/// (`crate::ambient`, `crate::mirror`) stand aside then.
+#[cfg(windows)]
+pub(crate) fn rays_found() -> bool {
+    builder_runs() || crate::hwrt::active()
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
@@ -436,6 +439,24 @@ pub(crate) fn builder_runs() -> bool {
     true
 }
 
+/// Whether the programs can store to buffer memory and through raw addresses
+/// (`crate::memory`). Empty programs are conservative for both answers.
+#[cfg(windows)]
+fn store_kinds(programs: &[victory_shader::NativeProgram]) -> (bool, bool) {
+    if programs.is_empty() {
+        return (true, true);
+    }
+    let mut out = (false, false);
+    for program in programs {
+        let (stores, stores_by_address) = classify_stores(program);
+        out = (out.0 || stores, out.1 || stores_by_address);
+        if out.0 && out.1 {
+            break;
+        }
+    }
+    out
+}
+
 /// Classifies a console program's store capabilities in a single decode
 /// pass, returning `(stores, stores_by_address)`.
 ///
@@ -451,42 +472,36 @@ fn classify_stores(program: &victory_shader::NativeProgram) -> (bool, bool) {
     let Ok(code) = decode(&program.code) else {
         return (true, true);
     };
-    let (mut stores, mut by_addr) = (false, false);
-    for i in code.iter() {
-        if !stores {
-            let name = i.name();
-            match i.encoding {
-                Encoding::Mubuf
-                | Encoding::Mtbuf
-                | Encoding::Smem
-                | Encoding::Flat
-                | Encoding::Global => {
-                    if name.is_none_or(|n| {
-                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-                    }) {
-                        stores = true;
+    let mut out = (false, false);
+    for instruction in code {
+        let name = instruction.name();
+        match instruction.encoding {
+            Encoding::Mubuf
+            | Encoding::Mtbuf
+            | Encoding::Smem
+            | Encoding::Flat
+            | Encoding::Global => {
+                if name.is_none_or(|n| {
+                    (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                }) {
+                    out.0 = true;
+                    if matches!(instruction.encoding, Encoding::Flat | Encoding::Global) {
+                        out.1 = true;
                     }
                 }
-                Encoding::Sop1 => {
-                    if name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
-                        stores = true;
-                    }
-                }
-                _ => {}
             }
+            Encoding::Sop1 => {
+                if name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
+                    out.0 = true;
+                }
+            }
+            _ => {}
         }
-        if !by_addr
-            && matches!(i.encoding, Encoding::Flat | Encoding::Global)
-            && i.name()
-                .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-        {
-            by_addr = true;
-        }
-        if stores && by_addr {
+        if out.0 && out.1 {
             break;
         }
     }
-    (stores, by_addr)
+    out
 }
 
 /// Whether a console program can store to a texture (an image store or
@@ -836,11 +851,13 @@ pub(crate) extern "system" fn create_compute_x(
 
 /// The largest part of a console pipeline that is believed (the biggest seen
 /// is 127 KiB of code).
+#[allow(dead_code)]
 const MAX_LOOSE_PART: usize = 16 << 20;
 
 /// A container holding one `ACCC` part: an `FSPX` of `entries` (kind, data), as
 /// the console compiler stores a compute program that another compiler made
 /// (`victory_shader::native::fspx_program` reads it back).
+#[allow(dead_code)]
 fn fspx_container(entries: &[(u32, &[u8])]) -> Vec<u8> {
     let mut fspx = b"FSPX".to_vec();
     fspx.extend(1u32.to_le_bytes());
@@ -880,6 +897,7 @@ fn fspx_container(entries: &[(u32, &[u8])]) -> Vec<u8> {
 ///
 /// # Safety
 /// Every pair names bytes of the title that are mapped.
+#[allow(dead_code)]
 unsafe fn loose_compute(desc: &[u64; 11]) -> Option<Vec<u8>> {
     let part = |at: usize| -> Option<&[u8]> {
         let (address, size) = (desc[at], desc[at + 1] as usize);
@@ -893,6 +911,7 @@ unsafe fn loose_compute(desc: &[u64; 11]) -> Option<Vec<u8>> {
 /// Device method 0x218 `(this, description, iid, out)`: a compute pipeline
 /// whose console parts come loose, not in a container. They are put into one
 /// and the pipeline goes on as any other.
+#[allow(dead_code)]
 pub(crate) extern "system" fn create_loose_compute(
     _: This,
     desc: *const [u64; 11],
@@ -1135,6 +1154,8 @@ pub(crate) extern "system" fn create_stream(
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
     #[cfg(windows)]
+    let mut has_depth_stencil = false;
+    #[cfg(windows)]
     let event = loose_trace::begin(loose_trace::Operation::Stream);
     #[cfg(windows)]
     let mut root = 0;
@@ -1170,12 +1191,17 @@ pub(crate) extern "system" fn create_stream(
             root = loose_trace::stream_root(desc.stream, at + 8);
         }
         #[cfg(windows)]
-        // SAFETY: a whole subobject of this kind lies at `at`.
-        unsafe {
-            graphics.read(kind, desc.stream.add(at))
-        };
+        {
+            // SAFETY: a whole subobject of this kind lies at `at`.
+            unsafe {
+                graphics.read(kind, desc.stream.add(at))
+            };
+            has_depth_stencil |= matches!(kind, 11 | 21);
+        }
         at += size;
     }
+    #[cfg(windows)]
+    graphics.apply_stream_defaults(has_depth_stencil);
     #[cfg(windows)]
     let trace = event.map(|event| loose_trace::Created::new(event, root, &shaders));
     hand_out(
@@ -1187,6 +1213,25 @@ pub(crate) extern "system" fn create_stream(
         iid,
         out,
     )
+}
+
+#[cfg(all(test, windows))]
+pub(super) fn read_stream_graphics(stream: &[u8]) -> host::GraphicsState {
+    let desc = StreamDesc {
+        size: stream.len(),
+        stream: stream.as_ptr(),
+    };
+    let mut out = std::ptr::null();
+    assert_eq!(create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut out), object::S_OK);
+    // SAFETY: `create_stream` returned one of our `Pipeline` objects.
+    let g = unsafe { &*out.cast::<Pipeline>() }
+        .host
+        .graphics
+        .as_deref()
+        .expect("stream pipeline has graphics state")
+        .clone();
+    assert_eq!(release(out), 0);
+    g
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -1316,6 +1361,62 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[cfg(windows)]
+    fn program(words: &[u32]) -> victory_shader::NativeProgram {
+        victory_shader::NativeProgram {
+            stage: victory_shader::HwStage::Cs,
+            wave64: false,
+            vgprs: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: victory_shader::native::StageIo::None,
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// The two store answers come from one decode of each program, and keep
+    /// the conservative answers for empty and undecodable code.
+    #[cfg(windows)]
+    #[test]
+    fn store_classification_keeps_both_kinds() {
+        const ENDPGM: u32 = 0xBF81_0000;
+        let classification = |words: &[u32]| classify_stores(&program(words));
+        assert_eq!(classification(&[ENDPGM]), (false, false));
+        assert_eq!(
+            classification(&[0xE070_0000, 0, ENDPGM]),
+            (true, false),
+            "buffer_store_dword"
+        );
+        assert_eq!(
+            classification(&[0xDC70_0000, 0, ENDPGM]),
+            (true, true),
+            "flat_store_dword"
+        );
+        assert_eq!(
+            classification(&[0xDC70_8000, 0, ENDPGM]),
+            (true, true),
+            "global_store_dword"
+        );
+        assert_eq!(
+            classification(&[0xDC70_4000, 0, ENDPGM]),
+            (false, false),
+            "scratch_store_dword"
+        );
+
+        assert_eq!(store_kinds(&[]), (true, true));
+        assert_eq!(
+            store_kinds(&[
+                program(&[0xE070_0000, 0, ENDPGM]),
+                program(&[ENDPGM]),
+                program(&[0xDC70_0000, 0, ENDPGM]),
+            ]),
+            (true, true)
+        );
+        let mut undecodable = program(&[ENDPGM]);
+        undecodable.code.push(0);
+        assert_eq!(store_kinds(&[undecodable]), (true, true));
+    }
 
     /// The parts of a `VICTORY_DUMP_PSO` file: the 128-byte description, then
     /// each (address, size, bytes).

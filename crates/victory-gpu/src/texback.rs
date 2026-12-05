@@ -199,7 +199,7 @@ pub(crate) fn take_read_back(host: &crate::host::Host, size: u64) -> Option<Read
     let pooled = readback_pool();
     let capacity = if pooled { bucket_capacity(size)? } else { size.max(1) };
     if pooled
-        && !crate::residency::pressured()
+        && !crate::residency::critical_commit()
         && let Some(raw) = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).take(capacity)
     {
         POOL_HITS.fetch_add(1, Ordering::Relaxed);
@@ -220,7 +220,7 @@ pub(crate) fn take_read_back(host: &crate::host::Host, size: u64) -> Option<Read
 fn give_read_back(raw: RawReadBack) {
     let most = pool_cap(
         readback_pool(),
-        crate::residency::pressured(),
+        crate::residency::critical_commit(),
         crate::residency::limited_host_ram(),
     );
     let mut freed = Vec::new();
@@ -243,6 +243,19 @@ fn give_read_back(raw: RawReadBack) {
 pub(crate) fn trim_read_backs() {
     let freed = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).clear();
     drop(freed);
+}
+
+/// 1 Hz sweep trim of idle read-back buffers under host memory pressure:
+/// trims only the unborrowed low-water surplus across the 1-second sweep
+/// window unless commit is critical, so active per-frame read-back buffers
+/// are not destroyed and recreated every second.
+pub(crate) fn sweep_read_backs() {
+    if crate::residency::critical_commit() {
+        trim_read_backs();
+    } else {
+        let freed = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).trim_window();
+        drop(freed);
+    }
 }
 
 #[cfg(test)]
@@ -357,6 +370,22 @@ impl Target {
     /// re-registered so the read-back tracks the memory the texture is in
     /// now, not where it was when it was last written.
     pub(crate) fn fresh(&self) -> bool { self.ticket.valid.load(Ordering::Acquire) }
+
+    pub(crate) fn can_land(&self) -> bool {
+        if self.layout.addressable() {
+            return true;
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!(
+            width = self.layout.desc.width,
+            height = self.layout.desc.height,
+            swizzle = self.layout.desc.swizzle.0,
+            samples = self.layout.desc.samples,
+            block_aligned = self.ticket.at.is_multiple_of(self.layout.alignment as usize),
+            "texture readback skipped: tiling this console layout is unsupported"
+        ));
+        false
+    }
 }
 
 type FootprintKey = (u64, u32, u16, u16, i32);
@@ -518,6 +547,55 @@ fn with_tiled_scratch<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
     })
 }
 
+const PAGE_BYTES: usize = 4096;
+
+/// VICTORY_TEXBACK_FULL_OVERWRITE=1 skips the old title bytes only when
+/// a single addressable subresource covers the whole allocation.
+fn skip_old_pixels() -> bool {
+    crate::asked_for!("VICTORY_TEXBACK_FULL_OVERWRITE")
+}
+
+fn full_overwrite(layout: &victory_formats::texture::Layout, subresources: usize, size: usize) -> bool {
+    use victory_formats::texture::{Dimension, Swizzle};
+
+    let [mip] = layout.mips.as_slice() else { return false };
+    let pixels = u64::from(mip.width) * u64::from(mip.height);
+    subresources == 1
+        && layout.desc.dimension == Dimension::Tex2d
+        && matches!(layout.desc.swizzle, Swizzle::LINEAR | Swizzle::SW_4KB_S)
+        && layout.addressable()
+        && layout.desc.samples == 1
+        && layout.slices == 1
+        && mip.depth == 1
+        && pixels.checked_mul(u64::from(layout.desc.element_bytes)) == Some(size as u64)
+        && layout.size == size as u64
+}
+
+/// Under the mapping guard, use the existing full read for partial layouts
+/// and software views. A full native overwrite only needs one safe read
+/// per page to retain the previous mapping check.
+fn read_previous(at: usize, tiled: &mut [u8], overwrite: bool) -> Option<usize> {
+    let size = tiled.len();
+    if !overwrite || size == 0 || !crate::safecopy::on() || !crate::watch::soft_runs(at, size).is_empty() {
+        return crate::host::read_into(at as *const u8, tiled).then_some(0);
+    }
+    let end = at.checked_add(size)?;
+    if crate::watch::soft().is_none() {
+        crate::watch::materialize(at, size);
+    }
+    let pages = at / PAGE_BYTES..=(end - 1) / PAGE_BYTES;
+    let probes = pages.end() - pages.start() + 1;
+    let mut byte = 0u8;
+    let readable = pages.into_iter().all(|page| {
+        let src = (page * PAGE_BYTES).max(at) as *const u8;
+        // SAFETY: byte is writable and safecopy handles unreadable title pages.
+        unsafe { crate::safecopy::copy(&mut byte, src, 1) }
+    });
+    readable.then_some(size - probes)
+}
+
+static OLD_BYTES_SAVED: AtomicU64 = AtomicU64::new(0);
+
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
@@ -535,12 +613,12 @@ pub(crate) fn land(back: &Back) {
     let size = end - at;
     let data = back.buffer.data();
     let capacity = back.buffer.capacity() as usize;
+    let compare = same();
+    let overwrite = !compare && skip_old_pixels() && full_overwrite(&back.layout, back.footprints.subresources.len(), size);
     let landed = with_tiled_scratch(size, |tiled| {
-        // Keep title bytes the subresources do not cover.
-        if !crate::host::read_into(at as *const u8, tiled) {
-            return false;
-        }
-        let title = same().then(|| tiled.to_vec());
+        // Keep bytes outside the copied subresource or needed for comparison.
+        let Some(saved) = read_previous(at, tiled, overwrite) else { return false };
+        let title = compare.then(|| tiled.to_vec());
         for (i, (footprint, rows)) in back.footprints.subresources.iter().enumerate() {
             let mips = back.footprints.mips;
             let (mip, slice) = (i as u32 % mips, i as u32 / mips);
@@ -572,6 +650,9 @@ pub(crate) fn land(back: &Back) {
         if to > from {
             crate::host::copy_mapped((at + from) as *mut u8, tiled[from..].as_ptr(), to - from, true);
         }
+        if saved != 0 {
+            OLD_BYTES_SAVED.fetch_add(saved as u64, Ordering::Relaxed);
+        }
         PUT.fetch_add((to - from) as u64, Ordering::Relaxed);
         if to == from {
             SAME.fetch_add(1, Ordering::Relaxed);
@@ -583,9 +664,12 @@ pub(crate) fn land(back: &Back) {
     }
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
-        if same() {
+        if compare {
             let (put, unchanged) = (PUT.load(Ordering::Relaxed), SAME.load(Ordering::Relaxed));
             tracing::info!(copied, bytes = size, unchanged, put_mb = put as f64 / 1e6, "texture readback landed (VICTORY_TEXBACK_SAME=1)");
+        } else if skip_old_pixels() {
+            let old_bytes_saved = OLD_BYTES_SAVED.load(Ordering::Relaxed);
+            tracing::info!(copied, bytes = size, old_bytes_saved, "texture readback landed");
         } else {
             tracing::info!(copied, bytes = size, "texture readback landed");
         }
@@ -663,6 +747,49 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_complete_readback_probes_each_native_page_and_refuses_holes() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        if !crate::safecopy::on() { return; }
+        let _mapping = crate::watch::title_memory_reading();
+        // SAFETY: private reservation used only by this test.
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE_BYTES, MEM_RESERVE, PAGE_NOACCESS) }.cast::<u8>();
+        assert!(!memory.is_null());
+        // SAFETY: commit the first two pages of our reservation, leaving the third unmapped.
+        assert_eq!(unsafe { VirtualAlloc(memory.cast(), 2 * PAGE_BYTES, MEM_COMMIT, PAGE_READWRITE) }, memory.cast());
+        // SAFETY: the two committed pages are live and exclusively owned.
+        unsafe { memory.write_bytes(0x6a, 2 * PAGE_BYTES) };
+
+        let mut scratch = vec![0x91; PAGE_BYTES];
+        let at = memory as usize + 17;
+        assert_eq!(read_previous(at, &mut scratch, true), Some(PAGE_BYTES - 2));
+        assert!(scratch.iter().all(|&byte| byte == 0x91));
+        assert_eq!(read_previous(at, &mut scratch, false), Some(0));
+        assert!(scratch.iter().all(|&byte| byte == 0x6a));
+        assert_eq!(read_previous(at + PAGE_BYTES, &mut scratch, true), None);
+        // SAFETY: this is the test's private reservation.
+        assert_ne!(unsafe { VirtualFree(memory.cast(), 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn padded_or_multiple_subresources_keep_old_bytes() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+        let desc = Desc {
+            dimension: Dimension::Tex2d, width: 256, height: 256,
+            depth: 1, mips: 1, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_4KB_S,
+        };
+        let full = Layout::new(&desc).unwrap();
+        let padded = Layout::new(&Desc { width: 255, ..desc }).unwrap();
+        assert!(full_overwrite(&full, 1, full.size as usize));
+        assert!(!full_overwrite(&full, 2, full.size as usize));
+        assert!(!full_overwrite(&full, 1, full.size as usize + 1));
+        assert!(!full_overwrite(&padded, 1, padded.size as usize));
     }
 
     #[test]
@@ -933,7 +1060,9 @@ mod tests {
                     };
                     host_list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                 }
-                host_list.defer_read_back(exp_rb, exp_dst, [EXP_ROW_BYTES, EXP_ROWS, EXP_DST_PITCH]);
+                host_list.defer_read_back(exp_rb, exp_dst, crate::resource::ReadbackRows {
+                    row: EXP_ROW_BYTES, rows: EXP_ROWS, depth: 1, pitch: EXP_DST_PITCH, slice_pitch: EXP_ROWS * EXP_DST_PITCH,
+                });
             };
 
             // Warmup 3 iterations so steady-state pool/driver state is measured cleanly.
@@ -946,6 +1075,7 @@ mod tests {
 
             let hits_before = POOL_HITS.load(Ordering::Relaxed);
             let made_before = POOL_MADE.load(Ordering::Relaxed);
+            let old_bytes_before = OLD_BYTES_SAVED.load(Ordering::Relaxed);
             let mut total_samples_us = Vec::with_capacity(ITERS);
             let mut cpu_samples_us = Vec::with_capacity(ITERS);
 
@@ -974,6 +1104,10 @@ mod tests {
             }
             let hits = POOL_HITS.load(Ordering::Relaxed) - hits_before;
             let made = POOL_MADE.load(Ordering::Relaxed) - made_before;
+            if skip_old_pixels() {
+                let saved = OLD_BYTES_SAVED.load(Ordering::Relaxed) - old_bytes_before;
+                println!("Old title bytes skipped over {ITERS} texture readbacks (pooled={pooled}): {saved}");
+            }
 
             // Bit-exact verification of tiled 256x256 R32G32_FLOAT displacement map in title memory.
             // SAFETY: `tiled_size` bytes at `title_mem` were written by `texback::land`.

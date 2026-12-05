@@ -1,7 +1,7 @@
 //! `victory play`, and `victory` started with no command at all (a double
 //! click): the title with the settings this fork plays with, so that the
 //! program alone, put beside the title's `game_scarlett_master.exe`, is all
-//! there is to start. What `scripts\play-foxhound.ps1` does, built in.
+//! there is to start. What `scripts\play-nvidia.ps1` does, built in.
 //!
 //! Nothing is written beside the program or into the title's folder: the
 //! settings the F1 menu saves (`victory-settings.txt`), the logs and NVIDIA's
@@ -50,7 +50,7 @@ const FETCH_D3D12: &str = include_str!("../../../scripts/get-d3d12.ps1");
 /// The two AMD files FSR 3 frame generation loads.
 const FSR_FILES: [&str; 2] = ["amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll"];
 
-/// The settings the title is started with (`scripts\play-foxhound.ps1` has
+/// The settings the title is started with (`scripts\play-nvidia.ps1` has
 /// the same, with what each is for).
 const SETTINGS: &[(&str, &str)] = &[
     // Submission and copy machinery
@@ -132,6 +132,27 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_SAMPLED_EVICT", "0"),
     ("VICTORY_ALLOCATOR_TRIM", "1"),
     ("VICTORY_BUDGET_PACK", "1"),
+    // The set the 2026-11-30 native 1440p route benches ran with (route2,
+    // DLAA, every run recorded and checked frame by frame): 15.7 fps without
+    // it, 17.4-18.4 with it (stack9), dips 12.7-15.7 instead of 8.8-10.
+    ("VICTORY_CARD_ALL", "1"),
+    ("VICTORY_UAV_FOLD", "1"),
+    ("VICTORY_WAIT_SHARE", "1"),
+    ("VICTORY_QUIET_WAITS", "1"),
+    // Not VICTORY_COMPILE_MEMORY=0 (it was in v2026.11.30.01): without the
+    // memory admission the warm-up's 8 processes compile at once on 16 GB PCs
+    // (issue 4017 suspect); its gain here was within noise (16.2 vs 15.7 fps).
+    ("VICTORY_TEXTURE_SOFT_MB", "3000"),
+    ("VICTORY_LAZY_COMPARE_MB", "64"),
+    ("VICTORY_LAZY_NARROW", "1"),
+    ("VICTORY_TABLE_SAME", "1"),
+    ("VICTORY_CARD_CPU_FILE", "1"),
+    // Not the #3838 copy-back classes (VICTORY_UNIFIED_BACK with WC_PIECES=2,
+    // WC_NO_BACK_PC=1, WC_NO_BACK_MIN_BYTES=1024; on in v2026.11.30.01): shader
+    // writes left on the card in write-combined memory pulled faces and hair
+    // to a point on every card, Series S and X, RT on and off (#4028 #4055
+    // #4012 #4024 #4038 #4058; none on .29.05), the fault the UNIFIED_ALIAS
+    // note in shadow.rs describes. Their gain was 1 fps.
 ];
 
 /// Settings a start keeps from its surroundings; every other
@@ -161,6 +182,9 @@ const KEPT: &[&str] = &[
     "VICTORY_MOUSE_INVERT_Y",
     "VICTORY_WHEEL_SENS",
     "VICTORY_WHEEL_SCROLL_INVERT",
+    "VICTORY_MAP_DRAG_SENS",
+    "VICTORY_MAP_DRAG_INVERT",
+    "VICTORY_MENU_MOUSE",
     "VICTORY_VEHICLE_AUTO_CENTER",
     "VICTORY_PROMPTS",
 ];
@@ -175,6 +199,20 @@ const FG_TYPES: [&str; 4] = ["auto", "dlss", "fsr", "fsr4"];
 const NO_DLSS_NOTE: &str = "VICTORY_MENU_NO_DLSS_NOTE";
 /// The default mouse and keyboard bindings, written beside the settings on first use.
 const MNK_BINDINGS: &str = include_str!("../../../bindings.ini");
+
+/// Writes the default bindings to `file` if nothing is there, and never over a file that is:
+/// the file is made and opened in one step that fails when it exists (`create_new`), and
+/// that is taken as done. It was "not a file? then write", two steps: a `bindings.ini` the
+/// first could not see (a file the system would not answer for just then, or one made in
+/// between by a second start or by the player) was emptied and written over by the second,
+/// and the keys the player had set were gone.
+fn default_bindings(file: &Path) -> std::io::Result<()> {
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(file) {
+        Ok(mut new) => new.write_all(MNK_BINDINGS.as_bytes()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
 
 const RESOLUTIONS: [&str; 3] = ["1440", "1080to1440", "4k"];
 const DLSS_MODES: [&str; 6] = ["off", "dlaa", "quality", "balanced", "performance", "ultraperformance"];
@@ -270,27 +308,119 @@ pub(crate) fn clear_shaders() -> Result<()> {
     Ok(())
 }
 
+/// The file in the cache that names the translator its shaders were made with.
+const TRANSLATOR_MARK: &str = "translator.txt";
+
+/// At a start: a cache whose shaders were made by another translator (an
+/// update that changed how shaders are translated, or a cache from before
+/// this check) holds nothing this build reads, only disk space; its translated
+/// shaders (`shaders/`) and compiled host pipeline artifacts inside `pipelines/`
+/// are deleted, while the title's translator-independent pipeline book
+/// (`known-pipelines.bin`, `known-shaders.bin`, `early-pipelines.txt`,
+/// `slow-pipelines.txt`, `static-samplers.txt`) stays so `preload` can rebuild
+/// host pipelines for the new translator. The mark then names this build's
+/// translator. A cache from a build with the same translator is kept. Not done
+/// for a cache folder the caller named (`VICTORY_CACHE_DIR`: benches and A/B
+/// runs share one between builds), nor with `VICTORY_KEEP_OLD_SHADERS=1`.
+pub(crate) fn clear_stale_shaders(named_cache: bool) {
+    if named_cache || std::env::var_os("VICTORY_KEEP_OLD_SHADERS").is_some_and(|v| v == "1") {
+        return;
+    }
+    let Some(id) = victory_hle::modules::d3d12x::shader_translator_id() else { return };
+    let Ok(cfg) = victory_core::Config::load() else { return };
+    match clear_stale_in(&cfg.cache_dir, &id) {
+        Ok(Some(freed)) => println!(
+            "This update translates shaders differently: the old shader cache ({:.0} MB) was deleted; shaders are made again.",
+            freed as f64 / 1e6
+        ),
+        Ok(None) => {}
+        Err(e) => println!("The old shader cache was not deleted: {e}. Starting the game."),
+    }
+}
+
+/// `Some(bytes freed)` when `cache` held translated shaders or host pipeline
+/// artifacts of another translator than `id` (or had no mark) and they were
+/// deleted; the mark then names `id`.
+fn clear_stale_in(cache: &Path, id: &str) -> std::io::Result<Option<u64>> {
+    let mark = cache.join(TRANSLATOR_MARK);
+    let old = std::fs::read_to_string(&mark).ok();
+    if old.as_deref().map(str::trim) == Some(id) {
+        return Ok(None);
+    }
+    let freed = clear_stale_artifacts_in(cache)?;
+    std::fs::create_dir_all(cache)?;
+    std::fs::write(&mark, id)?;
+    Ok(freed)
+}
+
+/// Whether a direct entry in `cache/pipelines` is a translator-dependent host
+/// build artifact rather than part of the title's recorded pipeline book.
+fn is_stale_pipeline_entry(name: &str) -> bool {
+    name == "adapters"
+        || name == "warm-done.txt"
+        || name == "warm-bad.txt"
+        || name.starts_with("host-pipelines.")
+}
+
+/// Deletes translated shaders (`shaders/`) and compiled host pipeline
+/// artifacts in `pipelines/`, keeping the title's translator-independent
+/// pipeline book (`known-*.bin`, `early-pipelines.txt`, `slow-pipelines.txt`,
+/// `static-samplers.txt`). Returns `Some(bytes freed)` if any stale entry was
+/// present and removed.
+fn clear_stale_artifacts_in(cache: &Path) -> std::io::Result<Option<u64>> {
+    let mut removed = false;
+    let mut freed = 0u64;
+    let shaders = cache.join("shaders");
+    if shaders.is_dir() {
+        freed += dir_size(&shaders);
+        std::fs::remove_dir_all(&shaders)?;
+        removed = true;
+    }
+    let pipelines = cache.join("pipelines");
+    if pipelines.is_dir() {
+        for entry in std::fs::read_dir(&pipelines)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !is_stale_pipeline_entry(name) {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                freed += dir_size(&path);
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                freed += entry.metadata().map_or(0, |m| m.len());
+                std::fs::remove_file(&path)?;
+            }
+            removed = true;
+        }
+    }
+    Ok(removed.then_some(freed))
+}
+
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_size(&e.path()),
+            Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
+            _ => 0,
+        })
+        .sum()
+}
+
 /// Deletes `SHADER_FOLDERS` in `cache` and returns how many bytes their files
 /// held. A folder that is not there is not an error.
 fn clear_shaders_in(cache: &Path) -> std::io::Result<u64> {
-    fn size(dir: &Path) -> u64 {
-        let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
-        entries
-            .flatten()
-            .map(|e| match e.file_type() {
-                Ok(t) if t.is_dir() => size(&e.path()),
-                Ok(t) if t.is_file() => e.metadata().map_or(0, |m| m.len()),
-                _ => 0,
-            })
-            .sum()
-    }
     let mut freed = 0;
     for folder in SHADER_FOLDERS {
         let dir = cache.join(folder);
         if !dir.is_dir() {
             continue;
         }
-        let held = size(&dir);
+        let held = dir_size(&dir);
         std::fs::remove_dir_all(&dir)?;
         freed += held;
     }
@@ -299,7 +429,7 @@ fn clear_shaders_in(cache: &Path) -> std::io::Result<u64> {
 
 /// Runs `victory preload` over the title's folder with this start's settings
 /// (the translations depend on them), then lets the start go on, whatever came of it.
-pub(crate) fn preload(exe: &Path) {
+pub(crate) fn preload(exe: &Path, warmup_mark: Option<&Path>) {
     let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let began = std::time::Instant::now();
     let done = std::env::current_exe().and_then(|program| {
@@ -310,9 +440,23 @@ pub(crate) fn preload(exe: &Path) {
             .env_remove("VICTORY_LOG_FILE")
             .status()
     });
-    let minutes = began.elapsed().as_secs_f64() / 60.0;
+    finish_preload(done, warmup_mark, began.elapsed().as_secs_f64() / 60.0);
+}
+
+fn finish_preload(done: std::io::Result<std::process::ExitStatus>, warmup_mark: Option<&Path>, minutes: f64) {
     match done {
-        Ok(s) if s.success() => println!("Shaders preloaded in {minutes:.1} min. Starting the game."),
+        Ok(s) if s.success() => {
+            if let Some(mark) = warmup_mark {
+                // The marker records a completed preload. Its presence alone matters.
+                let written = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
+                    std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(mark)
+                });
+                if let Err(e) = written {
+                    println!("Could not record the completed preload ({}): {e}", mark.display());
+                }
+            }
+            println!("Shaders preloaded in {minutes:.1} min. Starting the game.");
+        }
         Ok(s) => println!("The preload stopped ({s}) after {minutes:.1} min; what it did is kept. Starting the game."),
         Err(e) => println!("The preload did not start ({e}). Starting the game."),
     }
@@ -580,7 +724,7 @@ fn log_file(logs: &Path) -> Result<PathBuf> {
     Ok(logs.join(format!("{LOG_PREFIX}{}-{}.log", stamp(now), std::process::id())))
 }
 
-/// The start of the built-in launcher's log names (scripts\play-foxhound.ps1's
+/// The start of the built-in launcher's log names (scripts\play-nvidia.ps1's
 /// are `victory-nvidia-<date>-<time>.log`, kept apart from these).
 const LOG_PREFIX: &str = "victory-nvidia-play-";
 
@@ -842,7 +986,7 @@ pub(crate) fn load_mfg() {
     load_mfg_dll(&dll);
 }
 
-/// The same for `victory run` (what `scripts\play-foxhound.ps1` and the Steam program that runs
+/// The same for `victory run` (what `scripts\play-nvidia.ps1` and the Steam program that runs
 /// it start): that launcher only puts the F1 menu's `VICTORY_MFG_UNLOCKER=1` into the
 /// environment and never named the DLL — that was `victory play`'s doing — so the mod was on in
 /// the settings and never loaded in a game started from the script. Loaded under the condition
@@ -1133,6 +1277,11 @@ fn memory_warning(ram: u64, files: &[String]) -> Option<String> {
 /// every shader was made before the game ran: `%LOCALAPPDATA%\victory\warmed\<hash>`.
 /// `None`: the exe could not be read.
 fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
+    mark_path(home, program).filter(|mark| !mark.is_file())
+}
+
+/// The warmed mark for this exe's bytes, there or not.
+fn mark_path(home: &Path, program: &Path) -> Option<PathBuf> {
     let bytes = std::fs::read(program).ok()?;
     let hash = blake3::hash(&bytes).to_hex();
     Some(home.join("warmed").join(&hash.as_str()[..16]))
@@ -1170,7 +1319,42 @@ pub(crate) struct Ready {
     pub(crate) series_s: bool,
     /// The first start of this victory.exe: every shader is made before the
     /// game runs (`preload`), since the driver has none of them yet.
-    pub(crate) preload: bool,
+    pub(crate) warmup_mark: Option<PathBuf>,
+    /// That mark's path even when it is there (`None` with the warm-up restart):
+    /// a cache without made pipelines is preloaded too ([`preload_needed`]).
+    pub(crate) preload_mark: Option<PathBuf>,
+}
+
+/// The mark to preload with: this exe's first start, or a shader cache whose
+/// pipeline book has no host pipelines made from it (deleted by hand, cleared,
+/// or of an earlier translator).
+pub(crate) fn preload_needed(ready: &Ready) -> Option<PathBuf> {
+    if ready.warmup_mark.is_some() {
+        return ready.warmup_mark.clone();
+    }
+    let cfg = victory_core::Config::load().ok()?;
+    let empty = needs_pipelines(&cfg.cache_dir.join("pipelines"));
+    if empty && ready.preload_mark.is_some() {
+        println!("The shader cache has no pipelines made for this version: preloading shaders before the game starts.");
+        println!("This can take a while.");
+    }
+    empty.then(|| ready.preload_mark.clone()).flatten()
+}
+
+/// The title's pipeline book is there (what a preload makes from) but no host
+/// pipelines were made from it. Without a book a preload has nothing to make,
+/// and the game records one as it plays.
+fn needs_pipelines(pipelines: &Path) -> bool {
+    fn made_in(dir: &Path) -> bool {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                made_in(&e.path())
+            } else {
+                e.file_name().to_string_lossy().starts_with("host-pipelines.bin") && e.metadata().is_ok_and(|m| m.len() > 0)
+            }
+        })
+    }
+    pipelines.join("known-pipelines.bin").is_file() && !made_in(pipelines)
 }
 
 /// Finds the title, puts the settings into the environment and names the
@@ -1218,9 +1402,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // VICTORY_MNK_BINDINGS already set (--set) names another file.
     if s.get("VICTORY_MNK").is_some_and(|v| v == "1") && !s.contains_key("VICTORY_MNK_BINDINGS") {
         let file = home.join("bindings.ini");
-        if !file.is_file() {
-            let _ = std::fs::write(&file, MNK_BINDINGS);
-        }
+        let _ = default_bindings(&file);
         if file.is_file() {
             println!("mouse/keyboard on: keys and sensitivity in {}", file.display());
             s.insert("VICTORY_MNK_BINDINGS".to_owned(), file.to_string_lossy().into_owned());
@@ -1276,24 +1458,16 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     // before the game runs (main.rs calls `preload`), so the driver has them all before the
     // title's first frame instead of making them while the world loads.
     // `--set VICTORY_WARMUP_RESTART=<seconds>`: the warm-up restart instead.
-    // Only with DLSS Frame Generation ready or on: its swap chain (Streamline's) is what held
-    // a first run at 14 fps (#515, #574); without it a first run plays at full speed.
-    // The mark is written here, not by the layer: its `warmup` only runs when
-    // VICTORY_WARMUP_RESTART is above zero, so with that off nothing would ever write it and
-    // every start would preload again.
-    let mut preload = false;
-    if !s.contains_key("VICTORY_WARMUP_RESTART")
-        && s.get("VICTORY_FRAMEGEN").is_some_and(|v| v == "1")
-        && let Some(mark) = warmup_mark(&home, &program)
-        && !mark.exists()
-    {
-        if let Some(dir) = mark.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(&mark, "this victory.exe made every shader on its first start\r\n");
-        println!("First start of this version of victory.exe: every shader is made before the game starts,");
-        println!("once (this takes a while, and a new version's first run otherwise stays at about 14 fps).");
-        preload = true;
+    // With or without frame generation: draws wait for their pipelines
+    // (VICTORY_PIPELINE_WAIT_ALL), so a start that makes them in the world stutters (#4176).
+    // A named VICTORY_CACHE_DIR (benches, tests) preloads only when its pipelines are missing.
+    let restart = s.contains_key("VICTORY_WARMUP_RESTART");
+    let named_cache = std::env::var_os("VICTORY_CACHE_DIR").is_some();
+    let warmup_mark = if restart || named_cache { None } else { warmup_mark(&home, &program) };
+    let preload_mark = (!restart).then(|| mark_path(&home, &program)).flatten();
+    if warmup_mark.is_some() {
+        println!("First start of this version of victory.exe: preloading shaders before the game starts.");
+        println!("This can take a while and is recorded once it succeeds.");
     }
     // Where the menu saves, and how it starts the title again: with this start's options.
     s.insert("VICTORY_MENU_FILE".to_owned(), menu_file.to_string_lossy().into_owned());
@@ -1327,7 +1501,7 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         }
     }
     keep_ram();
-    Ok(Ready { exe, series_s, preload })
+    Ok(Ready { exe, series_s, warmup_mark, preload_mark })
 }
 
 /// `VICTORY_KEEP_RAM_GB=<n>` (unset: nothing): a hard minimum of `n` GB for
@@ -1363,6 +1537,29 @@ fn keep_ram() {
         println!("Memory: at least {gb} GB of the game's memory is kept in RAM (VICTORY_KEEP_RAM_GB).");
     } else {
         println!("Memory: Windows refused to keep {gb} GB in RAM (error {error}); running without it.");
+    }
+}
+
+/// What a plain `victory play` puts into the environment, for `shaders`, `warm` and
+/// `preload` run on their own: several of these switches are part of the shader cache
+/// key, so translations and pipelines made without them are not the ones a start looks for.
+/// A variable already set stays as it is, and a start's `--set` is not known here (as a
+/// `preload` that `play` runs gets those through the environment it already has).
+pub(crate) fn apply_defaults() {
+    #[derive(clap::Parser)]
+    struct Plain {
+        #[command(flatten)]
+        play: Play,
+    }
+    use clap::Parser;
+    let Ok(home) = home() else { return };
+    let menu = parse_menu(&std::fs::read_to_string(home.join("victory-settings.txt")).unwrap_or_default());
+    let (s, _) = settings(&Plain::parse_from(["play"]).play, &menu, None);
+    // SAFETY: before anything else is set up: no other thread of ours runs yet.
+    unsafe {
+        for (k, v) in s.iter().filter(|(k, _)| std::env::var_os(k).is_none()) {
+            std::env::set_var(k, v);
+        }
     }
 }
 
@@ -1433,6 +1630,124 @@ mod tests {
         // Again, with nothing left to clear.
         assert_eq!(clear_shaders_in(&cache).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn shaders_of_another_translator_are_deleted_once() {
+        let cache = std::env::temp_dir().join(format!("victory-stale-shaders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let put = |file: &str, bytes: usize| {
+            let path = cache.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, vec![0u8; bytes]).unwrap();
+        };
+        // A cache from before the mark: translated shaders and compiled host
+        // pipeline artifacts are deleted; the title's pipeline book and
+        // translated image stay so `preload` can rebuild host pipelines.
+        put("shaders/00/a.bin", 4);
+        put("pipelines/host-pipelines.bin", 6);
+        put("pipelines/host-pipelines.next", 2);
+        put("pipelines/host-pipelines.lock", 0);
+        put("pipelines/host-pipelines.tmp-1", 3);
+        put("pipelines/adapters/gpu0/host-pipelines.bin", 8);
+        put("pipelines/warm-done.txt", 5);
+        put("pipelines/warm-bad.txt", 1);
+        let book = [
+            "pipelines/known-pipelines.bin",
+            "pipelines/known-shaders.bin",
+            "pipelines/early-pipelines.txt",
+            "pipelines/slow-pipelines.txt",
+            "pipelines/static-samplers.txt",
+        ];
+        for file in book {
+            put(file, 9);
+        }
+        put("images/title.dll", 7);
+        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), Some(29));
+        assert!(!cache.join("shaders").exists());
+        for gone in [
+            "pipelines/host-pipelines.bin",
+            "pipelines/host-pipelines.next",
+            "pipelines/host-pipelines.lock",
+            "pipelines/host-pipelines.tmp-1",
+            "pipelines/adapters",
+            "pipelines/warm-done.txt",
+            "pipelines/warm-bad.txt",
+        ] {
+            assert!(!cache.join(gone).exists(), "{gone} should be deleted");
+        }
+        for kept in book {
+            assert!(cache.join(kept).is_file(), "{kept} should be kept");
+        }
+        assert!(cache.join("images/title.dll").is_file());
+        // The same translator: what it made is kept.
+        put("shaders/00/b.bin", 4);
+        put("pipelines/adapters/gpu0/host-pipelines.bin", 8);
+        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), None);
+        assert!(cache.join("shaders/00/b.bin").is_file());
+        assert!(cache.join("pipelines/adapters/gpu0/host-pipelines.bin").is_file());
+        // Another one: deleted again, the pipeline book still kept, and the mark names it.
+        assert_eq!(clear_stale_in(&cache, "newer 1").unwrap(), Some(12));
+        for kept in book {
+            assert!(cache.join(kept).is_file(), "{kept} should survive a second translator change");
+        }
+        assert_eq!(std::fs::read_to_string(cache.join(TRANSLATOR_MARK)).unwrap(), "newer 1");
+        // Only the pipeline book present (no stale artifacts): nothing deleted, mark written.
+        let _ = std::fs::remove_file(cache.join(TRANSLATOR_MARK));
+        assert_eq!(clear_stale_in(&cache, "newest 1").unwrap(), None);
+        assert_eq!(std::fs::read_to_string(cache.join(TRANSLATOR_MARK)).unwrap(), "newest 1");
+        for kept in book {
+            assert!(cache.join(kept).is_file());
+        }
+        // No cache yet: nothing to delete, the mark is written.
+        let _ = std::fs::remove_dir_all(&cache);
+        assert_eq!(clear_stale_in(&cache, "new 1").unwrap(), None);
+        assert!(cache.join(TRANSLATOR_MARK).is_file());
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn an_unsuccessful_preload_is_retried_on_the_next_start() {
+        use std::os::windows::process::ExitStatusExt;
+        use std::process::ExitStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("launcher");
+        std::fs::write(&program, b"test launcher").unwrap();
+        let mark = warmup_mark(dir.path(), &program).unwrap();
+        assert!(!mark.exists());
+
+        finish_preload(Err(std::io::ErrorKind::NotFound.into()), Some(&mark), 0.0);
+        assert_eq!(warmup_mark(dir.path(), &program).as_deref(), Some(mark.as_path()));
+
+        finish_preload(Ok(ExitStatus::from_raw(1)), Some(&mark), 0.0);
+        assert_eq!(warmup_mark(dir.path(), &program).as_deref(), Some(mark.as_path()));
+
+        finish_preload(Ok(ExitStatus::from_raw(0)), Some(&mark), 0.0);
+        assert!(mark.is_file());
+        assert!(warmup_mark(dir.path(), &program).is_none());
+    }
+
+    /// The default bindings are written where there is no file, and a file that is there is
+    /// kept as it is, whatever it holds: also an empty one, and a folder of that name.
+    #[test]
+    fn the_default_bindings_are_never_written_over_a_file_that_is_there() {
+        let home = std::env::temp_dir().join(format!("victory-default-bindings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let file = home.join("bindings.ini");
+        default_bindings(&file).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), MNK_BINDINGS);
+        for own in ["Y = E\nSensitivity = 0.3\n", ""] {
+            std::fs::write(&file, own).unwrap();
+            default_bindings(&file).expect("a file already there is not an error");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), own);
+        }
+        // no folder to write in: an error, and nothing made
+        let nowhere = home.join("gone").join("bindings.ini");
+        assert!(default_bindings(&nowhere).is_err());
+        assert!(!nowhere.exists());
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     fn options() -> Play {
@@ -1595,6 +1910,20 @@ mod tests {
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("1000"));
         assert_eq!((get("VICTORY_MENU_DLSS"), get("VICTORY_MENU_FRAMEGEN")), (Some("quality"), Some("0")));
         assert_eq!((get("VICTORY_MENU_CONSOLE"), get("VICTORY_MENU_FPS")), (Some("series-x"), Some("1000")));
+    }
+
+    #[test]
+    fn a_book_without_made_pipelines_is_preloaded() {
+        let dir = std::env::temp_dir().join(format!("victory-needs-pipelines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("adapters/gpu0")).unwrap();
+        // No book: nothing to make.
+        assert!(!needs_pipelines(&dir));
+        std::fs::write(dir.join("known-pipelines.bin"), [1u8; 8]).unwrap();
+        assert!(needs_pipelines(&dir));
+        std::fs::write(dir.join("adapters/gpu0/host-pipelines.bin"), [1u8; 8]).unwrap();
+        assert!(!needs_pipelines(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1878,7 +2207,17 @@ VICTORY_MENU_S_RES=360
     /// Settings read again after `prepare` clears the others survive it.
     #[test]
     fn paths_and_the_named_card_are_kept() {
-        for k in ["VICTORY_HOME", "VICTORY_ADAPTER", "VICTORY_CACHE_DIR", "VICTORY_DATA_DIR"] {
+        for k in [
+            "VICTORY_HOME",
+            "VICTORY_ADAPTER",
+            "VICTORY_CACHE_DIR",
+            "VICTORY_DATA_DIR",
+            "VICTORY_WHEEL_SCROLL_INVERT",
+            "VICTORY_MAP_DRAG_SENS",
+            "VICTORY_MAP_DRAG_INVERT",
+            "VICTORY_MENU_MOUSE",
+            "VICTORY_VEHICLE_AUTO_CENTER",
+        ] {
             assert!(KEPT.contains(&k), "{k}");
         }
     }
