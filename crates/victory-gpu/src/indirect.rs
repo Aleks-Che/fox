@@ -33,7 +33,9 @@
 //! dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
+#[cfg(test)]
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+#[cfg(test)]
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
@@ -43,194 +45,7 @@ use crate::host::{HostList, host, transition};
 pub(crate) mod batch;
 pub(crate) mod merge;
 
-const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
-cbuffer Record : register(b0) {
-    uint kind;
-    uint stride;
-    uint records;
-    uint args_offset;
-    // Bit 0: a count buffer bounds the records. Bit 1: the records are a
-    // window clamped ahead of their draws: one that asks for more than can
-    // run is left empty and costs nothing.
-    uint has_count;
-    uint count_offset;
-};
-ByteAddressBuffer src_args : register(t0);
-ByteAddressBuffer count_buf : register(t1);
-RWByteAddressBuffer dst_args : register(u0);
-// The list's work so far (vertex instances, threads): past the budget,
-// records run empty.
-RWByteAddressBuffer budget : register(u1);
-static const uint BUDGET = 1u << 27;
-// The vertices or indices an instance from which a draw record runs empty.
-static const uint MOST_DRAW = 1u << 23;
-// Groups of one dispatch; more run empty.
-static const uint GROUPS = 1u << 20;
-// Each group charges the budget once: the costs of its records go here,
-// one thread charges their sum, saturating as each record would in lane
-// order, and every thread then reads whether its own record fitted. A
-// compare and swap per record, 64 threads racing for one word, cost a
-// round for each record of a window, and in memory the CPU maps (where the
-// budget was, and is with VICTORY_INDIRECT_CARD_BUDGET=0) every atomic
-// crosses the bus on a card of its own.
-groupshared uint costs[64];
-groupshared uint fits[64];
-groupshared uint largest_asked;
-groupshared uint all_asked;
-[RootSignature(RS)]
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    uint eff_count = records;
-    bool ahead = (has_count & 2u) != 0;
-    if ((has_count & 1u) != 0) {
-        eff_count = min(eff_count, count_buf.Load(count_offset));
-    }
-    // Threads past the records take part in the group's charge (cost 0)
-    // and store nothing.
-    bool active = id.x < eff_count;
-    uint src_at = args_offset + id.x * stride;
-    uint dst_at = id.x * stride;
-    uint cost = 0;
-    uint asked = 0;
-    uint2 draw_counts = uint2(0, 0);
-    uint3 groups = uint3(0, 0, 0);
-    if (gi == 0) {
-        largest_asked = 0;
-        all_asked = 0;
-    }
-    if (active && kind <= 1) {
-        // Draws: vertex or index count, then instances.
-        uint2 want = src_args.Load2(src_at);
-        if (ahead && (want.x > (1u << 24) || want.y > (1u << 24))) {
-            want = uint2(0, 0);
-        }
-        // A record of MOST_DRAW vertices or indices an instance, or more, is
-        // no draw of the title's (a slot it has not filled): it runs empty
-        // and charges nothing (victory-fork f85101b6, its window checker
-        // found 90 of 2^24 vertices in one list).
-        if (want.x >= MOST_DRAW) {
-            want = uint2(0, 0);
-        }
-        uint count = want.x;
-        uint instances = min(want.y, (1u << 26) / max(count, 1u));
-        cost = count * instances;
-        draw_counts = uint2(count, instances);
-    } else if (active && kind == 2) {
-        uint3 g = src_args.Load3(src_at);
-        // Up to WIDEST groups in x run as asked (`widest`).
-        g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
-        // x * y fits 32 bits where it is looked at; the whole count may not.
-        if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
-            g = uint3(0, 0, 0);
-        }
-        cost = g.x * g.y * g.z * 64u;
-        groups = g;
-    } else if (active) {
-        // Mesh dispatches: the console's are one-dimensional.
-        uint3 g = src_args.Load3(src_at);
-        // A record over the most a dispatch runs is a slot the title has
-        // not filled (the title leaves all ones there): empty,
-        // and not counted below either. (65,535 groups of meshlets read
-        // through the garbage beside it read past every buffer.)
-        if (g.x > 65535u) {
-            g = uint3(0, 0, 0);
-        }
-        asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
-        cost = g.x * g.y * g.z * 128u;
-        groups = g;
-    }
-    costs[gi] = cost;
-    GroupMemoryBarrierWithGroupSync();
-    if (active && kind > 2) {
-        // Diagnostics, in the budget buffer's next words (below): the
-        // largest group count a mesh record asked for, and the groups
-        // asked in all.
-        uint was;
-        InterlockedMax(largest_asked, asked, was);
-        InterlockedAdd(all_asked, min(asked, 1u << 24), was);
-    }
-    // The group's own records: none for a group past a count buffer's
-    // count (an execution may ask for thousands and count a few), which
-    // touches the budget not at all, as its threads did not before.
-    uint first = id.x - gi;
-    uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
-    if (gi == 0 && n > 0) {
-        // What the records charge, from `before` on, in lane order: a
-        // record that does not fit whole runs empty and takes the rest
-        // (`rest`).
-        // Only the group's own records are walked (one, clamped alone).
-        uint before;
-        budget.InterlockedOr(0, 0, before);
-        [allow_uav_condition]
-        while (before < BUDGET) {
-            uint next = before;
-            for (uint j = 0; j < n; j++) {
-                uint c = costs[j];
-                if (c > 0 && next < BUDGET) {
-                    next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
-                }
-            }
-            if (next == before) break;
-            uint prev;
-            budget.InterlockedCompareExchange(0, before, next, prev);
-            if (prev == before) break;
-            before = prev;
-        }
-        uint at = before;
-        uint refused = 0;
-        uint biggest = 0;
-        for (uint k = 0; k < n; k++) {
-            uint c = costs[k];
-            uint fit = 1;
-            if (c > 0) {
-                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
-                refused += 1 - fit;
-                biggest = max(biggest, c);
-            }
-            fits[k] = fit;
-        }
-        // Diagnostics: the records that run empty for want of budget, and
-        // the largest cost there was (small ones are not told).
-        uint told;
-        if (refused > 0) {
-            budget.InterlockedAdd(12, refused, told);
-        }
-        if (biggest >= (1u << 22)) {
-            budget.InterlockedMax(16, biggest, told);
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && kind > 2 && n > 0) {
-        uint was;
-        budget.InterlockedMax(4, largest_asked, was);
-        budget.InterlockedAdd(8, all_asked, was);
-    }
-    if (!active) {
-        return;
-    }
-    bool over = fits[gi] == 0;
-    if (kind <= 1) {
-        if (over) {
-            draw_counts = uint2(0, 0);
-        }
-        dst_args.Store2(dst_at, draw_counts);
-        for (uint off = 8; off < stride; off += 4) {
-            dst_args.Store(dst_at + off, src_args.Load(src_at + off));
-        }
-    } else {
-        if (over) {
-            groups = uint3(0, 0, 0);
-        }
-        dst_args.Store3(dst_at, groups);
-        for (uint off = 12; off < stride; off += 4) {
-            dst_args.Store(dst_at + off, src_args.Load(src_at + off));
-        }
-    }
-}
-"#;
+const SOURCE: &str = crate::shader_sources::INDIRECT_CLAMP;
 
 struct Clamp {
     root: ID3D12RootSignature,
@@ -269,10 +84,9 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// what is bounded here anyway (`VICTORY_INDIRECT_WIDE=0`: 65,535; a record
 /// that asks for more still runs 65,535).
 ///
-/// The title's tile lists are dispatches of one group per tile, and two of
-/// them are classes of the picture's 8x4 tiles, 115,200 in all at
-/// 2560x1440: in a captured frame 67,440 and 47,760 (the program
-/// 2dc364df5d3278b8 and 940c2635dc1312f4). Cut to 65,535 the first list lost
+/// Tile lists can be dispatches of one group per tile, and a class of the
+/// picture's 8x4 tiles is up to 115,200 groups at 2560x1440: in a captured
+/// frame two such lists held 67,440 and 47,760. Cut to 65,535 the first list lost
 /// its last 1,905 tiles, the lowest of the picture. The console runs what it
 /// is asked (its dispatch counts are 32 bits), and so does an AMD card, whose
 /// dispatch packets and group numbers are the same; D3D12 does not look at
@@ -284,13 +98,19 @@ fn widest(amd: bool) -> u32 {
 
 /// Whether `device` is an AMD card's.
 pub(crate) fn amd(device: &ID3D12Device) -> bool {
+    vendor(device) == Some(0x1002)
+}
+
+/// The PCI vendor of the device's adapter (0x1002 AMD, 0x10DE NVIDIA).
+pub(crate) fn vendor(device: &ID3D12Device) -> Option<u32> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
     unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
-            .is_ok_and(|d| d.VendorId == 0x1002)
+            .ok()
+            .map(|d| d.VendorId)
     }
 }
 
@@ -304,46 +124,31 @@ fn rest() -> u32 {
 
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
+/// Whether a mesh record runs (X, 1, 1) groups whatever its Y and Z words hold (on by default;
+/// `VICTORY_MESH_ONE_DIM=0`: Y and Z as the record gives them, at most 1, as before). The title's
+/// mesh records give only X, and some hold (n, 0, 0): multiplied out they ran nothing. Read once,
+/// when the clamp programs are made. The switch's name follows victory-amd, which has the same fix
+/// from ReVIctory f165475.
+fn mesh_one_dim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_ONE_DIM").is_none_or(|v| v != "0"))
+}
+
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
-    #[cfg(feature = "diagnostics")]
-    let batched = source == batch::SOURCE;
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
-    let compiled = unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            s!("clamp"),
-            None,
-            None,
-            s!("main"),
-            s!("cs_5_1"),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe {
-                std::slice::from_raw_parts(
-                    errors.GetBufferPointer().cast::<u8>(),
-                    errors.GetBufferSize(),
-                )
-            };
-            tracing::warn!("argument clamp: {}", String::from_utf8_lossy(text));
-        }
-        return Err(e);
-    }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
-    // SAFETY: the blob's own bytes; the root signature is inside the shader.
+    make_with(device, source, crate::host::compile)
+}
+
+/// [`make_from`] with `compile` (a test's own source compiles now: `host::compile_now`).
+fn make_with(
+    device: &ID3D12Device,
+    source: &str,
+    compile: fn(&str, windows::core::PCSTR, windows::core::PCSTR) -> windows::core::Result<Vec<u8>>,
+) -> windows::core::Result<Clamp> {
+    let source = &crate::shader_sources::indirect_clamp_source(source, widest(amd(device)), rest(), u32::from(mesh_one_dim()));
+    let code = compile(source, s!("main"), s!("cs_5_1"))?;
+    // SAFETY: the program's own bytes; the root signature is inside the shader.
     unsafe {
-        let bytes =
-            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let bytes = &code[..];
         let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
@@ -772,6 +577,46 @@ void main() {
             }
         }
 
+        /// Upload-heap (`GENERIC_READ`) buffer matching production upload rings.
+        pub(crate) fn upload_buffer(&self, size: u64) -> (ID3D12Resource, *mut u8, u64) {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size.max(4),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut buffer: Option<ID3D12Resource> = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: plain upload buffer creation and persistent CPU mapping.
+            unsafe {
+                self.device
+                    .CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                        &mut buffer,
+                    )
+                    .unwrap();
+                let buffer = buffer.unwrap();
+                buffer.Map(0, None, Some(&mut data)).unwrap();
+                let gpu = buffer.GetGPUVirtualAddress();
+                (buffer, data.cast(), gpu)
+            }
+        }
+
         /// Device-local `DEFAULT`-heap UAV scratch buffer.
         fn default_uav(&self, size: u64) -> ID3D12Resource {
             let heap = D3D12_HEAP_PROPERTIES {
@@ -960,6 +805,90 @@ void main() {
         set(content[at]);
         assert_eq!(run(&mut warp, 2), [0, 1, 0]);
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
+    }
+
+    /// [`crate::host::CARD_COMPARE_BATCH`] produces bit-exact identical
+    /// `differs` dwords (hash + flag) and stored `hashes` to
+    /// [`crate::host::CARD_COMPARE`] across modes 0/1/2, non-zero `skew`,
+    /// scattered non-contiguous pieces, and non-zero `job_base`.
+    #[test]
+    fn warp_card_compare_batch_matches_single_pass() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let single = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("CARD_COMPARE must compile");
+        let batch = compile_cs(&warp.device, crate::host::CARD_COMPARE_BATCH).expect("CARD_COMPARE_BATCH must compile");
+        const PIECE: usize = 64 << 10;
+        const PIECES: u32 = 6;
+        const SKEW: u32 = 4096;
+        let size = PIECE * (PIECES as usize - 1);
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
+        let (_h_single, h_single_ptr, h_single_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
+        let (_h_batch, h_batch_ptr, h_batch_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
+        let (_d_single, d_single_ptr, d_single_gpu) = warp.shared_buffer(256);
+        let (_d_batch, d_batch_ptr, d_batch_gpu) = warp.shared_buffer(256);
+        let (_jobs, jobs_ptr, jobs_gpu) = warp.upload_buffer(256);
+        let content: Vec<u8> = (0..size).map(|i| ((i * 53) ^ (i >> 7) ^ 0xA5) as u8).collect();
+        // SAFETY: mappings hold the respective byte sizes.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
+        let scattered: &[(u32, u32)] = &[(0, 2), (2, 0), (4, 5), (5, 3), (1, 1)];
+        let dup_mode0: &[(u32, u32)] = &[(0, 0), (2, 1), (2, 2), (5, 3)];
+        let job_base_entries = 3u32;
+        let run_both = |warp: &mut WarpHarness, pairs: &[(u32, u32)], mode: u32| {
+            // SAFETY: open list, live buffers, exact root signatures.
+            unsafe {
+                for slot in 0..8usize {
+                    d_single_ptr.cast::<u32>().add(slot).write_volatile(0xDEAD_BEEF);
+                    d_batch_ptr.cast::<u32>().add(slot).write_volatile(0xDEAD_BEEF);
+                }
+                warp.list.SetComputeRootSignature(&single.root);
+                warp.list.SetPipelineState(&single.pso);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, h_single_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, d_single_gpu);
+                for &(piece, out_slot) in pairs {
+                    let constants = [piece, SKEW, size as u32, 1u32, out_slot * 4, mode];
+                    warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                    warp.list.Dispatch(1, 1, 1);
+                }
+                for (i, &(piece, out_slot)) in pairs.iter().enumerate() {
+                    jobs_ptr
+                        .cast::<[u32; 2]>()
+                        .add(job_base_entries as usize + i)
+                        .write_volatile([piece, out_slot * 4]);
+                }
+                warp.list.SetComputeRootSignature(&batch.root);
+                warp.list.SetPipelineState(&batch.pso);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootShaderResourceView(2, jobs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, h_batch_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, d_batch_gpu);
+                let constants = [SKEW, size as u32, job_base_entries * 8, mode];
+                warp.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                warp.list.Dispatch(pairs.len() as u32, 1, 1);
+            }
+            warp.submit_and_wait();
+            // SAFETY: GPU completed both dispatches.
+            unsafe {
+                let d_s = std::slice::from_raw_parts(d_single_ptr.cast::<u32>().cast_const(), 8);
+                let d_b = std::slice::from_raw_parts(d_batch_ptr.cast::<u32>().cast_const(), 8);
+                assert_eq!(d_s, d_b, "differs mismatch for mode {mode}");
+                let h_s = std::slice::from_raw_parts(h_single_ptr.cast_const(), 16 * PIECES as usize);
+                let h_b = std::slice::from_raw_parts(h_batch_ptr.cast_const(), 16 * PIECES as usize);
+                assert_eq!(h_s, h_b, "hashes mismatch for mode {mode}");
+            }
+        };
+        run_both(&mut warp, dup_mode0, 0);
+        run_both(&mut warp, scattered, 0);
+        run_both(&mut warp, scattered, 1);
+        // SAFETY: inside `now_ptr`.
+        unsafe {
+            now_ptr.add(2 * PIECE - SKEW as usize + 77).write_volatile(0x33);
+            now_ptr.add(size - 17).write_volatile(0x77);
+        }
+        run_both(&mut warp, scattered, 1);
+        run_both(&mut warp, scattered, 2);
+        run_both(&mut warp, scattered, 2);
     }
 
     /// What the passes over copies in the card's memory cost on the card
@@ -2308,22 +2237,22 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     /// to the most and spend the budget.
     #[test]
     fn warp_window_leaves_unfilled_slots_empty_and_uncharged() {
-        let Some(mut warp) = WarpHarness::new() else {
-            return;
-        };
+        let mut warp = WarpHarness::new()
+            .expect("WARP D3D12 feature level 12_0 harness is required");
         const KIND_MESH: u32 = 10;
         const STRIDE: u32 = 32;
         const RECORDS: u32 = 16;
-        let filled = [5u32, 0, 519];
+        let filled = [[5u32, 1, 1], [0, 1, 1], [519, 1, 1], [1593, 0, 0]];
         let total = (STRIDE * RECORDS) as usize;
         let mut src = vec![0xffu8; total];
-        for (i, groups) in filled.into_iter().enumerate() {
-            let words = [groups, 1, 1, 0xAB00 + i as u32];
+        for (i, [x, y, z]) in filled.into_iter().enumerate() {
+            let words = [x, y, z, 0xAB00 + i as u32];
             for (w, word) in words.into_iter().enumerate() {
                 let at = i * STRIDE as usize + w * 4;
                 src[at..at + 4].copy_from_slice(&word.to_le_bytes());
             }
         }
+        let mut observed = Vec::new();
         for ahead in [true, false] {
             let (src_buf, src_ptr, _) = warp.shared_buffer(total as u64);
             let (_budget_buf, budget_ptr, budget_gpu) = warp.shared_buffer(256);
@@ -2364,18 +2293,34 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
                     std::slice::from_raw_parts(readback_ptr.cast::<u32>().cast_const(), total / 4).to_vec(),
                 )
             };
-            for (i, groups) in filled.into_iter().enumerate() {
+            for (i, [groups, ..]) in filled[..3].iter().copied().enumerate() {
                 let rec = &out[i * 8..i * 8 + 4];
                 assert_eq!(rec, [groups, u32::from(groups > 0).max(1).min(1), 1, 0xAB00 + i as u32], "filled record {i}, ahead {ahead}");
             }
-            let charged_filled = (5 + 519) * 128;
             // As one window ahead of its draws and one by one alike.
             for i in filled.len()..RECORDS as usize {
                 assert_eq!(out[i * 8..i * 8 + 3], [0, 0, 0], "unfilled slot {i} must come out empty");
                 assert_eq!(out[i * 8 + 3], u32::MAX, "the words after the record are copied as they are");
             }
-            assert_eq!(spent, charged_filled, "unfilled slots charge nothing");
-            assert_eq!(largest, 519, "and are not counted as asked for");
+            let x_only = [out[3 * 8], out[3 * 8 + 1], out[3 * 8 + 2], out[3 * 8 + 3]];
+            eprintln!("FH-01 WARP ahead={ahead} x_only={x_only:?} spent={spent} largest={largest}");
+            observed.push((ahead, x_only, spent, largest));
+        }
+        // Both modes finish before this expected regression assertion.
+        // Original charge 67_072 + X-only charge 203_904 = 270_976.
+        let charged_original = (5 + 519) * 128;
+        let charged_x_only = 1593 * 128;
+        for (ahead, x_only, spent, largest) in observed {
+            assert_eq!(
+                (x_only, spent, largest),
+                ([1593, 1, 1, 0xAB03], charged_original + charged_x_only, 1593),
+                "X-only mesh record and total charge, ahead {ahead}"
+            );
+            assert_eq!(
+                spent.checked_sub(charged_original),
+                Some(203_904),
+                "X-only mesh incremental charge, ahead {ahead}"
+            );
         }
     }
 
@@ -2607,7 +2552,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     fn four_records_of_a_group(rest: bool) -> Option<(u32, Vec<u32>)> {
         let mut warp = WarpHarness::new()?;
         let source = SOURCE.replace("REST ?", if rest { "true ?" } else { "false ?" });
-        let clamp = make_from(&warp.device, &source).expect("the clamp must compile on WARP");
+        // (A source of the test's own: compiled now, not one built with the program.)
+        let clamp = make_with(&warp.device, &source, crate::host::compile_now).expect("the clamp must compile on WARP");
         const KIND_DRAW: u32 = 0;
         const STRIDE: u32 = 16;
         const BUDGET_CAP: u32 = 1 << 27;
@@ -3074,9 +3020,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
     /// was recorded; it charges each as often as it is read.
     #[test]
     fn warp_batch_clamps_as_the_clamp_of_one_does() {
-        let Some(mut warp) = WarpHarness::new() else {
-            return;
-        };
+        let mut warp = WarpHarness::new().expect("WARP D3D12 feature level 12_0 harness is required");
         let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
         let kinds = [0u32, 1, 2, 10];
         let values = [0u32, 1, 3, 100, 65_535, 65_536, 1 << 20, (1 << 23) - 1, 1 << 23, 1 << 24, (1 << 26) + 1, u32::MAX];
@@ -3106,6 +3050,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let (back, back_ptr, _) = warp.shared_buffer(64 << 10);
         let dst = warp.default_uav(64 << 10);
         let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+        let mut x_only_checked = false;
         for (i, (kind, _)) in records.iter().enumerate().step_by(3) {
             let offset = i as u64 * 32;
             let words = batch::words(*kind).unwrap();
@@ -3148,7 +3093,13 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             }
             // (A mesh record that asks for nothing notes nothing.)
             assert_eq!(seen[0], seen[1], "record {i} of kind {kind}: {:?}", records[i].1);
+            if *kind == 10 && records[i].1[..3] == [100, 0, 1] {
+                x_only_checked = true;
+                assert_eq!(seen[0].0.as_slice(), &[100, 1, 1], "X-only mesh dispatch");
+                assert_eq!(seen[0].1[0], 100 * 128, "X-only mesh budget");
+            }
         }
+        assert!(x_only_checked, "X-only mesh case must be exercised");
     }
 
     /// Records past the list's budget come out empty, and one read by many
@@ -3451,7 +3402,7 @@ mod bare_cost {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, s};
 
-    use crate::host::{compile, transition};
+    use crate::host::{compile_now as compile, transition};
 
     /// Draws in a batch.
     const DRAWS: u32 = 10_000;
@@ -3540,7 +3491,6 @@ void work() {
         heap_pairs: [[Option<ID3D12DescriptorHeap>; 2]; 2],
         tables: [D3D12_GPU_DESCRIPTOR_HANDLE; 2],
         targets: [D3D12_CPU_DESCRIPTOR_HANDLE; 2],
-        depth_written: D3D12_CPU_DESCRIPTOR_HANDLE,
         depth_tested: D3D12_CPU_DESCRIPTOR_HANDLE,
         stamps: ID3D12QueryHeap,
         back: ID3D12Resource,
@@ -3887,7 +3837,6 @@ void work() {
                     heap_pairs,
                     tables,
                     targets,
-                    depth_written,
                     depth_tested,
                     stamps,
                     back,

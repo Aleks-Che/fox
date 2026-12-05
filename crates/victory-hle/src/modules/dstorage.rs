@@ -149,8 +149,9 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let identity = file_identity(&kept, &file);
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files, identity });
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -278,6 +279,36 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// What file this is, for [`same`]: a number of its own for every open,
+    /// with the path it was opened by, its size and its last write time
+    /// hashed in. A file object's address (or a handle) comes again after a
+    /// close; this does not.
+    identity: u64,
+}
+
+/// [`File::identity`] for a file opened by `path` now.
+fn file_identity(path: &str, file: &std::fs::File) -> u64 {
+    static OPENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let open = OPENS.fetch_add(1, Ordering::Relaxed) + 1;
+    let meta = file.metadata().ok();
+    let written = meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as u64);
+    let mut h = blake3::Hasher::new();
+    h.update(&open.to_le_bytes());
+    h.update(&(path.len() as u64).to_le_bytes());
+    h.update(path.as_bytes());
+    h.update(&meta.map_or(0, |m| m.len()).to_le_bytes());
+    h.update(&written.to_le_bytes());
+    u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap_or([0; 8]))
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        same::closed(self.identity);
+    }
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -439,7 +470,7 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
     /// Read at a time.
     const MOST: usize = 1 << 20;
     let sector = SECTOR as u64;
-    if offset % sector == 0 && out.len() % SECTOR == 0 && out.as_ptr() as usize % SECTOR == 0 {
+    if offset.is_multiple_of(sector) && out.len().is_multiple_of(SECTOR) && (out.as_ptr() as usize).is_multiple_of(SECTOR) {
         return read_overlapped(file, out, offset);
     }
     thread_local! {
@@ -632,7 +663,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         // As many workers as processors (`VICTORY_DSTORAGE_WORKERS=<n>`: that many), below
         // normal priority (`VICTORY_DSTORAGE_PRIORITY=<-2..2>`, 0: normal, as before
         // 2026-11-27). While a scene streams in, all of them unpack at once: in a crowded
-        // cutscene (timeline tl5, 176 s into a new game, 62 ms a frame) 16 workers ran 10 ms
+        // heavy scene (one timeline, 176 s into play, 62 ms a frame) 16 workers ran 10 ms
         // a frame each beside 8 listing threads of 20 ms, and the threads a frame waits for
         // stood "woken, not running yet" for 9.5 ms of each frame's chain. Below them in
         // priority the workers take the processors nobody of the frame wants. The process
@@ -719,7 +750,8 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
 
 /// The streaming log (`VICTORY_DSTORAGE_LOG=<file>`): a line for every
 /// request (`R`: queue, number, file, offset, source bytes, destination
-/// bytes, options, when enqueued, submitted, started, done, result), every
+/// bytes, options, when enqueued, submitted, started, done, result, and where
+/// the bytes went: `p<first page>+<pages>@<offset in it>` or `a<address>`), every
 /// status entry written (`S`: array, number, when enqueued, when written),
 /// the title's first look at it after (`P`: array, when written, when
 /// seen), every file opened (`F`), and each second what the title's mapping
@@ -742,6 +774,7 @@ pub(crate) mod stream_log {
                     if let Some(costs) = super::super::xmem::map_costs() {
                         line(format_args!("M\t{}\t{costs}", now()));
                     }
+                    refused_line();
                     if let Some(log) = log() {
                         let _ = log.lock().unwrap_or_else(|e| e.into_inner()).flush();
                     }
@@ -770,6 +803,76 @@ pub(crate) mod stream_log {
         }
     }
 
+    /// `VICTORY_DSTORAGE_LOG_MEM_KB=<n>`, with the log: an X line for each of
+    /// the title's memory calls of n KiB or more (and for each release of a
+    /// whole reservation): the time, the call, the address or first page
+    /// number, the bytes. Beside the R lines it says whether memory the
+    /// title reads the same piece into again was given back and taken again
+    /// in between, or stayed the title's all the while.
+    pub(crate) fn memory(call: std::fmt::Arguments, at: usize, bytes: usize) {
+        static LEAST: OnceLock<Option<usize>> = OnceLock::new();
+        let least = *LEAST.get_or_init(|| {
+            if !on() {
+                return None;
+            }
+            let kb = std::env::var("VICTORY_DSTORAGE_LOG_MEM_KB").ok()?;
+            kb.trim().parse::<usize>().ok().map(|kb| kb << 10)
+        });
+        if least.is_some_and(|least| bytes == 0 || bytes >= least) {
+            line(format_args!("X\t{}\t{call}\t{at:x}\t{bytes}", now()));
+        }
+    }
+
+    /// Calls of the title's answered with a failure since the last E line,
+    /// by kind ([`refused`]).
+    static REFUSED: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+
+    /// A call of the title's is answered with a failure: counted by `kind`
+    /// for the log's E line, written once a second when any was: the time,
+    /// then `kind=count` for each. A title that asks for the same thing
+    /// again and again because it is refused shows here (2026-12-01: one
+    /// object of 13.6 MB read every half second for a whole start, and
+    /// nothing in the log to say why).
+    pub(crate) fn refused(kind: &'static str) {
+        if !on() {
+            return;
+        }
+        let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+        match refused.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, n)) => *n += 1,
+            None => refused.push((kind, 1)),
+        }
+    }
+
+    /// The E line: what [`refused`] counted since the last one, with the
+    /// pipeline creation methods that are not implemented
+    /// (`victory_gpu::device::CREATIONS_REFUSED`) and the page mappings that
+    /// failed (`victory_gpu::queue::PAGE_MAPPINGS_REFUSED`), both counted on
+    /// the GPU side whether this log is on or not.
+    fn refused_line() {
+        static CREATIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        static MAPPINGS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+        let mut kinds = std::mem::take(&mut *REFUSED.lock().unwrap_or_else(|e| e.into_inner()));
+        for (i, kind) in ["create-1c8", "create-218"].into_iter().enumerate() {
+            let now = victory_gpu::device::CREATIONS_REFUSED[i].load(Ordering::Relaxed);
+            let since = now - CREATIONS[i].swap(now, Ordering::Relaxed);
+            if since > 0 {
+                kinds.push((kind, since));
+            }
+        }
+        for (i, kind) in ["page-map", "page-map-outside", "page-map-kind"].into_iter().enumerate() {
+            let now = victory_gpu::queue::PAGE_MAPPINGS_REFUSED[i].load(Ordering::Relaxed);
+            let since = now - MAPPINGS[i].swap(now, Ordering::Relaxed);
+            if since > 0 {
+                kinds.push((kind, since));
+            }
+        }
+        if !kinds.is_empty() {
+            let text: Vec<String> = kinds.iter().map(|(k, n)| format!("{k}={n}")).collect();
+            line(format_args!("E\t{}\t{}", now(), text.join("\t")));
+        }
+    }
+
     pub(super) fn request(job: &Job, started: std::time::Instant, result: &Result<(), HRESULT>) {
         if !on() {
             return;
@@ -777,8 +880,16 @@ pub(crate) mod stream_log {
         let now = now();
         let ago = |t: Option<std::time::Instant>| now - t.map_or(0, |t| t.elapsed().as_millis() as u64);
         let r = &job.request;
+        // Where the bytes went, as the list reads now: `p<first page>+<pages>` and where in the first
+        // page (a destination of pages), or `a<address>`. A piece the title reads again is then seen
+        // to go to the same pages as before or to others (2026-12-02: pieces of one pack were read
+        // every 150 ms for minutes).
+        let to = match list_of(r) {
+            Some(pages) => format!("p{:x}+{}@{:x}", pages.first().copied().unwrap_or(0), pages.len(), r.page_offset & 0xffff),
+            None => format!("a{:x}", r.destination as usize),
+        };
         line(format_args!(
-            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}",
+            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}\t{to}",
             job.lane,
             job.seq,
             r.source as usize,
@@ -791,6 +902,335 @@ pub(crate) mod stream_log {
             ago(Some(started)),
             result.err().unwrap_or(0)
         ));
+    }
+}
+
+/// File pieces read more than once (`VICTORY_READS_AGAIN=1`; off, and then
+/// a flag is read for each request and nothing else): what had become of the
+/// memory a piece went to when the title read the same piece again. A title
+/// that streams reads a piece again when it has let its memory go, or moves
+/// what it holds to another place; a piece read again and again into memory
+/// that stayed mapped all the while was not taken as read by the title. Two
+/// lines every ten seconds; nothing is decided by them.
+///
+/// A destination is a page list (the title's streamed pages) or an address;
+/// of an address the pages behind it are asked about, where it is pages of
+/// the books that show there.
+///
+/// Read when the later read has finished: "the same place" is then written
+/// a second time, and what is said of it is whether it was unmapped since
+/// the read before, and what shows it now.
+mod again {
+    use super::super::xmem;
+    use super::*;
+    use std::time::Instant;
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var_os("VICTORY_READS_AGAIN").is_some_and(|v| v == "1");
+            if on {
+                xmem::count_let_go();
+                tracing::info!(
+                    "file pieces read into pages again are counted, with what became of the pages of the read before (VICTORY_READS_AGAIN=1)"
+                );
+            }
+            on
+        })
+    }
+
+    /// What became of the pages a piece went to, by the time it was read
+    /// again; in the order the lines give them.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Fate {
+        /// Unmapped at some address in between.
+        LetGo,
+        /// Mapped all the while, and a slot shaders pick by index holds a
+        /// texture over them now.
+        Viewed,
+        /// Mapped all the while; no such slot.
+        Mapped,
+        /// In the runtime's books, shown at no address since.
+        Nowhere,
+        /// Given back by the title (pages), or nothing of the books is
+        /// shown there any more (an address).
+        Gone,
+        /// An address that showed no pages of the books, then or now: memory
+        /// of another kind, not asked about here.
+        NotAsked,
+    }
+
+    /// The fates there are.
+    const FATES: usize = 6;
+
+    /// From what the books and the GPU side say: whether the pages were
+    /// unmapped since, are still the title's, are shown at an address, and
+    /// how many slots hold a texture over them.
+    pub(super) fn fate(let_go: bool, known: bool, shown: bool, slots: usize) -> Fate {
+        match (let_go, known, shown, slots) {
+            (_, false, ..) => Fate::Gone,
+            (true, ..) => Fate::LetGo,
+            (_, _, false, _) => Fate::Nowhere,
+            (_, _, true, 0) => Fate::Mapped,
+            _ => Fate::Viewed,
+        }
+    }
+
+    /// Where a piece went: the pages its list named and the bytes of them,
+    /// or (no pages) the address and the bytes there; how often its pages
+    /// had been unmapped by then; and for an address how many pages of the
+    /// books it showed.
+    #[derive(Clone)]
+    struct Went {
+        pages: Vec<usize>,
+        at: usize,
+        offset: usize,
+        len: usize,
+        let_go: (u64, u32),
+        behind: usize,
+    }
+
+    impl Went {
+        fn of(request: &Request) -> Went {
+            let (offset, len) = Traced::bytes(request);
+            match list_of(request) {
+                Some(pages) => {
+                    let let_go = xmem::pages_let_go(&pages, offset, len);
+                    Went { pages, at: 0, offset, len, let_go, behind: 0 }
+                }
+                None => {
+                    let at = request.destination as usize;
+                    let (let_go, emptied, behind) = xmem::address_let_go(at, len);
+                    Went { pages: Vec::new(), at, offset: 0, len, let_go: (let_go, emptied), behind }
+                }
+            }
+        }
+
+        /// Whether a title address shows it now, and how many slots hold a
+        /// texture over it.
+        fn shown(&self) -> (bool, usize) {
+            if self.pages.is_empty() {
+                return (true, victory_gpu::texture_slots_holding(self.at, self.len));
+            }
+            let at = xmem::shown_at(&self.pages, self.offset, self.len);
+            (!at.is_empty(), at.iter().map(|&(at, bytes)| victory_gpu::texture_slots_holding(at, bytes)).sum())
+        }
+
+        fn fate(&self) -> Fate {
+            let (let_go, emptied, known) = if self.pages.is_empty() {
+                let (let_go, emptied, behind) = xmem::address_let_go(self.at, self.len);
+                if behind == 0 && self.behind == 0 {
+                    return Fate::NotAsked;
+                }
+                (let_go, emptied, behind > 0)
+            } else {
+                let (let_go, emptied) = xmem::pages_let_go(&self.pages, self.offset, self.len);
+                (let_go, emptied, xmem::pages_known(&self.pages, self.offset, self.len))
+            };
+            let (shown, slots) = self.shown();
+            fate(emptied == self.let_go.1 && let_go > self.let_go.0, known, shown, slots)
+        }
+
+        /// The same pages, or the same address.
+        fn same_place(&self, other: &Went) -> bool {
+            self.pages == other.pages && self.at == other.at
+        }
+    }
+
+    /// A piece of a file: when it was read first and last, how often, where
+    /// it went last, and what had become of the pages before at each later
+    /// read (into the same pages; into others).
+    struct Piece {
+        reads: u32,
+        first: Instant,
+        last: Instant,
+        went: Went,
+        fates: [[u32; FATES]; 2],
+    }
+
+    /// Since the last line.
+    #[derive(Default)]
+    struct Sums {
+        reads: u64,
+        bytes: u64,
+        again: u64,
+        again_bytes: u64,
+        /// Reads into memory a texture's slot showed when they finished.
+        viewed: u64,
+        /// Reads to an address.
+        plain: u64,
+        fates: [[u64; FATES]; 2],
+    }
+
+    struct State {
+        /// By file, offset in it and bytes there.
+        pieces: HashMap<(usize, u64, u32), Piece>,
+        sums: Sums,
+        said: Instant,
+    }
+
+    static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+    fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        f(state.get_or_insert_with(|| State { pieces: HashMap::new(), sums: Sums::default(), said: Instant::now() }))
+    }
+
+    /// Pieces kept; past it those read once are forgotten.
+    const MOST: usize = 1 << 18;
+
+    /// A request has finished and its bytes are where it put them.
+    pub(super) fn done(request: &Request) {
+        if !on() || request.options & MEMORY_SOURCE != 0 || request.destination.is_null() {
+            return;
+        }
+        let key = (request.source as usize, request.offset, request.source_size);
+        let went = Went::of(request);
+        let len = went.len;
+        let (viewed, plain) = (went.shown().1 > 0, went.pages.is_empty());
+        // (The books and the heaps' spans are asked with our lock let go.)
+        let before = with(|state| state.pieces.get(&key).map(|piece| piece.went.clone()));
+        let became = before.map(|before| (usize::from(!before.same_place(&went)), before.fate() as usize));
+        let now = Instant::now();
+        with(|state| {
+            let sums = &mut state.sums;
+            sums.reads += 1;
+            sums.bytes += len as u64;
+            sums.viewed += u64::from(viewed);
+            sums.plain += u64::from(plain);
+            if let Some((place, fate)) = became {
+                sums.again += 1;
+                sums.again_bytes += len as u64;
+                sums.fates[place][fate] += 1;
+            }
+            if state.pieces.len() >= MOST && !state.pieces.contains_key(&key) {
+                state.pieces.retain(|_, piece| piece.reads > 1);
+                if state.pieces.len() >= MOST {
+                    state.pieces.clear();
+                }
+            }
+            let piece = state.pieces.entry(key).or_insert_with(|| Piece {
+                reads: 0,
+                first: now,
+                last: now,
+                went: went.clone(),
+                fates: [[0; FATES]; 2],
+            });
+            piece.reads += 1;
+            piece.last = now;
+            piece.went = went;
+            if let Some((place, fate)) = became {
+                piece.fates[place][fate] += 1;
+            }
+            if now.duration_since(state.said).as_secs() >= 10 {
+                say(state, now);
+            }
+        });
+    }
+
+    /// The pieces read most often, most first: file, offset, bytes, reads,
+    /// milliseconds between two reads in the mean, and what became of the
+    /// pages.
+    type Worst = Vec<((usize, u64, u32), u32, u64, [[u32; FATES]; 2])>;
+
+    fn worst(pieces: &HashMap<(usize, u64, u32), Piece>, most: usize) -> Worst {
+        let mut again: Vec<_> = pieces.iter().filter(|(_, piece)| piece.reads > 1).collect();
+        again.sort_unstable_by_key(|&(key, piece)| (std::cmp::Reverse(piece.reads), *key));
+        again
+            .into_iter()
+            .take(most)
+            .map(|(key, piece)| {
+                let every = piece.last.duration_since(piece.first).as_millis() as u64 / u64::from(piece.reads - 1);
+                (*key, piece.reads, every, piece.fates)
+            })
+            .collect()
+    }
+
+    fn say(state: &mut State, now: Instant) {
+        let sums = std::mem::take(&mut state.sums);
+        let seconds = now.duration_since(state.said).as_secs_f64();
+        state.said = now;
+        let row = |r: [u64; FATES]| {
+            format!(
+                "{} unmapped in between, {} mapped all the while and under a texture's slot, {} mapped all the while with no texture's slot, {} shown nowhere since, {} given back, {} at an address that is not pages of the books",
+                r[0], r[1], r[2], r[3], r[4], r[5]
+            )
+        };
+        tracing::info!(
+            "file pieces read in the last {seconds:.0} s (VICTORY_READS_AGAIN): {} reads of {} MB, {} of them to an address and the rest to page lists, {} of them ({} MB) of a piece read before; {} reads ended in memory a texture's slot showed; read again into the same place, that place: {}; read again into another place, the place of the read before: {}",
+            sums.reads,
+            sums.bytes >> 20,
+            sums.plain,
+            sums.again,
+            sums.again_bytes >> 20,
+            sums.viewed,
+            row(sums.fates[0]),
+            row(sums.fates[1])
+        );
+        let worst: Vec<String> = worst(&state.pieces, 8)
+            .into_iter()
+            .map(|((file, offset, bytes), reads, every, fates)| {
+                format!(
+                    "file {file:x} at {offset} of {bytes} bytes: {reads} reads, one every {every} ms, same place {:?}, another place {:?}",
+                    fates[0], fates[1]
+                )
+            })
+            .collect();
+        if !worst.is_empty() {
+            tracing::info!(
+                "the file pieces read most often since the start, of {} kept (what became of the place of the read before, in the order of the line before): {}",
+                state.pieces.len(),
+                worst.join("; ")
+            );
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Pages the title gave back are that, whatever else; pages unmapped
+        /// in between are that, whatever shows them now; pages that stayed
+        /// mapped are told by the slots over them.
+        #[test]
+        fn what_became_of_a_piece_s_pages() {
+            assert_eq!(fate(true, false, false, 0), Fate::Gone);
+            assert_eq!(fate(false, false, true, 3), Fate::Gone);
+            assert_eq!(fate(true, true, true, 3), Fate::LetGo);
+            assert_eq!(fate(true, true, false, 0), Fate::LetGo);
+            assert_eq!(fate(false, true, false, 0), Fate::Nowhere);
+            assert_eq!(fate(false, true, true, 0), Fate::Mapped);
+            assert_eq!(fate(false, true, true, 2), Fate::Viewed);
+            // The order the lines give them in.
+            assert_eq!(
+                [Fate::LetGo, Fate::Viewed, Fate::Mapped, Fate::Nowhere, Fate::Gone, Fate::NotAsked].map(|f| f as usize),
+                [0, 1, 2, 3, 4, 5]
+            );
+            assert_eq!(Fate::NotAsked as usize + 1, FATES);
+        }
+
+        /// The pieces read most often come first; one read once is not among
+        /// them; the time between reads is the mean over the reads.
+        #[test]
+        fn the_pieces_read_most_often() {
+            let start = Instant::now();
+            let piece = |reads: u32, ms: u64| Piece {
+                reads,
+                first: start,
+                last: start + std::time::Duration::from_millis(ms),
+                went: Went { pages: vec![1], at: 0, offset: 0, len: 1, let_go: (0, 0), behind: 0 },
+                fates: [[0; FATES]; 2],
+            };
+            let mut pieces = HashMap::new();
+            pieces.insert((1, 0, 10), piece(1, 0));
+            pieces.insert((1, 10, 10), piece(5, 400));
+            pieces.insert((2, 0, 10), piece(9, 1600));
+            pieces.insert((2, 10, 10), piece(2, 30));
+            let worst = worst(&pieces, 2);
+            assert_eq!(worst.len(), 2);
+            assert_eq!((worst[0].0, worst[0].1, worst[0].2), ((2, 0, 10), 9, 200));
+            assert_eq!((worst[1].0, worst[1].1, worst[1].2), ((1, 10, 10), 5, 100));
+        }
     }
 }
 
@@ -810,6 +1250,9 @@ fn work(scheduler: &'static Scheduler) {
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
+        if result.is_ok() {
+            again::done(&job.request);
+        }
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
@@ -821,6 +1264,34 @@ fn work(scheduler: &'static Scheduler) {
         }
         scheduler.finished.notify_all();
     }
+}
+
+/// BCPack block references summed up over about a minute.
+static REFERENCES: Mutex<([u64; 3], Option<std::time::Instant>)> = Mutex::new(([0; 3], None));
+
+/// Once a minute an info line: how many of the BCPack blocks decoded took
+/// their reference from the format's dictionary (and not from the stream).
+fn log_references(now: std::time::Instant) {
+    let counted = bcpack::take_references();
+    let mut sum = REFERENCES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (total, n) in sum.0.iter_mut().zip(counted) {
+        *total += n;
+    }
+    let since = *sum.1.get_or_insert(now);
+    if since.elapsed().as_secs() < 60 {
+        return;
+    }
+    let [none, history, dictionary] = sum.0;
+    let all = (none + history + dictionary).max(1);
+    tracing::info!(
+        none,
+        history,
+        dictionary,
+        "dstorage: BCPack references in the last {:.0} s, {:.3} % from the dictionaries",
+        since.elapsed().as_secs_f64(),
+        dictionary as f64 * 100.0 / all as f64
+    );
+    *sum = ([0; 3], None);
 }
 
 impl Lanes {
@@ -851,6 +1322,7 @@ impl Lanes {
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            log_references(started);
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -897,6 +1369,7 @@ impl Lanes {
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
+                stream_log::refused("read");
                 lane.failures.insert(job.seq, hr);
             }
             lane.flush();
@@ -1316,9 +1789,8 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
 /// did. The title's batches (up to 4,095 requests, in queues of 4,159) hold
 /// more than half now and then, and it maps the pages they go to and fills
 /// in their page lists in its own submit, after it has enqueued them all
-/// (image +0xe88f0: the batch's mapping list first, at +0xf2c470, which
-/// writes the page lists at +0x55aa6a0; then the status entry; then our
-/// submit). So 2,079 requests, three or four times a load, ran on lists of
+/// (the batch's mapping list first, which writes the page lists; then the
+/// status entry; then our submit). So 2,079 requests, three or four times a load, ran on lists of
 /// page 0, or, worse, of the pages the addresses had shown before: their
 /// data went into whatever those pages belonged to by then, and the pages it
 /// was for stayed as they were.
@@ -1418,6 +1890,18 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     if request.source.is_null() || request.destination.is_null() {
         return Err(fail(E_INVALIDARG, "no source or destination"));
     }
+    if same::holds(request) {
+        return Ok(());
+    }
+    let done = execute_inner(request, options, &fail);
+    if done.is_ok() {
+        same::wrote(request);
+    }
+    done
+}
+
+/// [`execute`] once it is known the request must run.
+fn execute_inner(request: &Request, options: u64, fail: &dyn Fn(HRESULT, &str) -> HRESULT) -> Result<(), HRESULT> {
     let bc = ((options & BCPACK) >> 1) as u8;
     let size = request.destination_size as usize;
     if options & (ZLIB | BCPACK) == 0 {
@@ -1439,11 +1923,16 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
+    if bc != 0 {
+        sample(bc, size, &source);
+    }
     into_destination(request, size, |out| match tables {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => inflate(&source, out)
+            .inspect(|&n| short_output(request, n, out.len()))
+            .map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1452,6 +1941,313 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// `VICTORY_DSTORAGE_SAME=1` (off): a request for a piece read before, into
+/// the same destination, whose bytes there still hash to what the read before
+/// left, completes at once without reading or inflating anything. The result
+/// is byte for byte what the read would write. A title may read a fixed set of
+/// pieces again every streaming cycle (44 % of the bytes read in one run,
+/// 2026-12-02), most into pages that held them all the while.
+///
+/// Guards: the same file (its identity of this open: a reused object address
+/// or handle never matches, and a file's entries go when it is closed), offset,
+/// sizes and options; the same destination
+/// (the same address, or the same page numbers and offset in the first); none
+/// of those pages stopped being shown at an address since the read before
+/// (xmem's let-go counts, kept with this on); no copy of ours on the card
+/// that holds it was ever written by shaders or may be written now
+/// (`victory_gpu::card_may_have_written`); a destination that one view
+/// shows (pages of one run) or an address; and its bytes hashing (BLAKE3) to
+/// what the read before left. A piece is hashed from its second read on: a
+/// first read is only noted. A line every 10 s: requests and bytes skipped,
+/// repeats run anyway (by reason), and the hashing's cost.
+mod same {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::atomic::AtomicU64;
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var_os("VICTORY_DSTORAGE_SAME").is_some_and(|v| v == "1");
+            if on {
+                super::super::xmem::count_let_go();
+                tracing::info!("dstorage: a repeat into a destination that holds what it would get completes at once (VICTORY_DSTORAGE_SAME=1)");
+            }
+            on
+        })
+    }
+
+    /// The file's identity ([`File::identity`]), offset, source and
+    /// destination sizes, options.
+    type Key = (u64, u64, u32, u32, u64);
+
+    /// What a destination held after the read before.
+    struct Left {
+        /// The address, or the page numbers and the offset in the first.
+        to: To,
+        /// Let-go counts of its pages then (`xmem::pages_let_go`).
+        let_go: (u64, u32),
+        /// BLAKE3 of its bytes; `None` until the piece's second read.
+        hash: Option<[u8; 32]>,
+    }
+
+    #[derive(PartialEq, Eq, Clone)]
+    enum To {
+        Address(usize),
+        Pages(Vec<usize>, usize),
+    }
+
+    static LEFT: Mutex<Option<HashMap<Key, Left>>> = Mutex::new(None);
+    /// Requests skipped, bytes skipped, repeats run (destination changed,
+    /// its pages let go, bytes differ, not one view), hashing nanoseconds,
+    /// repeats run as the card may have written there.
+    static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+    /// Whether the card may have written the destination in a copy of ours
+    /// (`victory_gpu::card_may_have_written`): title memory then need not
+    /// hold what the card has, and the read's write would have made the
+    /// copy be taken again from title memory.
+    fn card_wrote(to: &To, len: usize) -> bool {
+        match to {
+            To::Address(at) => victory_gpu::card_may_have_written(*at as u64, len as u64),
+            To::Pages(pages, offset) => super::super::xmem::shown_at(pages, *offset, len)
+                .iter()
+                .any(|&(at, bytes)| victory_gpu::card_may_have_written(at as u64, bytes as u64)),
+        }
+    }
+
+    fn key(r: &Request) -> Key {
+        // SAFETY: a file object we created (not a memory source: the
+        // callers return before); the title keeps it open until completion.
+        let identity = unsafe { &*r.source.cast::<Instance<File>>() }.state.identity;
+        key_of(identity, r)
+    }
+
+    fn key_of(identity: u64, r: &Request) -> Key {
+        (identity, r.offset, r.source_size, r.destination_size, r.options)
+    }
+
+    /// The file whose identity is `identity` is closed: its entries go
+    /// (another open, even of the same path, has its own identity).
+    pub(super) fn closed(identity: u64) {
+        if !on() {
+            return;
+        }
+        if let Some(map) = LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            map.retain(|k, _| k.0 != identity);
+        }
+    }
+
+    /// The bytes a request writes.
+    fn len(r: &Request) -> usize {
+        if r.options & (ZLIB | BCPACK) == 0 { r.source_size as usize } else { r.destination_size as usize }
+    }
+
+    fn to(r: &Request) -> Option<To> {
+        if r.options & PAGE_DESTINATION == 0 {
+            return Some(To::Address(r.destination as usize));
+        }
+        list_of(r).map(|pages| To::Pages(pages, (r.page_offset & 0xffff) as usize))
+    }
+
+    fn let_go(to: &To, len: usize) -> (u64, u32) {
+        match to {
+            To::Address(at) => {
+                let (n, emptied, _) = super::super::xmem::address_let_go(*at, len);
+                (n, emptied)
+            }
+            To::Pages(pages, offset) => super::super::xmem::pages_let_go(pages, *offset, len),
+        }
+    }
+
+    /// BLAKE3 of the destination's bytes, if one view shows them.
+    fn hash(to: &To, len: usize) -> Option<[u8; 32]> {
+        let started = std::time::Instant::now();
+        let hash = match to {
+            // SAFETY: the title's destination of `len` bytes, mapped while
+            // the request is its (it reads it only after completion).
+            To::Address(at) => Some(*blake3::hash(unsafe { std::slice::from_raw_parts(*at as *const u8, len) }).as_bytes()),
+            To::Pages(pages, offset) => {
+                super::super::xmem::page_window(pages, *offset, len).map(|mut w| *blake3::hash(w.bytes()).as_bytes())
+            }
+        };
+        COUNTS[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        hash
+    }
+
+    /// Whether `r`'s destination holds what it would get: then it is done.
+    pub(super) fn holds(r: &Request) -> bool {
+        if !on() || r.options & MEMORY_SOURCE != 0 {
+            return false;
+        }
+        let len = len(r);
+        let Some(to) = to(r) else { return false };
+        let (left_to, left_let_go, left_hash) = {
+            let left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+            match left.as_ref().and_then(|m| m.get(&key(r))) {
+                Some(l) => (l.to.clone(), l.let_go, l.hash),
+                None => return false,
+            }
+        };
+        let why = if left_to != to {
+            2
+        } else if let_go(&to, len) != left_let_go {
+            3
+        } else if card_wrote(&to, len) {
+            7
+        } else if let Some(want) = left_hash {
+            match hash(&to, len) {
+                Some(now) if now == want => {
+                    COUNTS[0].fetch_add(1, Ordering::Relaxed);
+                    COUNTS[1].fetch_add(len as u64, Ordering::Relaxed);
+                    line();
+                    return true;
+                }
+                Some(_) => 4,
+                None => 5,
+            }
+        } else {
+            // Its second read: run, and hashed after.
+            return false;
+        };
+        COUNTS[why].fetch_add(1, Ordering::Relaxed);
+        line();
+        false
+    }
+
+    /// `r` has written its destination.
+    pub(super) fn wrote(r: &Request) {
+        if !on() || r.options & MEMORY_SOURCE != 0 {
+            return;
+        }
+        let len = len(r);
+        let Some(to) = to(r) else { return };
+        let k = key(r);
+        let seen = LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&k));
+        // A first read is only noted; from the second its bytes are hashed.
+        let hash = if seen { hash(&to, len) } else { None };
+        let let_go = let_go(&to, len);
+        let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+        let map = left.get_or_insert_with(HashMap::new);
+        if map.len() >= 1 << 18 && !map.contains_key(&k) {
+            map.retain(|_, l| l.hash.is_some());
+            if map.len() >= 1 << 18 {
+                map.clear();
+            }
+        }
+        map.insert(k, Left { to, let_go, hash });
+    }
+
+    #[cfg(test)]
+    pub(super) fn noted(identity: u64) -> usize {
+        LEFT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |m| m.keys().filter(|k| k.0 == identity).count())
+    }
+
+    #[cfg(test)]
+    pub(super) fn note_for_test(identity: u64, r: &Request) {
+        let mut left = LEFT.lock().unwrap_or_else(|e| e.into_inner());
+        left.get_or_insert_with(HashMap::new).insert(key_of(identity, r), Left { to: To::Address(r.destination as usize), let_go: (0, 0), hash: None });
+    }
+
+    fn line() {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let now = stream_log::now();
+        let said = SAID.load(Ordering::Relaxed);
+        if now < said + 10_000 || SAID.compare_exchange(said, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
+        let c = COUNTS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(
+            "dstorage: repeats into a destination holding what they would get (VICTORY_DSTORAGE_SAME), since the start: {} completed at once ({} MB not read); run anyway: {} to another destination, {} whose pages were let go, {} the card may have written, {} whose bytes differ, {} not shown by one view; hashing {} ms in all",
+            c[0],
+            c[1] >> 20,
+            c[2],
+            c[3],
+            c[7],
+            c[4],
+            c[5],
+            c[6] / 1_000_000
+        );
+    }
+}
+
+#[cfg(test)]
+mod same_tests {
+    use super::*;
+
+    /// A file opened again, at the same object address or not, never matches
+    /// what an earlier open noted: each open has its own identity, and a
+    /// closed file's entries go.
+    #[test]
+    fn a_reused_file_object_does_not_match_the_old_file() {
+        let path = std::env::temp_dir().join(format!("victory-same-{}.bin", std::process::id()));
+        std::fs::write(&path, b"first contents").unwrap();
+        let open = || std::fs::File::open(&path).unwrap();
+        let name = path.to_string_lossy().to_string();
+        let first = file_identity(&name, &open());
+        let again = file_identity(&name, &open());
+        assert_ne!(first, again, "two opens of one path have two identities");
+        let mut out = [0u8; 16];
+        let request = Request {
+            options: 0,
+            destination: out.as_mut_ptr().cast(),
+            page_offset: 0,
+            destination_size: 16,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size: 14,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        same::note_for_test(first, &request);
+        assert_eq!(same::noted(first), 1);
+        assert_eq!(same::noted(again), 0, "the later open does not see the earlier one's entry");
+        // Closed: its entries go (with the switch on; noted directly here).
+        if same::on() {
+            same::closed(first);
+            assert_eq!(same::noted(first), 0);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// A zlib request whose stream ended short of its destination: the rest of
+/// the destination keeps what it held, and the request reports success. Said
+/// for the first 32 (file, offset, bytes), then counted, a line every 10 s
+/// while any come. (The title reads some pieces again every streaming cycle
+/// though each read succeeds, 2026-12-02: a destination it finds incomplete
+/// would be one reason.)
+fn short_output(request: &Request, written: usize, len: usize) {
+    use std::sync::atomic::AtomicU64;
+    if written >= len {
+        return;
+    }
+    static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let n = SHORT[0].fetch_add(1, Ordering::Relaxed) + 1;
+    SHORT[1].fetch_add((len - written) as u64, Ordering::Relaxed);
+    if n <= 32 {
+        tracing::warn!(
+            file = format_args!("{:x}", request.source as usize),
+            offset = request.offset,
+            source_size = request.source_size,
+            destination_size = len,
+            written,
+            "dstorage: a zlib stream ended short of its destination (the rest keeps what it held)"
+        );
+    }
+    let now = stream_log::now();
+    let said = SAID.load(Ordering::Relaxed);
+    if now >= said + 10_000 && SAID.compare_exchange(said, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        tracing::info!(
+            requests = n,
+            mb_missing = SHORT[1].load(Ordering::Relaxed) >> 20,
+            "dstorage: zlib streams ended short of their destination, since the start"
+        );
+    }
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -1501,6 +2297,40 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     })
 }
 
+/// `VICTORY_BCPACK_SAMPLES=<folder>` (off by default): the run's first BCPack
+/// streams as the title packed them, each saved as `bc<N>-<bytes out>-<n>.bin`
+/// in the folder (refused inside a source tree), up to 256 MiB in all. For
+/// studying the format's tables on the user's own copy; nothing leaves the PC.
+fn sample(bc: u8, size: usize, source: &[u8]) {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static TAKEN: AtomicU64 = AtomicU64::new(0);
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    const LIMIT: u64 = 256 << 20;
+    let dir = DIR.get_or_init(|| {
+        let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_BCPACK_SAMPLES")?);
+        if let Err(e) = victory_core::ensure_outside_repo(&dir) {
+            tracing::warn!("dstorage: VICTORY_BCPACK_SAMPLES refused: {e}");
+            return None;
+        }
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            tracing::warn!("dstorage: VICTORY_BCPACK_SAMPLES: {}: {e}", dir.display());
+            return None;
+        }
+        tracing::info!("dstorage: BCPack streams saved to {} (up to 256 MiB)", dir.display());
+        Some(dir)
+    });
+    let Some(dir) = dir else { return };
+    let len = source.len() as u64;
+    if TAKEN.fetch_add(len, Ordering::Relaxed) + len > LIMIT {
+        return;
+    }
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("bc{bc}-{size}-{n:06}.bin"));
+    if let Err(e) = std::fs::write(&path, source) {
+        tracing::debug!("dstorage: {}: {e}", path.display());
+    }
+}
+
 /// The BCPack format's constant tables, parsed once for the process. If
 /// they do not parse every BCPack request fails: one warning, then debug.
 fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
@@ -1519,10 +2349,30 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
-/// The tables VIctory ships with.
+/// The BCPack table file's bytes for the run, or why there are none: given
+/// once at start ([`give_bcpack_tables`]), before the title runs.
+static GIVEN_TABLES: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
+
+/// Gives the run its BCPack table file (the format's constants, not part of
+/// this repository): the title profile's `bcpack` table or the file
+/// `VICTORY_BCPACK_TABLES` names, as the caller found it; or why there is
+/// none, said at the first BCPack request. Once, at start.
+pub fn give_bcpack_tables(tables: Result<Vec<u8>, String>) {
+    match &tables {
+        Ok(bytes) => tracing::info!("dstorage: a BCPack table file was given ({} bytes)", bytes.len()),
+        Err(why) => tracing::info!("dstorage: {why}"),
+    }
+    let _ = GIVEN_TABLES.set(tables);
+}
+
+/// The tables given at start ([`give_bcpack_tables`]).
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    match GIVEN_TABLES.get() {
+        Some(Ok(bytes)) => Tables::parse(bytes).map_err(|e| format!("the BCPack table file does not parse: {e}")),
+        Some(Err(why)) => Err(why.clone()),
+        None => Err("no BCPack table file was given".into()),
+    }
 }
 
 /// Tests decode streams made against tables of their own, from this folder.
@@ -2168,7 +3018,7 @@ mod tests {
         for round in 0..2 {
             for mode in [Io::One, Io::Handles, Io::Overlapped, Io::Direct] {
                 let file = Files::open_for_test(&path, mode);
-                let at: Vec<u64> = (0..READS).map(|_| random() % (len - SIZE as u64) & !15).collect();
+                let at: Vec<u64> = (0..READS).map(|_| (random() % (len - SIZE as u64)) & !15).collect();
                 for pass in ["cold", "again"] {
                     let next = std::sync::atomic::AtomicUsize::new(0);
                     let busy = AtomicU64::new(0);

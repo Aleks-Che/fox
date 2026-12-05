@@ -1,6 +1,6 @@
 //! Does the card filter a 33^3 RGBA16F Texture3D (render target and unordered
 //! access, written by a compute pass) through a linear static sampler, as
-//! PS_CompositeNMB reads its colour-grading tables? Prints 64 samples along
+//! the final composite reads its colour-grading tables? Prints 64 samples along
 //! the diagonal of three cells, with the linear and the nearest value.
 //!
 //!     cargo run --release -p victory-gpu --example lut3d_probe
@@ -21,7 +21,7 @@
 //!   ones: the 2,032nd removes the device with DXGI_ERROR_DRIVER_INTERNAL_ERROR).
 //! - `BG_COMMIT=1`: the driver's background recompiles finished first.
 //!
-//! Found with it (2026-11-26, 4070 SUPER): every case filters, except a pipeline
+//! Found with it (2026-11-26, NVIDIA): every case filters, except a pipeline
 //! loaded from a library in a process that made other static samplers first
 //! (`SM66=1 LIB66_STORE=a.lib`, then `SM66=1 SHIFT=10 LIB66_LOAD=a.lib`): every
 //! sample is a table entry. See `pipeline::library::with_static_samplers`.

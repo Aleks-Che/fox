@@ -1,53 +1,63 @@
 Foxhound (pre-release)
 ======================
 
-A compatibility layer that runs one Xbox Series title on Windows.
-No game files are included, and none will be: bring your own copy.
+A compatibility layer that runs Xbox Series (GDK) executables on Windows.
+It has been developed and tested against one title so far; other programs
+are not expected to run without further work. No game files are included.
 
 What you need
 -------------
-- Your own copy of the title (its folder with the .exe).
-- Windows 11, 64-bit (Windows 10's Direct3D 12 lacks Shader Model 6.6; the
-  program says so and stops), a DirectX 12 graphics card with current drivers.
-- 32 GB of RAM (the tested run has 27 GB committed: keep the page file on), an
-  SSD for the title's files.
+- The program's files (its folder with the .exe), from a copy you may run.
+- Windows 11, or Windows 10 22H2: there the launcher offers to fetch
+  Microsoft's newer Direct3D 12 runtime (about 20 MB, once) before the first
+  start. Linux with Proton or Wine: not tested by us.
+- A Direct3D 12 graphics card (Shader Model 6.6, mesh shaders) with a
+  current driver. Developed on NVIDIA RTX; AMD runs, with defaults chosen
+  for NVIDIA; Intel Arc is not tested.
+- 32 GB of RAM recommended, 16 GB at least; RAM and page file together
+  52 GB, or a page file that Windows manages. An SSD, and about 10 GB free
+  for the caches.
 - 12 GB of video memory for the Series X profile at 1440p. Less: choose the
   Series S profile ("1080p class").
-- Only for DLSS: NVIDIA's Streamline SDK, downloaded by you from NVIDIA
+- Only for DLSS: NVIDIA's Streamline SDK, downloaded by you
   (github.com/NVIDIA-RTX/Streamline, a release .zip; its licence does not let
   it be shipped here).
-
-Tested on one PC only: RTX 4070 SUPER 12 GB, Ryzen 7 7800X3D, 32 GB RAM,
-Windows 11, 1440p, Series X profile, DLSS Quality.
+- Only for FSR: AMD's FidelityFX SDK 2.x, downloaded by you
+  (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK).
 
 Start
 -----
-1. Unpack the .zip anywhere. Keep Foxhound.exe and victory.exe together.
+1. Unpack the whole .zip into one folder. Keep Foxhound.exe and victory.exe
+   together.
 2. Start Foxhound.exe. Windows may warn about an unknown publisher (the
    programs are not signed): "More info" > "Run anyway". You can build both
    programs yourself from the source instead (see the repository's README).
-3. First start: choose the folder that holds your copy of the title. This is
-   asked once. A shortcut "Foxhound" is put on the desktop.
-   "Cache folder" (optional): where the translated shaders and compiled
-   pipelines are kept (several GB). The default is on drive C:; choose a
-   folder on another drive if C: is short of room. They are made again
-   there on the next start.
-4. Choose your settings and press Play.
-   "Recommended settings" (top right) checks this PC: graphics card and
-   its memory, monitor resolution and refresh rate, RAM, processor threads
-   and Windows' GPU scheduling. It shows what it found and what it would
-   set, and sets it only if you agree. Measured on one PC (RTX 4070 SUPER
-   12 GB, 1440p); for other hardware its choices are rules, not tests.
-   - First time, and after an update of Foxhound: the title's shaders are
-     translated behind a loading screen (2 to 5 minutes).
-   - Every time: the pipelines earlier runs asked for are compiled (seconds;
-     minutes after an update of Foxhound or of the graphics driver).
-   - The first time you reach a scene, its pipelines are compiled while you
-     play (short hitches). They are remembered; the next start compiles them
-     ahead.
-5. While playing, F1 opens the settings. Each one says whether it takes
+3. First start: choose the folder of the program to run. This is asked once.
+   A shortcut "Foxhound" is put on the desktop, and "Recommended settings"
+   is offered.
+4. Folders (optional):
+   "Streamline folder"  the unpacked Streamline SDK, for DLSS. A folder
+                        named streamline beside Foxhound.exe is found.
+   "FidelityFX folder"  the unpacked FidelityFX SDK, for FSR. A folder
+                        named fidelityfx beside Foxhound.exe is found.
+   "Cache folder"       where translated shaders and compiled pipelines
+                        are kept (several GB). Choose another drive if C:
+                        is short of room.
+5. Choose your settings and press Play.
+   "Recommended settings" checks this PC (graphics card and its memory,
+   monitor, RAM, processor threads, Windows' GPU scheduling), shows what it
+   would set, and sets it only if you agree. Only a 12 GB card with 32 GB of
+   RAM was measured; for other hardware its choices are rules, not tests.
+6. "Getting ready": the program's shaders are translated (a few minutes,
+   once per version of Foxhound) and the pipelines earlier runs used are
+   compiled (seconds; minutes after an update of Foxhound or of the graphics
+   driver). Let it finish. Cancel keeps what is done; "Skip" compiles the
+   pipelines while you play instead (slow at first in new scenes).
+7. While playing, F1 opens the settings. Each one says whether it takes
    effect "at once" or "after restart". "Controls", "Restart the game" and
-   "Quit the game" are there too.
+   "Quit the game" are there too. With "Statistics on screen" on (off by
+   default) the upper left corner shows the frame rate; with frame
+   generation on, a second figure shows the frames shown.
 
 Controls
 --------
@@ -61,25 +71,34 @@ stick press, arrow keys = d-pad.
 
 Settings
 --------
-Resolution       1080p class = Series S profile (lightest, no DLSS);
-                 1440p or 4K = Series X profile.
-DLSS             Off / DLAA / Quality / Balanced / Performance. NVIDIA only,
+Resolution       1080p class = Series S profile (lightest);
+                 1440p, 3440x1440 or 4K = Series X profile.
+DLSS             Off / DLAA / Quality / Balanced / Performance. NVIDIA RTX,
                  needs the Streamline folder.
-Frame Generation RTX 40 or later, with DLSS. Experimental.
-Display          Fullscreen (borderless) / borderless window / window.
+FSR upscaling    Off / FSR (FSR 4 where the driver offers it, else 3.1) /
+                 FSR 3.1. Any card; used only when DLSS is off.
+Frame Generation DLSS: RTX 40 or later, with DLSS. AMD FSR 2x: any card,
+                 needs DLSS (not DLAA) or FSR upscaling. Best from a steady
+                 30 fps.
+Display          Fullscreen (borderless; black bars keep the picture's aspect
+                 ratio when the monitor differs) / borderless window / window.
 VRAM limit       The most video memory the layer plans with. Auto = what
                  Windows reports for your card.
 Texture loading  All detail loaded (12 GB or more) / detail on demand.
-Frame rate       The title's own 30 fps / a 60 fps target (experimental).
+Frame rate       The program's own 30 fps / 40 / 60 (experimental).
 Process priority Normal / above normal / high.
 Further switches One NAME=value a line; see the repository's README.
 
 Where things are
 ----------------
 Settings   %LOCALAPPDATA%\foxhound\launcher.ini
-Logs       %LOCALAPPDATA%\foxhound\logs   (attach the newest to a bug report)
+Logs       %LOCALAPPDATA%\foxhound\logs   (the "Logs" button; attach the
+           newest foxhound-<date>-<time>.log to a bug report)
 Caches     %LOCALAPPDATA%\victory\cache   (shaders and pipelines; safe to delete)
 Saves      %LOCALAPPDATA%\victory\data
+Mods       %LOCALAPPDATA%\victory\mods    (every .dll there is loaded; only
+           ones you trust; remove them before reporting a problem)
 Controls   %LOCALAPPDATA%\foxhound\controls.txt
 
-Known problems are listed in the release notes and the repository's README.
+Troubleshooting and known problems: the repository's README and the release
+notes.

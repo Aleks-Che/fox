@@ -7,14 +7,14 @@ under about 5 % as nothing. What a switch does is in the comment where it is rea
 
 ## Where a frame goes
 
-Median of whole runs, same part of the prologue: 280 ms, then 124, 103, 75, now 46-65.
-On the water (first boat mission) 46-53 ms.
+Median of whole runs, same part of the first scene: 280 ms, then 124, 103, 75, now 46-65.
+In a water scene 46-53 ms.
 
-The title needs 33 ms. Of a 55 ms frame on the water:
+The program needs 33 ms. Of a 55 ms frame on the water:
 
 - **The thread that prepares submissions: 48 ms.** It is the wall. Steps of the lists
   18 (refreshes of host copies 10), steps done on the card 7, waiting for descriptor
-  records 6, asking the write watch 5, copies in the card's memory 4, the title's bytes
+  records 6, asking the write watch 5, copies in the card's memory 4, the program's bytes
   under shader writes 4.
 - **The card: about 41 ms busy**, the next wall.
 - **List calls: 36,000 a frame, 230 ms of work** spread over eight threads. In a street
@@ -27,7 +27,7 @@ The title needs 33 ms. Of a 55 ms frame on the water:
 
 On the console the CPU and the graphics processor share memory. Here they do not, so
 everything one writes and the other reads must be noticed and moved. Every large cost
-is one of four: **noticing** writes of the title (write watch, guards), **noticing**
+is one of four: **noticing** writes of the program (write watch, guards), **noticing**
 writes of shaders (hashes on the card, compares on the CPU), **moving** them, and
 **waiting** until an order is safe. Gains came from making each of them narrower
 (dwords, not pages), wider (threads, AVX2) or later (on the card, behind the frame),
@@ -47,11 +47,11 @@ in that order of size:
 
 ## Faults found, and what they were
 
-- **Boats sank, the sea plane went under.** The ocean's height and displacement maps are
-  textures that compute passes write and the title's physics sample on the CPU. They were
+- **Floating objects sank.** The water's height and displacement maps are
+  textures that compute passes write and the program's physics sample on the CPU. They were
   never brought back to title memory. Fixed by Geckomacabre's read-back as merged in
   fxceless/victory-fork f5c03f3b; on by default here (`VICTORY_TEXTURE_BACK=0`: off).
-  With it the boat stays up through a whole run; without it sank in every one.
+  With it they stay up through a whole run; without it sank in every one.
 - **A device loss about every 16 minutes**: a page fault inside a texture made in the same
   tenth of a second. A slot showed it before its upload had run.
   `VICTORY_SHOW_AFTER=1`; none in the sessions since (likely fixed, not proven).
@@ -110,18 +110,18 @@ each commit naming its source. In short:
   constant buffer bookkeeping (romainhedouin).
 - ZJOU: render targets not set again; some shader corrections are being looked at.
 
-# What was learned on the RTX 4070 SUPER (2026-11-28)
+# What was learned on a 12 GB RTX card (2026-11-28)
 
-One PC: Ryzen 7 7800X3D, 32 GB, RTX 4070 SUPER 12 GB, Series X profile, 1440p, DLSS Quality. Short launches
-from one save (80 s, measured in the opening's cutscenes), timelines of 60 frames 55 s and 70 s after the start,
-a stack profile of 12 s in a heavy cutscene, and one played session of 20 minutes.
+One PC: a 12 GB RTX card with 32 GB RAM, Series X profile, 1440p, DLSS Quality. Short launches
+from one save (80 s, measured in the first minutes), timelines of 60 frames 55 s and 70 s after the start,
+a stack profile of 12 s in a heavy scene, and one played session of 20 minutes.
 
 ## Where a frame goes now
 
-Gameplay standing still holds the title's 33.3 ms. What is over it:
+Gameplay standing still holds the program's 33.3 ms. What is over it:
 
-- **A scene's first seconds**: frames of 40 to 100 ms. In their chains: the title's own threads, streaming
-  requests (16 workers unpack what the console's hardware unpacks; below normal priority already), the title's
+- **A scene's first seconds**: frames of 40 to 100 ms. In their chains: the program's own threads, streaming
+  requests (16 workers unpack what the console's hardware unpacks; below normal priority already), the program's
   page mapping calls, threads woken with no processor free, texture refreshes.
 - **Heavy scenes** (6,000 to 10,000 draws): the submitting thread needs 32 to 37 ms a frame, 18 to 25 fps. Its
   profile has no single place left: the refreshes spread over helpers and the wait for them about 30 %, the
@@ -133,7 +133,7 @@ Gameplay standing still holds the title's 33.3 ms. What is over it:
 
 | What | Before | After |
 |---|---|---|
-| Retired objects released by the thread that tells the title the card is done | that stage 533 ms in 60 frames, 12 stalls of 10-27 ms | about 100 ms, none or one |
+| Retired objects released by the thread that tells the program the card is done | that stage 533 ms in 60 frames, 12 stalls of 10-27 ms | about 100 ms, none or one |
 | Single-channel one-level textures uploaded by every list every frame | 21 % of the submitting thread, frames 48-69 ms | 2 %, 33-43 ms |
 | Stores into guarded memory (`VICTORY_STORE_BESIDE`, `VICTORY_GUARD_HOT`) | guards waited for 8.7 ms a frame, protections 14.3 ms | 2.5 ms, 8.7 ms |
 
@@ -144,7 +144,7 @@ of 5 s). The count is cheap; the end of host objects is what costs.
 ## Measured and not worth it
 
 - `VICTORY_PORT_CONSTANTS=1`: constant fills 4,693 to 68 a frame and the submitting thread 31.5 to 27.5 ms, but
-  the frame 34.3 to 37.2 ms and the card 98 % busy (it reads the title's memory over the bus).
+  the frame 34.3 to 37.2 ms and the card 98 % busy (it reads the program's memory over the bus).
 - `VICTORY_WC_BAR=1` (buffers in card memory the CPU maps): flicker, broken faces.
 - `VICTORY_COPY_BESIDE=1`: textures waiting 3,800 to 13,000, slower frames.
 - `VICTORY_GUARD_HOT` alone: nothing; with `VICTORY_STORE_BESIDE` a little.
@@ -154,7 +154,7 @@ of 5 s). The count is cheap; the end of host objects is what costs.
 - List translation: its eight threads are about 90 % idle. It is not a limit.
 - A pass of clippy's performance lints over the workspace: nothing in the paths a frame runs.
 
-## The title's own settings
+## The program's own settings
 
 Its graphics settings object (the one that holds the frame rate) differs between the console profiles in some
 38 fields: levels of 1 to 3 on Series X where Series S has 0 or 1, one scale of 1.0 against 0.8, the output size.

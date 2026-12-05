@@ -8,19 +8,19 @@ isolated highlights) on NVIDIA cards, whose waves have 32 lanes. Two of the four
 volumetric transmission compute programs were refused, so their dispatches were
 dropped:
 
-| Log hash | pre.4 on wave32 | With the fix |
+| Program | pre.4 on wave32 | With the fix |
 |---|---|---|
-| `5dc3b25986622949` | valid pipeline | identical translation |
-| `6f225b641c5b0708` | valid pipeline | identical translation |
-| `926c46bab3b86bd6` | refused although its digest was allowlisted | valid pipeline |
-| `a10179ab7eda0dc3` | refused, not allowlisted | valid pipeline |
+| first | valid pipeline | identical translation |
+| second | valid pipeline | identical translation |
+| third | refused although its digest was allowlisted | valid pipeline |
+| fourth | refused, not allowlisted | valid pipeline |
 
 Both refused programs have one console wave per thread group and share LDS
 across the two host waves. A per-host-wave loop retry that still produced
 wave64 code cleared the block locations where the halves need to meet, so the
 wave-wide fallback found nothing to widen. The retry is now accepted only when
 it fits the host's wave (`emit_program`), which keeps those locations for
-`widen`. The fallback stays scoped by digest; `a10179ab7eda0dc3`'s digest is
+`widen`. The fallback stays scoped by digest; the fourth program's digest is
 from trustno1-coder/VIctory-NVIDIA#101. `VICTORY_WAVE_WIDE=0` still turns it
 off.
 

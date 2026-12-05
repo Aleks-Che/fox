@@ -139,7 +139,37 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// Its host code, taken out of `host` ([`Shader::dxil`]): let go once a
+    /// pipeline of it is made, with `VICTORY_DROP_DXIL=1`, and read again
+    /// from the shader cache when one is made next ([`Shader::let_dxil_go`]).
+    dxil: Mutex<Option<Arc<Vec<u8>>>>,
 }
+
+#[cfg(windows)]
+impl Translated {
+    /// `host` with its code taken out into [`Translated::dxil`].
+    fn of(mut host: victory_shader::emit::HostShader, threads: Option<[u32; 3]>, used: Vec<victory_shader::UsedResource>, tables: crate::draw::TablePlan, stores: bool, stores_by_address: bool) -> Translated {
+        let dxil = Mutex::new(Some(Arc::new(std::mem::take(&mut host.dxil))));
+        Translated { host, threads, used, tables, stores, stores_by_address, picks: Default::default(), dxil }
+    }
+}
+
+/// Whether a translated shader's host code is let go once a pipeline of it
+/// is made and read again from the shader cache when needed
+/// (`VICTORY_DROP_DXIL=1`; off by default). Upstream measured some 585 MB
+/// of host code kept for shaders that were translated ahead and whose
+/// pipelines were made long before. After El1xr f7ec2efbf (Kyle Pelham,
+/// `VICTORY_DROP_DXIL_AHEAD`), GPL-3.0.
+#[cfg(windows)]
+fn drop_dxil() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DROP_DXIL").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: host code let go ([`Shader::let_dxil_go`]) and read
+/// again ([`Shader::dxil`]), bytes each.
+#[cfg(windows)]
+pub(crate) static DXIL_DROPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 #[cfg(windows)]
 impl Shader {
@@ -156,13 +186,16 @@ impl Shader {
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    if let Ok(t) = &done
+                        && let Some(code) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                    {
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), code.as_slice());
                     }
                 }
                 if let Ok(t) = &done {
+                    let len = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |c| c.len());
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -187,6 +220,40 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// Its translation's host code: kept, or read again from the shader
+    /// cache (translated again if the cache has lost it) when it was let
+    /// go ([`Shader::let_dxil_go`]).
+    pub(crate) fn dxil(&self) -> Option<Arc<Vec<u8>>> {
+        let t = self.translated()?;
+        let mut held = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(code) = held.as_ref() {
+            return Some(code.clone());
+        }
+        if self.container.is_empty() {
+            return None;
+        }
+        let code = Arc::new(crate::shader_cache::host_shader(&self.container).ok()?.dxil);
+        DXIL_DROPPED[1].fetch_add(code.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        KEPT[3].fetch_add(code.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        *held = Some(code.clone());
+        Some(code)
+    }
+
+    /// With `VICTORY_DROP_DXIL=1` and the shader cache open: lets the host
+    /// code go once a pipeline of it is made (a pipeline being made holds
+    /// its own reference to it). Not for shaders made by linking, which
+    /// have no container to read it again from.
+    pub(crate) fn let_dxil_go(&self) {
+        if !drop_dxil() || self.container.is_empty() || !crate::shader_cache::open() {
+            return;
+        }
+        let Some(t) = self.translated.get().and_then(Option::as_ref) else { return };
+        if let Some(code) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            DXIL_DROPPED[0].fetch_add(code.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            KEPT[3].fetch_sub((code.len() as u64).min(KEPT[3].load(std::sync::atomic::Ordering::Relaxed)), std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
@@ -224,15 +291,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
-    Ok(Translated {
-        host,
-        threads,
-        used,
-        tables,
-        stores,
-        stores_by_address,
-        picks: Default::default(),
-    })
+    Ok(Translated::of(host, threads, used, tables, stores, stores_by_address))
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder
@@ -311,6 +370,41 @@ pub(crate) fn builder_quarantined(this: This) -> bool {
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
+}
+
+/// `VICTORY_BVH_BARRIER=1`: a UAV barrier before each dispatch of the structure builder and before
+/// the first dispatch after them in the same list. A stage of the builder reads what the stage
+/// before it stored (offsets in a header, counters in scratch memory), and the console's own code
+/// between them is no call the host sees: without a barrier the card may run two stages at once.
+/// Off unless set. After El1xr d12657b20 (Kyle Pelham), from Zmeurica af0b2a50, from Whiplash AMD
+/// #66 (GPL-3.0); there, with two companions not ported here, a lit interior with ray tracing went
+/// from 87-100 ms a frame to 64 ms and its dark speckled walls went.
+#[cfg(windows)]
+pub(crate) fn builder_barrier(this: This, list: &crate::host::HostList) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        D3D12_RESOURCE_UAV_BARRIER,
+    };
+    static ON: OnceLock<bool> = OnceLock::new();
+    static AFTER_BUILDER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BARRIER").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let builder = is_builder(this);
+    let key = std::ptr::from_ref(list) as usize;
+    if !builder && AFTER_BUILDER.load(std::sync::atomic::Ordering::Relaxed) != key {
+        return;
+    }
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+        },
+    };
+    // SAFETY: an open list; a barrier that names no resource.
+    unsafe { list.list.ResourceBarrier(&[barrier]) };
+    AFTER_BUILDER.store(if builder { key } else { 0 }, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A stage of the builder was dropped after all: none runs for the rest of
@@ -406,6 +500,110 @@ fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
     })
 }
 
+#[cfg(windows)]
+struct LinkedPair {
+    mesh: Arc<Shader>,
+    pixel: Option<Arc<Shader>>,
+}
+
+#[cfg(windows)]
+type LinkedKey = ([u8; 32], Option<[u8; 32]>);
+
+#[cfg(windows)]
+impl Shader {
+    fn from_translated(stage: &'static str, hash: String, translated: Translated) -> Arc<Shader> {
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(translated));
+        Arc::new(Shader {
+            stage,
+            hash,
+            container: Vec::new(),
+            ambient: None,
+            translated: cell,
+        })
+    }
+}
+
+/// Re-translates a mesh shader together with its paired pixel shader (if any)
+/// so arbitrary mesh outputs unread by the pixel shader are pruned under
+/// D3D12's 32 KiB mesh output limit (`victory_shader::emit::MESH_OUTPUT_LIMIT`).
+#[cfg(windows)]
+pub(crate) fn translate_linked(
+    ms: &Shader,
+    ps: Option<&Shader>,
+) -> Option<(Arc<Shader>, Option<Arc<Shader>>)> {
+    static LINKED: Mutex<Option<HashMap<LinkedKey, Option<LinkedPair>>>> = Mutex::new(None);
+    let key: LinkedKey = (
+        *blake3::hash(&ms.container).as_bytes(),
+        ps.map(|p| *blake3::hash(&p.container).as_bytes()),
+    );
+    if let Some(hit) = LINKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&key))
+    {
+        return hit
+            .as_ref()
+            .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
+    }
+    crate::descriptor::host::probe_view_limit();
+    let result = match victory_shader::emit::translate_linked(
+        &ms.container,
+        ps.map(|p| p.container.as_slice()),
+    ) {
+        Ok((ms_host, ps_host)) => {
+            let ms_bytes = victory_shader::emit::mesh_output_bytes(&ms_host.dxil);
+            let ms_orig = ms.translated()?;
+            let ms_used = ms_orig.used.clone();
+            let ms_tables = crate::draw::TablePlan::new(&ms_used, &ms_host.root_indexed_views);
+            let mesh = Shader::from_translated(
+                ms.stage,
+                ms.hash.clone(),
+                Translated::of(ms_host, ms_orig.threads, ms_used, ms_tables, ms_orig.stores, ms_orig.stores_by_address),
+            );
+            let pixel = match (ps, ps_host) {
+                (Some(p), Some(host)) => {
+                    let ps_orig = p.translated()?;
+                    let ps_used = ps_orig.used.clone();
+                    let ps_tables = crate::draw::TablePlan::new(&ps_used, &host.root_indexed_views);
+                    Some(Shader::from_translated(
+                        p.stage,
+                        p.hash.clone(),
+                        Translated::of(host, ps_orig.threads, ps_used, ps_tables, ps_orig.stores, ps_orig.stores_by_address),
+                    ))
+                }
+                _ => None,
+            };
+            tracing::info!(
+                mesh = %ms.hash,
+                pixel = ps.map_or("none", |p| p.hash.as_str()),
+                bytes = ms_bytes,
+                "mesh and pixel linked under 32 KiB output budget"
+            );
+            Some(LinkedPair { mesh, pixel })
+        }
+        Err(e) => {
+            tracing::warn!(
+                mesh = %ms.hash,
+                pixel = ps.map_or("none", |p| p.hash.as_str()),
+                error = %e,
+                "linked mesh/pixel translation failed"
+            );
+            None
+        }
+    };
+    let out = result
+        .as_ref()
+        .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
+    LINKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(key, result);
+    out
+}
+
 #[repr(C)]
 struct Pipeline {
     object: Object,
@@ -435,10 +633,27 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {
+    bound_inner(this);
+}
+
+/// Whether flags that every draw or bind set are read before they are written, so a flag
+/// already set is not written again (on by default; `VICTORY_THIN_QUIET_WRITES=0`: written every
+/// time, as before). An unconditional atomic write takes the cache line from every other list
+/// translator that reads it.
+pub(crate) fn quiet_writes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_QUIET_WRITES").is_none_or(|v| v != "0"))
+}
+
+fn bound_inner(this: This) {
     if this.is_null() {
         return;
     }
     let p = pipeline(this);
+    // (A load first: a pipeline bound before is not written again by every list that binds it.)
+    if quiet_writes() && p.bound.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
@@ -471,6 +686,11 @@ pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Host pipelines created since the start.
+pub(crate) fn made() -> u64 {
+    library::MADE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether the frame about to be shown is not, and the picture on the screen
@@ -521,8 +741,8 @@ pub(crate) fn take_left_out() -> u64 {
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
-/// (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// (every build: release logs name the top reasons every five seconds).
+#[cfg(windows)]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
@@ -568,35 +788,137 @@ pub(crate) fn is_skipped(this: This) -> bool {
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
-/// for want of a host pipeline (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// for want of a host pipeline, or dropped with one (its binding or its
+/// buffers failed).
+#[cfg(windows)]
 pub(crate) fn note_drop(this: This) {
-    let why = if this.is_null() {
-        Some("no pipeline set".to_owned())
-    } else {
-        let p = pipeline(this);
-        skipped_shader(p)
-            .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
-    };
-    if let Some(why) = why {
-        note_why(why);
+    // Release builds: a thread counts the drops of each pipeline by itself
+    // and adds them to [`DROPS`] once 256 have come or a frame has passed,
+    // the reason made once per pipeline and frame. A string and the global
+    // lock for every dropped draw cost up to 2,900 of each a frame on a cold
+    // shader cache (review finding N5). `VICTORY_DROPS_EACH=1`: as before.
+    #[cfg(not(feature = "diagnostics"))]
+    if !drops_each() {
+        let frame = crate::frame::current();
+        let flush = LOCAL_DROPS.with(|local| {
+            let mut local = local.borrow_mut();
+            if local.frame != frame {
+                local.frame = frame;
+                return true;
+            }
+            match local.counts.iter_mut().find(|(p, _, _)| *p == this as usize) {
+                Some((_, _, n)) => *n += 1,
+                None => {
+                    let why = drop_reason(this);
+                    local.counts.push((this as usize, why, 1));
+                }
+            }
+            local.calls += 1;
+            local.calls >= 256
+        });
+        if flush {
+            flush_local_drops();
+            // The first drop of a new frame, counted after the flush.
+            let why = drop_reason(this);
+            LOCAL_DROPS.with(|local| local.borrow_mut().counts.push((this as usize, why, 1)));
+        }
+        return;
+    }
+    note_why(drop_reason(this));
+}
+
+/// [`note_drop`]'s counts on this thread: pipeline, its reason, drops.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+#[derive(Default)]
+struct LocalDrops {
+    frame: u64,
+    calls: u32,
+    counts: Vec<(usize, String, u64)>,
+}
+
+#[cfg(all(windows, not(feature = "diagnostics")))]
+thread_local! {
+    static LOCAL_DROPS: std::cell::RefCell<LocalDrops> = std::cell::RefCell::new(LocalDrops::default());
+}
+
+/// This thread's counts into [`DROPS`], under one taking of its lock.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+fn flush_local_drops() {
+    let counts = LOCAL_DROPS.with(|local| {
+        let mut local = local.borrow_mut();
+        local.calls = 0;
+        std::mem::take(&mut local.counts)
+    });
+    if counts.is_empty() {
+        return;
+    }
+    let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
+    let drops = drops.get_or_insert_with(HashMap::new);
+    for (_, why, n) in counts {
+        *drops.entry(why).or_default() += n;
     }
 }
 
-/// Counts a draw or dispatch dropped for `why` (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// `VICTORY_DROPS_EACH=1`: every dropped draw is counted under the lock at
+/// once, as before.
+#[cfg(all(windows, not(feature = "diagnostics")))]
+fn drops_each() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DROPS_EACH").is_some_and(|v| v == "1"))
+}
+
+/// Why a draw or dispatch of `this` is dropped (see [`note_drop`]).
+#[cfg(windows)]
+fn drop_reason(this: This) -> String {
+    if this.is_null() {
+        "no pipeline set".to_owned()
+    } else {
+        let p = pipeline(this);
+        #[cfg(feature = "diagnostics")]
+        if let Some(hash) = skipped_shader(p) {
+            return format!("skipped shader {hash}");
+        }
+        make::missing(&p.host).unwrap_or_else(|| format!("has a host pipeline, its binding or buffers failed: {}", make::hashes(&p.host)))
+    }
+}
+
+/// Counts a draw or dispatch dropped for `why`.
+#[cfg(windows)]
 pub(crate) fn note_why(why: String) {
+    #[cfg(feature = "diagnostics")]
     crate::capture::op(0, || format!("DROPPED {why}"));
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
 }
 
-/// The drops counted since the last call, most first (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// Dispatches dropped as stages of the ray-tracing structure builder while it is off, since the last
+/// [`take_drops`]. With the builder off these are hundreds a frame (260 to 1,060 in a loaded scene,
+/// 2026-12-01), on the threads that translate lists: counted here, without [`DROPS`]'s lock or a string
+/// made for each.
+#[cfg(windows)]
+static BUILDER_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Why [`BUILDER_OFF`]'s dispatches were dropped, as the log says it.
+#[cfg(windows)]
+const BUILDER_OFF_WHY: &str = "a stage of the ray-tracing structure builder, which is off";
+
+/// Counts a dispatch dropped as a stage of the ray-tracing structure builder, which is off.
+#[cfg(windows)]
+pub(crate) fn note_builder_off() {
+    #[cfg(feature = "diagnostics")]
+    crate::capture::op(0, || format!("DROPPED {BUILDER_OFF_WHY}"));
+    BUILDER_OFF.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The drops counted since the last call, most first.
+#[cfg(windows)]
 pub(crate) fn take_drops() -> Vec<(String, u64)> {
     let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut drops: Vec<(String, u64)> = drops.into_iter().flatten().collect();
+    let builder_off = BUILDER_OFF.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if builder_off > 0 {
+        drops.push((BUILDER_OFF_WHY.to_owned(), builder_off));
+    }
     // Frame reports only show the first 40 reasons. Keep ties ordered so
     // a HashMap iteration order change cannot change which reasons appear.
     drops.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -840,8 +1162,12 @@ pub(crate) fn library_removal_note() -> String {
 /// early, in `dir` (a folder of the cache) across runs.
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+    journal::use_dir(dir.with_file_name("pipeline-journal"));
     library::use_pipeline_cache(dir);
 }
+
+#[cfg(windows)]
+mod journal;
 
 /// Saves the pipeline cache now if anything was added (at the end of a run).
 #[cfg(windows)]
@@ -914,7 +1240,7 @@ mod tests {
         assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
     }
 
-    /// The stream layout the title builds (title+0x86f090): root
+    /// The stream layout seen in titles' calls: root
     /// signature, five shader slots (the first a mesh shader), blend, sample
     /// mask, rasterizer, depth-stencil 1, sample description, input layout,
     /// topology, render target and depth formats: 0x2b0 bytes.

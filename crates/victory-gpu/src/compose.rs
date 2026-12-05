@@ -2,34 +2,33 @@
 //! (the interface) over the first (the scene), each scaled to the screen.
 //! The game presents so on Series S.
 
-use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{PCSTR, s};
 
 use crate::host::Host;
 
-const SOURCE: &str = r#"
-#define RS "DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
-Texture2D<float4> scene : register(t0);
-Texture2D<float4> over : register(t1);
-SamplerState smooth_ : register(s0);
-struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
-[RootSignature(RS)]
-V vs(uint id : SV_VertexID) {
-    V v;
-    v.uv = float2((id << 1) & 2, id & 2);
-    v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
-    return v;
+const SOURCE: &str = crate::shader_sources::COMPOSE;
+
+pub(crate) fn fit_span(source: (u32, u32), output: (u32, u32)) -> [f32; 2] {
+    let (source_width, source_height) = (source.0 as f32, source.1 as f32);
+    let (output_width, output_height) = (output.0 as f32, output.1 as f32);
+    let source_aspect = source_width / source_height;
+    let output_aspect = output_width / output_height;
+    if source_aspect > output_aspect {
+        [1.0, output_aspect / source_aspect]
+    } else {
+        [source_aspect / output_aspect, 1.0]
+    }
 }
-[RootSignature(RS)]
-float4 ps(V v) : SV_Target {
-    float4 s = scene.SampleLevel(smooth_, v.uv, 0);
-    float4 o = over.SampleLevel(smooth_, v.uv, 0);
-    return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
+
+/// Where a picture fitted by `span` lies in an output of `size`: top,
+/// left, width, height in pixels, as the pixel shader places it.
+pub(crate) fn fit_rect(span: [f32; 2], (width, height): (u32, u32)) -> [u32; 4] {
+    let w = ((span[0] * width as f32).round() as u32).min(width);
+    let h = ((span[1] * height as f32).round() as u32).min(height);
+    [(height - h) / 2, (width - w) / 2, w, h]
 }
-"#;
 
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
@@ -42,26 +41,8 @@ unsafe impl Send for Composer {}
 // SAFETY: as above.
 unsafe impl Sync for Composer {}
 
-fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
-    let mut code: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; the out pointer is
-    // ours.
-    unsafe {
-        D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
-            s!("compose"),
-            None,
-            None,
-            entry,
-            target,
-            0,
-            0,
-            &mut code,
-            None,
-        )?;
-    }
-    code.ok_or_else(windows::core::Error::empty)
+fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<u8>> {
+    crate::host::compile(SOURCE, entry, target)
 }
 
 impl Composer {
@@ -70,16 +51,13 @@ impl Composer {
             compile(s!("vs"), s!("vs_5_1"))?,
             compile(s!("ps"), s!("ps_5_1"))?,
         );
-        // SAFETY: the blobs' own bytes, alive through the calls.
+        // SAFETY: the programs' own bytes, alive through the calls.
         unsafe {
-            let bytes = |b: &ID3DBlob| {
-                std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
-            };
             let device = &host.device;
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes(&vs))?;
-            let code = |b: &ID3DBlob| D3D12_SHADER_BYTECODE {
-                pShaderBytecode: b.GetBufferPointer(),
-                BytecodeLength: b.GetBufferSize(),
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &vs)?;
+            let code = |b: &[u8]| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: b.as_ptr().cast(),
+                BytecodeLength: b.len(),
             };
             let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
@@ -116,6 +94,7 @@ impl Composer {
     /// Each presenter command-list slot owns its own pair of SRVs. The swap
     /// chain may have several outstanding presents; the slot is selected by
     /// the completion fence, and its descriptors are only overwritten on reuse.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
         &mut self,
         host: &Host,
@@ -124,6 +103,7 @@ impl Composer {
         planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
         back: &ID3D12Resource,
         (width, height): (u32, u32),
+        span: [f32; 2],
     ) -> windows::core::Result<()> {
         while self.views.len() <= slot {
             let heap = unsafe {
@@ -169,6 +149,17 @@ impl Composer {
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
             list.SetGraphicsRootDescriptorTable(0, gpu);
+            // One plane given as both (the picture fitted into bars, with no
+            // interface plane): none is blended over it.
+            use windows::core::Interface;
+            let single = planes[0].0.as_raw() == planes[1].0.as_raw();
+            let fit = [
+                span[0].to_bits(),
+                span[1].to_bits(),
+                u32::from(span != [1.0, 1.0]),
+                u32::from(single),
+            ];
+            list.SetGraphicsRoot32BitConstants(1, fit.len() as u32, fit.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
@@ -293,6 +284,7 @@ mod tests {
                     [(&base, format), (&overlay, format)],
                     &output,
                     (3, 1),
+                    [1.0, 1.0],
                 )
                 .unwrap();
             cmds.ResourceBarrier(&[crate::host::transition(
@@ -321,5 +313,40 @@ mod tests {
             }
             eprintln!("D3D12 display-plane readback RGBA: {pixels:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::{compile, fit_span};
+    use windows::core::s;
+
+    #[test]
+    fn fits_content_inside_the_output_without_distortion() {
+        let close = |actual: [f32; 2], expected: [f32; 2]| {
+            assert!((actual[0] - expected[0]).abs() < 1e-6);
+            assert!((actual[1] - expected[1]).abs() < 1e-6);
+        };
+        close(fit_span((3840, 2160), (3440, 1440)), [2560.0 / 3440.0, 1.0]);
+        close(fit_span((3840, 2160), (2560, 1600)), [1.0, 0.9]);
+        close(fit_span((3440, 1440), (3840, 2160)), [1.0, 32.0 / 43.0]);
+        assert_eq!(fit_span((3840, 2160), (2560, 1440)), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn the_pictures_rectangle_in_the_output() {
+        use super::fit_rect;
+        // 16:9 at 1440 rows on a 3440x1440 monitor: bars of 440 at the sides.
+        assert_eq!(fit_rect(fit_span((2560, 1440), (3440, 1440)), (3440, 1440)), [0, 440, 2560, 1440]);
+        // On 2560x1600: bars of 80 at the top and bottom.
+        assert_eq!(fit_rect(fit_span((2560, 1440), (2560, 1600)), (2560, 1600)), [80, 0, 2560, 1440]);
+        // No bars: the whole output.
+        assert_eq!(fit_rect([1.0, 1.0], (2560, 1440)), [0, 0, 2560, 1440]);
+    }
+
+    #[test]
+    fn presentation_shaders_compile() {
+        compile(s!("vs"), s!("vs_5_1")).unwrap();
+        compile(s!("ps"), s!("ps_5_1")).unwrap();
     }
 }

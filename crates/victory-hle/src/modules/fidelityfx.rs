@@ -186,7 +186,7 @@ fn contexts<T>(f: impl FnOnce(&mut HashMap<usize, Created>) -> T) -> T {
 /// configuration mismatch: maxUpscaleSize must be 1920x1080", "maxRenderSize
 /// must be 1280x720 for a tight fixed-resolution allocation or 1920x1080 for
 /// the legacy allocation"), and the title, which does not look at the result,
-/// divides by zero at its first upscaling (2026-11-26, 4070 SUPER).
+/// divides by zero at its first upscaling (2026-11-26).
 const SHIPPING_MAX_OUTPUT: [u32; 2] = [1920, 1080];
 const SHIPPING_MAX_RENDER: [u32; 2] = [1280, 720];
 
@@ -292,7 +292,107 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         }
     }
     // SAFETY: the title's own function, with its arguments.
-    unsafe { std::mem::transmute::<*const (), Call>(query)(context, desc) }
+    let real = unsafe { std::mem::transmute::<*const (), Call>(query)(context, desc) };
+    // SAFETY: the title passes a query description laid out as its type says.
+    unsafe { answer_jitter(desc, real) }
+}
+
+/// `FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT` and `..._GETJITTEROFFSET` (FidelityFX
+/// API).
+const GET_JITTER_PHASE_COUNT: u64 = 0x0001_0004;
+const GET_JITTER_OFFSET: u64 = 0x0001_0005;
+
+/// `ffxQueryDescUpscaleGetJitterPhaseCount`.
+#[repr(C)]
+struct PhaseCount {
+    header: Header,
+    render_width: u32,
+    display_width: u32,
+    out: *mut i32,
+}
+
+/// `ffxQueryDescUpscaleGetJitterOffset`.
+#[repr(C)]
+struct JitterOffset {
+    header: Header,
+    index: i32,
+    phase_count: i32,
+    out_x: *mut f32,
+    out_y: *mut f32,
+}
+
+/// FSR's jitter phase count: 8 times the square of the upscale ratio, at least 1 (a caller may
+/// divide by it). As the FidelityFX API documents it.
+fn jitter_phase_count(render_width: u32, display_width: u32) -> i32 {
+    if render_width == 0 {
+        return 8;
+    }
+    let ratio = display_width as f32 / render_width as f32;
+    ((8.0 * ratio * ratio) as i32).max(1)
+}
+
+/// The Halton sequence's `index`th value in `base`.
+fn halton(mut index: i32, base: i32) -> f32 {
+    let (mut f, mut result) = (1.0f32, 0.0f32);
+    while index > 0 {
+        f /= base as f32;
+        result += f * (index % base) as f32;
+        index /= base;
+    }
+    result
+}
+
+/// FSR's sub-pixel jitter for `index` of a sequence of `phase_count` (Halton 2 and 3, centred on
+/// the pixel): in -0.5..0.5.
+fn jitter_offset(index: i32, phase_count: i32) -> (f32, f32) {
+    let i = index.rem_euclid(phase_count.max(1)) + 1;
+    (halton(i, 2) - 0.5, halton(i, 3) - 0.5)
+}
+
+/// A jitter query the title's own FidelityFX failed (its console build refuses a context at
+/// sizes other than its shipping ones, and then fails these too, while its result is used
+/// all the same): answered here as the API defines it. Any other
+/// query, or one its DLL answered, is left as it was. After El1xr d370e8feb (Kyle Pelham;
+/// GPL-3.0-or-later, as this).
+///
+/// # Safety
+/// `desc` is null or a query description laid out as its type says, whose out pointers are null
+/// or writable.
+unsafe fn answer_jitter(desc: *mut Header, real: u32) -> u32 {
+    // SAFETY: the caller's promise.
+    let Some(header) = (unsafe { desc.as_ref() }) else { return real };
+    match header.kind {
+        GET_JITTER_PHASE_COUNT => {
+            // SAFETY: a phase count query, by its type.
+            let q = unsafe { &*desc.cast::<PhaseCount>() };
+            // SAFETY: null or the title's `int32_t`.
+            let Some(out) = (unsafe { q.out.as_mut() }) else { return real };
+            if real == OK && *out > 0 {
+                return real;
+            }
+            *out = jitter_phase_count(q.render_width, q.display_width);
+            once!(warn, real, render_width = q.render_width, display_width = q.display_width, phases = *out,
+                "FidelityFX: the title's own DLL failed its jitter phase count query; answered here");
+            OK
+        }
+        GET_JITTER_OFFSET if real != OK => {
+            // SAFETY: a jitter offset query, by its type.
+            let q = unsafe { &*desc.cast::<JitterOffset>() };
+            let (x, y) = jitter_offset(q.index, q.phase_count);
+            // SAFETY: null or the title's floats.
+            unsafe {
+                if let Some(o) = q.out_x.as_mut() {
+                    *o = x;
+                }
+                if let Some(o) = q.out_y.as_mut() {
+                    *o = y;
+                }
+            }
+            once!(warn, real, "FidelityFX: the title's own DLL failed its jitter offset query; answered here");
+            OK
+        }
+        _ => real,
+    }
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
@@ -424,6 +524,26 @@ fn upscale(d: &DispatchUpscale, created: &Created, context: usize) -> Upscale {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The jitter answers as the FidelityFX API defines them: 8 times the square of the ratio;
+    /// Halton 2 and 3 centred; a failed query answered, an answered one kept.
+    #[test]
+    fn failed_jitter_queries_are_answered() {
+        assert_eq!(jitter_phase_count(1280, 1920), 18);
+        assert_eq!(jitter_phase_count(1920, 1920), 8);
+        assert_eq!(jitter_phase_count(0, 1920), 8);
+        assert_eq!(jitter_offset(0, 8), (0.0, 1.0 / 3.0 - 0.5));
+        assert_eq!(jitter_offset(8, 8), jitter_offset(0, 8));
+        let mut phases = 0i32;
+        let mut q = PhaseCount { header: Header { kind: GET_JITTER_PHASE_COUNT, next: null_mut() }, render_width: 1280, display_width: 2560, out: &mut phases };
+        // SAFETY: a query of ours.
+        assert_eq!(unsafe { answer_jitter((&raw mut q).cast(), PARAMETER) }, OK);
+        assert_eq!(phases, 32);
+        phases = 5;
+        // SAFETY: as above.
+        assert_eq!(unsafe { answer_jitter((&raw mut q).cast(), OK) }, OK);
+        assert_eq!(phases, 5, "its DLL's answer kept");
+    }
     use std::mem::offset_of;
     use std::ptr::null_mut;
 

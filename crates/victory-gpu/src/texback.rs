@@ -1,11 +1,11 @@
 //! Textures shaders write that the title's own code then reads on the CPU.
 //! On the console the CPU and the GPU share memory, so what a compute pass
 //! stores into a texture is in title memory for the CPU to read. Here it stays
-//! in the texture's host copy. The title's ocean is one: its wave passes write
+//! in the texture's host copy. The title's water is one: its wave passes write
 //! a 256x256 height map (R32_FLOAT) and a displacement map (R32G32_FLOAT), and
-//! its CPU code samples both, which is what boats float on; it read memory
+//! its CPU code samples both, which is what floating objects rest on; it read memory
 //! nothing had written (run rw1, `VICTORY_READ_WATCH=1`: about 30 places in
-//! the title read those two kinds), and boats sank.
+//! the title read those two kinds), and floating objects sank.
 //!
 //! For textures of the kinds in `VICTORY_TEXTURE_BACK` (comma-separated
 //! `<width>x<height>f<format>`; unset or `1`: the four water formats found by
@@ -64,13 +64,25 @@ struct Ticket {
     at: usize,
     end: usize,
     valid: AtomicBool,
+    /// Held while a copy of it lands ([`land`]); an invalidation waits for
+    /// it, so that nothing lands in memory after it was found changed.
+    busy: Mutex<()>,
+}
+
+/// Whether landing copies back takes one lock per texture and lands only
+/// the latest copy of each texture of a list (`VICTORY_READBACK_LATEST`, on
+/// unless `=0`: every copy, under the one lock of all textures, as before).
+/// After VIctory-xmem 9f573f8e (lobomfz, GPL-3.0-or-later, as this).
+fn latest_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READBACK_LATEST").is_none_or(|v| v != "0"))
 }
 
 static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
-    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
+    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true), busy: Mutex::new(()) });
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
@@ -82,13 +94,20 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
     if !TRACKING.load(Ordering::Relaxed) {
         return;
     }
+    let mut hit = Vec::new();
     TICKETS.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
         let Some(ticket) = weak.upgrade() else { return false };
         if matches(&ticket) {
             ticket.valid.store(false, Ordering::Release);
+            hit.push(ticket);
         }
         true
     });
+    // A copy of one of them landing now finishes before this returns: what
+    // changes that memory next does not have it written over afterwards.
+    for ticket in hit {
+        drop(ticket.busy.lock().unwrap_or_else(|e| e.into_inner()));
+    }
 }
 
 pub(crate) fn released(owner: usize) {
@@ -127,11 +146,106 @@ impl Target {
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
     buffer: ID3D12Resource,
+    /// Its bytes, the size it goes back to the pool by ([`read_back_pool`]).
+    size: u64,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
     layout: victory_formats::texture::Layout,
     ticket: Arc<Ticket>,
+}
+
+/// Whether read-back buffers of textures copied back are kept for the next copy of the same size
+/// (`VICTORY_READBACK_POOL=1`, on by default; `0`: one made for each copy and let go, as before;
+/// `ab`: by turns every 20 seconds, said in the log).
+///
+/// Why: making one (`CreateCommittedResource`, a kernel allocation) at each list's close was some 3 %
+/// of the list threads' busy time in the world, ~10 copies a frame of the same few sizes (RTX 4070,
+/// Ryzen 5 5600X, Series S, 2026-11-30). A buffer goes back when its `Back` is let go: with the list's
+/// deferred steps at its reset, after the list has run and [`land`] has read it. Kept (`ab`, 25
+/// neighbouring 20 s windows): the list threads' translating 12.5 ms a frame less in all (24 of 25),
+/// the frame median 0.85 ms less (23 of 25).
+fn read_back_pool() -> bool {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_READBACK_POOL").ok().as_deref().map(str::trim) {
+        Some("0") => 0,
+        Some("ab") => {
+            tracing::info!("read-back buffers of textures copied back kept by turns, 20 seconds each (VICTORY_READBACK_POOL=ab)");
+            2
+        }
+        _ => 1,
+    });
+    if mode != 2 {
+        return mode == 1;
+    }
+    static STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+    let unix_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    let on = (unix_ms / 20_000).is_multiple_of(2);
+    if STATE.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
+        tracing::info!("readback-pool switch {unix_ms} {}", if on { "on" } else { "off" });
+    }
+    on
+}
+
+/// Read-back buffers let go, by size ([`read_back_pool`]).
+struct Kept(ID3D12Resource);
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Kept {}
+
+static POOL: Mutex<Vec<(u64, Kept)>> = Mutex::new(Vec::new());
+
+/// The bytes of the buffers in [`POOL`] now (changed under its lock): memory of the PC that no list
+/// holds, for the lines that say where the PC's memory is.
+static POOL_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes of read-back buffers kept for the next copy ([`read_back_pool`]).
+pub(crate) fn pool_bytes() -> u64 {
+    POOL_BYTES.load(Ordering::Relaxed)
+}
+
+/// Lets go of every read-back buffer kept: the host's sweep calls it while the PC's memory is short,
+/// beside the spare scratch chunks. The next copies make their buffers anew, as before the pool.
+pub(crate) fn trim_pool() {
+    let gone = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.is_empty() {
+            return;
+        }
+        POOL_BYTES.store(0, Ordering::Relaxed);
+        std::mem::take(&mut *pool)
+    };
+    // Released outside the lock.
+    drop(gone);
+}
+
+/// The most buffers kept.
+const POOL_MOST: usize = 64;
+
+/// A read-back buffer of `size` bytes: one kept, else a new one.
+fn read_back_buffer(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
+    if read_back_pool() {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = pool.iter().position(|(s, _)| *s == size) {
+            POOL_BYTES.fetch_sub(size, Ordering::Relaxed);
+            return Some(pool.swap_remove(i).1.0);
+        }
+    }
+    host.read_back_buffer(size)
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        // (Not kept while the PC's memory is short: `trim_pool` has just let the others go.)
+        if !read_back_pool() || crate::residency::pressured() {
+            return;
+        }
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < POOL_MOST {
+            pool.push((self.size, Kept(self.buffer.clone())));
+            POOL_BYTES.fetch_add(self.size, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Back {
@@ -177,7 +291,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let buffer = read_back_buffer(host, total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -194,7 +308,30 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back { buffer, size: total, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+}
+
+/// Once a list has run: its copies back land, the latest of each texture
+/// alone ([`latest_only`]; an earlier one would only be written over).
+pub(crate) fn land_all(backs: &[Back]) {
+    static SKIPPED: AtomicU64 = AtomicU64::new(0);
+    if !latest_only() {
+        for back in backs {
+            land(back);
+        }
+        return;
+    }
+    for (i, back) in backs.iter().enumerate() {
+        let key = (back.ticket.owner, back.ticket.at, back.ticket.end);
+        if backs[i + 1..].iter().any(|later| (later.ticket.owner, later.ticket.at, later.ticket.end) == key) {
+            let n = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == 1 || n.is_power_of_two() {
+                tracing::info!(skipped = n, "texture readbacks left out for a later copy of the same texture in the list (VICTORY_READBACK_LATEST)");
+            }
+            continue;
+        }
+        land(back);
+    }
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
@@ -202,7 +339,12 @@ pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
     let _mapping = crate::watch::title_memory_reading();
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    // This texture's lock alone (`latest_only`), or the lock of all, as before.
+    let (_one, _all) = if latest_only() {
+        (Some(back.ticket.busy.lock().unwrap_or_else(|e| e.into_inner())), None)
+    } else {
+        (None, Some(TICKETS.lock().unwrap_or_else(|e| e.into_inner())))
+    };
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
@@ -232,8 +374,24 @@ pub(crate) fn land(back: &Back) {
         // SAFETY: the subresource's part of the mapped buffer.
         let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
         if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+            // Counted, not said once: a texture that never lands is one the
+            // title's CPU keeps reading stale, after every list that writes it.
+            static UNTILED: AtomicU64 = AtomicU64::new(0);
+            let failed = UNTILED.fetch_add(1, Ordering::Relaxed) + 1;
+            if failed.is_power_of_two() {
+                let d = &back.layout.desc;
+                tracing::warn!(
+                    ?e,
+                    failed,
+                    mip,
+                    slice,
+                    swizzle = d.swizzle.0,
+                    width = d.width,
+                    height = d.height,
+                    element_bytes = d.element_bytes,
+                    "a texture copied back could not be tiled; title memory keeps what it had"
+                );
+            }
             // SAFETY: mapped above.
             unsafe { back.buffer.Unmap(0, None) };
             return;

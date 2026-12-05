@@ -22,16 +22,32 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
-/// Keeps translated shaders in `dir` from now on.
+/// The folder of this translator's entries in the shader cache: `t-` and the
+/// first 16 hex digits of its fingerprint (`build.rs`). Each translator keeps
+/// its own, so the entries of other builds can be told apart and let go
+/// (`victory caches`, the launcher's "Clear old caches"); before, all were in
+/// one folder, keyed by a hash no one could tell a build by.
+pub fn translator_stamp() -> String {
+    format!("t-{}", &env!("VICTORY_TRANSLATOR")[..16])
+}
+
+/// Keeps translated shaders in `dir` (in this translator's folder of it,
+/// [`translator_stamp`]) from now on.
 pub fn use_shader_cache(dir: PathBuf) {
     #[cfg(windows)]
     crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
-    match Cache::open(dir) {
+    match Cache::open(dir.join(translator_stamp())) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
         }
         Err(e) => tracing::warn!(error = %e, "no shader cache"),
     }
+}
+
+/// Whether translations are kept on disk ([`use_shader_cache`]): what is let
+/// go of in memory can be read again (`pipeline::Shader::let_dxil_go`).
+pub(crate) fn open() -> bool {
+    CACHE.get().is_some()
 }
 
 /// Shaders found in the cache and translated since the start.
@@ -78,6 +94,32 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            // Whether shadow rays answer as occluded while no structures are built, and whether
+            // they are built.
+            "VICTORY_SHADOW_RAYS_LIT",
+            // What an instance or procedural node test answers.
+            "VICTORY_USER_NODE",
+            // Whether a host wave notes a page without a copy once.
+            "VICTORY_FAULT_NOTES_WAVE",
+            "VICTORY_WAVE_WIDE_REFUSED",
+            // Per-wave meets for the programs the profile names (`meet_lowering`).
+            "VICTORY_MEET_LOWERING",
+            "VICTORY_INT_NATIVE",
+            "VICTORY_HEAP_VIEW_ADDRESSES",
+            "VICTORY_LDS_UNBOUNDED",
+            "VICTORY_BVH_BUILDER",
+            // The census adds node-kind counts to node tests (`intersect.rs` census_kind).
+            "VICTORY_HW_RT_CENSUS",
+            // The shadow-ray programs' node tests answered by the hardware query (`intersect.rs`
+            // lift_shadows: both switches together).
+            "VICTORY_HW_RT",
+            "VICTORY_HW_RT_LIFT",
+            // Whether an image descriptor's synthesized words tell a null view from a bound one.
+            "VICTORY_NULL_VIEW",
+            // Whether loops whose trip count the program fixes run past the stage's cap.
+            "VICTORY_LOOP_TRIPS",
+            // Whether NaN and infinity are taken out of colour exports and typed image stores.
+            "VICTORY_NAN_GUARD",
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
             // The water's two switches pick the form too: a cache made with
@@ -85,6 +127,8 @@ fn build() -> [u8; 32] {
             // the other way.
             "VICTORY_LOOPS_WAVE",
             "VICTORY_LDS_FIRST_INIT",
+            // Whether walker loads take an earlier directory lookup of the same page.
+            "VICTORY_MEMORY_NEAR",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -105,10 +149,23 @@ fn build() -> [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        // And the title profile's roles and code patches for the translator: none and some kept
+        // apart. `FIXED` is filled at the first translation lookup, so the profile must be
+        // installed before anything translates (run, `victory shaders` and `victory warm` do so);
+        // a lookup before it would key every translation of the run as "no profile".
+        match victory_profile::translation_key() {
+            None => bytes.push(0),
+            Some(key) => {
+                bytes.push(1);
+                bytes.extend_from_slice(&key);
+            }
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
+    // What the translator was told of the host, and what that decides: whether atomic
+    // subtractions are loops among it (`VICTORY_ATOMIC_SUB_LOOP`, else the host's vendor).
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());
     }
@@ -135,7 +192,26 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    // Programs the run's title profile names as addressing shared memory past their own size
+    // (role `lds_unbounded`, `VICTORY_LDS_UNBOUNDED=0`: bounded as every other) translate
+    // without the bound. (After pull request 378, Excaliburcccc; the finding of
+    // Victorywillbeours222 in VIctory-Neo 9eb44fa6.)
+    // (Hashed only when the profile names any such program.)
+    static ANY: OnceLock<bool> = OnceLock::new();
+    let any = *ANY.get_or_init(|| !crate::title::hashes("lds_unbounded").is_empty());
+    // (Asked only when a translation runs: a cache hit hashes nothing. After pull request 378's
+    // ff80867a.)
+    let unbounded = |c: &[u8]| {
+        lds_unbounded() && any && {
+            let hash = blake3::hash(c);
+            let id = u64::from_be_bytes(hash.as_bytes()[..8].try_into().expect("eight bytes"));
+            crate::title::plays(&format!("{id:016x}"), "lds_unbounded")
+        }
+    };
+    let translate = |c: &[u8]| {
+        let emit = || victory_shader::emit::translate(c).map_err(|e| e.to_string());
+        if unbounded(c) { victory_shader::emit::with_lds_unbounded(emit) } else { emit() }
+    };
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
         None => translate(container),
@@ -144,6 +220,13 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     #[cfg(windows)]
     crate::pipeline::samplers::know(&shader.static_samplers);
     Ok(shader)
+}
+
+/// Whether the title profile's `lds_unbounded` programs translate without the shared-memory
+/// bound (on; `VICTORY_LDS_UNBOUNDED=0`: bounded as every other). Part of the translation.
+fn lds_unbounded() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_UNBOUNDED").is_none_or(|v| v != "0"))
 }
 
 /// The cache entry's converter: the build and the container in, the

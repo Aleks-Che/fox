@@ -3,11 +3,16 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(windows)]
+mod agility;
+#[cfg(windows)]
+mod caches;
 mod census;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
+mod title_profile;
 mod shader;
 mod translate;
 #[cfg(windows)]
@@ -27,6 +32,14 @@ use clap::{Parser, Subcommand, ValueEnum};
 struct Cli {
     #[command(subcommand)]
     command: Command,
+}
+
+#[derive(Subcommand)]
+enum ProfileAction {
+    /// Whether a profile is there for the executable.
+    Status { exe: PathBuf },
+    /// Install a chosen profile for the executable.
+    Install { profile: PathBuf, exe: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -111,7 +124,8 @@ enum Command {
     /// of the translator or the driver. Goes on where it was stopped.
     #[cfg(windows)]
     Warm {
-        /// Processes at once (default: two thirds of the logical cores).
+        /// Pipelines made at once (default: two thirds of the logical cores),
+        /// in at most 8 processes (`VICTORY_WARM_PROCESSES`).
         #[arg(long)]
         jobs: Option<usize>,
         /// At most this many pipelines.
@@ -126,6 +140,9 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// (The threads such a process makes them on.)
+        #[arg(long, hide = true)]
+        threads: Option<usize>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -150,9 +167,32 @@ enum Command {
     /// Run a captured frame's GPU work again (diagnostics builds; see
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
-    Replay(replay::Replay),
+    Replay(Box<replay::Replay>),
     /// Show the resolved configuration and check it.
     Config,
+    /// The title profile for an executable (or its folder): `status` prints
+    /// one line, `loaded <folder>`, `other-version <folder>`, `refused
+    /// <folder>: <why>` or `not-loaded`; `install <profile.toml>` checks the
+    /// chosen profile against the executable and copies it and its tables to
+    /// %LOCALAPPDATA%\foxhound\profiles\<hash> (docs/title-profile-format.md).
+    TitleProfile {
+        #[command(subcommand)]
+        action: ProfileAction,
+    },
+    /// Fetch Microsoft's D3D12 Agility SDK runtime (`D3D12Core.dll`, from
+    /// nuget.org, kept only when Microsoft signed it) into `D3D12` beside
+    /// this program: Windows 10 needs it (see agility.rs).
+    #[cfg(windows)]
+    GetD3d12,
+    /// The shader translations of other builds in the cache folder: listed with
+    /// their size, and with --delete removed. This build's, the pipelines, the
+    /// patched images and the data folder (saves) are never touched.
+    #[cfg(windows)]
+    Caches {
+        /// Remove them (without it, only list them).
+        #[arg(long)]
+        delete: bool,
+    },
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
     /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
@@ -186,7 +226,19 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // Before anything uses Direct3D 12: the Agility SDK version it reads (agility.rs).
+    #[cfg(windows)]
+    agility::match_d3d12_core();
+    // Before anything else can take the address space it needs: the title's ray tracing asks for
+    // upload memory below 2^37, and on RTX 4090/5080/5090 PCs that range was full by the first
+    // ray-traced frame ("D3D12 XDXR Error: Failed to allocate upload buffer"). Port of
+    // VIctory-NVIDIA e69e39c5 and the upload.rs fixes after it.
+    #[cfg(windows)]
+    victory_hle::reserve_upload_space();
     victory_core::logging::init("info");
+    // Address space for the title's large heaps, before others take it.
+    #[cfg(windows)]
+    victory_hle::modules::xmem::reserve_title_spare();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {
@@ -233,7 +285,9 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, these, threads } => {
+            warm::run(jobs, limit, again, used, these, threads)
+        }
         Command::Run {
             exe,
             unimplemented,
@@ -247,8 +301,13 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
-        Command::Replay(options) => replay::run(options),
+        Command::Replay(options) => replay::run(*options),
         Command::Config => show_config(),
+        Command::TitleProfile { action } => title_profile::command(action),
+        #[cfg(windows)]
+        Command::GetD3d12 => agility::get_d3d12(),
+        #[cfg(windows)]
+        Command::Caches { delete } => caches::run(delete),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {
             let size = output

@@ -17,7 +17,8 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// reads buffers through descriptors it picks from the view heap at an
 /// index it computes (SM 6.6 dynamic resources): a raw buffer of
 /// [`SLOT_STRIDES_COUNT`] dwords the host keeps, dword `i` the bytes per
-/// element of the buffer view at heap slot `i` (0: none or not a buffer).
+/// element of the buffer view at heap slot `i` (0: none or not a buffer),
+/// followed by the title addresses of the views at [`SLOT_VIEW_ADDRESSES_OFFSET`].
 /// The console's descriptor holds that stride and its hardware multiplies
 /// the element index by it; the program's code does not say it, and the
 /// used-resource list only names what tables hold. A shader that has this
@@ -29,6 +30,10 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// The root SRV of a lifted inline query's top level (a raytracing acceleration structure,
+/// [`Shader::rt_structure_handle`]): `t251` in [`ROOT_CBV_SPACE`]. Listed with the root SRVs so the
+/// host's root signature carries it; the host binds its host top level per dispatch.
+pub const SLOT_RT_STRUCTURE: u8 = 251;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -37,8 +42,19 @@ pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 pub const VIEW_INTEGER: u32 = 1 << 31;
 /// With [`VIEW_INTEGER`]: a signed (`SINT`) format.
 pub const VIEW_SIGNED: u32 = 1 << 30;
-/// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
+/// Number of heap slots with metadata in [`SLOT_STRIDES`].
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
+/// Byte offset of the 64-bit title address for slot zero in [`SLOT_STRIDES`].
+pub const SLOT_VIEW_ADDRESSES_OFFSET: u32 = SLOT_STRIDES_COUNT * 4;
+
+/// Whether shaders that pick a buffer from the view heap by a computed index and decode its
+/// address are given the heap's view addresses (on by default; `VICTORY_HEAP_VIEW_ADDRESSES=0`:
+/// those programs refused, as before, and no address table beside each view heap, 16 MiB of
+/// upload memory a heap). Part of the translation: the shader cache keys on it.
+pub fn heap_view_addresses() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_VIEW_ADDRESSES").is_none_or(|v| v != "0"))
+}
 
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
@@ -66,8 +82,32 @@ pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
 /// (a title buffer the structure builder has not been given to write).
 pub const MEMORY_READ_ONLY: u32 = 1 << 31;
-/// Dwords of the [`SLOT_FAULTS`] buffer.
+/// Dwords of the [`SLOT_FAULTS`] buffer's page notes.
 pub const MEMORY_FAULTS: u32 = 4096;
+/// The [`SLOT_FAULTS`] buffer's dword after the notes: lanes of programs that have the buffer cut
+/// short by the loop limit (`lower.rs` `count_iteration`), added to by each such lane, read and
+/// cleared by the host for the log.
+pub const FAULTS_CUT_LANES: u32 = MEMORY_FAULTS;
+/// The [`SLOT_FAULTS`] buffer's node-kind table after the count, for the ray-tracing census
+/// (`VICTORY_HW_RT_CENSUS=1`, off): [`KIND_SITES`] slots of 4 dwords (boxes, triangles,
+/// instances or procedural nodes, unused) that a node test adds to, one per emitted node test
+/// (its slot a hash of the program's digest and the test's place, [`kind_site`]).
+pub const KIND_SITES_BASE: u32 = FAULTS_CUT_LANES + 1;
+/// Slots of the node-kind table.
+pub const KIND_SITES: u32 = 8192;
+/// Dwords of the [`SLOT_FAULTS`] buffer with the node-kind table: the host makes it this long only
+/// with the census on (whose translations write the table), else [`KIND_SITES_BASE`] long.
+pub const FAULTS_DWORDS: u32 = KIND_SITES_BASE + KIND_SITES * 4;
+
+/// The node-kind table's slot of the node test at instruction `inst` of block `block` of the
+/// program of container digest `digest` (FNV-1a, so that a translation in another process, or one
+/// read from the shader cache, counts in the same slot; two tests may share one, which the
+/// census's own lines show).
+pub fn kind_site(digest: &[u8; 16], block: u32, inst: u32) -> u32 {
+    let bytes = digest.iter().copied().chain(block.to_le_bytes()).chain(inst.to_le_bytes());
+    let h = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    (h % u64::from(KIND_SITES)) as u32
+}
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).
 pub const USER_MEMORY_BASE: u32 = 0x100;
@@ -99,6 +139,11 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host computes: the low 32 bits of the console
+/// address of the top level the host bound at [`SLOT_RT_STRUCTURE`] for this dispatch (0: none);
+/// [`USER_RT_TOP`] + 1: its bits from 32 up. A lifted query runs only where the structure its walk
+/// names is that one (else the walk's own way), so a binding that is not the walk's is never traced.
+pub const USER_RT_TOP: u32 = 0x107;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -113,6 +158,8 @@ pub(crate) mod flags {
     pub const ROVS: u64 = 1 << 18;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
+    /// Inline ray queries (DXR tier 1.1); `SFI0` RAYTRACING_TIER_1_1.
+    pub const RAYTRACING_TIER_1_1: u64 = 1 << 25;
     pub const INT64: u64 = 1 << 20;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
@@ -222,6 +269,9 @@ pub(crate) struct Shader {
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
+    /// The root SRV of a raytracing acceleration structure (a lifted query's top level), if any:
+    /// its slot and handle ([`Shader::rt_structure_handle`]).
+    pub rt_structure: Option<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
     pub flags: u64,
@@ -282,6 +332,7 @@ impl Shader {
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
+            rt_structure: None,
             root_uavs: Vec::new(),
             flags: 0,
             nonuniform_handles: 0,
@@ -397,6 +448,26 @@ impl Shader {
         let h = self.annotate(block, h, 11, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_srvs.push((slot, h));
+        h
+    }
+
+    /// The handle of the root SRV of a raytracing acceleration structure at root parameter `slot`
+    /// (`t<slot>` in [`ROOT_CBV_SPACE`], resource kind 16): the top level a lifted inline query
+    /// traces, bound per dispatch by the host. One per shader.
+    pub fn rt_structure_handle(&mut self, slot: u8) -> V {
+        if let Some((_, h)) = self.rt_structure {
+            return h;
+        }
+        let r = self.m.i32(u32::from(slot));
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        // Resource kind 16: RTAccelerationStructure.
+        let h = self.annotate(block, h, 16, 0);
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        self.rt_structure = Some((slot, h));
         h
     }
 
@@ -556,6 +627,13 @@ impl Shader {
         }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // Atomic subtractions as loops, on the hosts that need them
+        // (`atomic_sub_loops`): here, which every translation passes, before
+        // the flags are read from the module (no feature comes or goes with
+        // the loops).
+        if super::atomic_sub_loops() {
+            self.m.atomic_subtracts();
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
@@ -594,6 +672,7 @@ impl Shader {
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
+            || self.rt_structure.is_some()
             || !self.root_uavs.is_empty()
         {
             let empty = self.m.md_str("");
@@ -649,7 +728,7 @@ impl Shader {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() {
+            if !self.root_srvs.is_empty() || self.rt_structure.is_some() {
                 let ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
@@ -675,6 +754,31 @@ impl Shader {
                         register: u32::from(slot),
                         dxil_kind: 11,
                     });
+                }
+                // A lifted query's top level: an SRV of kind 16 (RTAccelerationStructure). The
+                // validator wants a component type of every SRV that is not a raw or structured
+                // buffer ("Invalid resource return type" without one): the extended properties name
+                // it, tag 0 (the typed element type) with 4 (i32), as compilers give this kind.
+                if let Some((slot, _)) = self.rt_structure {
+                    let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                    let p = self.m.ptr(ty);
+                    let u = self.m.undef(p);
+                    let n = list.len() as u32;
+                    let element = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
+                    let element = self.m.md_node(element);
+                    let ops = vec![
+                        Some(i32c(&mut self, n)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 16)),
+                        Some(i32c(&mut self, 0)),
+                        Some(element),
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding { kind: 4, space: ROOT_CBV_SPACE, register: u32::from(slot), dxil_kind: 16 });
                 }
                 srvs = Some(self.m.md_node(list));
             }
@@ -930,6 +1034,10 @@ impl Shader {
         }
         if self.flags & flags::ATOMIC_HEAP64 != 0 {
             features |= 0x1000_0000;
+        }
+        // D3D_SHADER_FEATURE_RAYTRACING_TIER_1_1.
+        if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
+            features |= 0x10_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);

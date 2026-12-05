@@ -83,9 +83,29 @@ fn helper_priority() -> Option<i32> {
     })
 }
 
+/// `VICTORY_PRIORITY_TIERS=<submit>,<helpers>,<many>` (local tuning; each -2 to 2): the submitting
+/// thread, the threads that work for it or that a frame waits for one by one (`from` 1 and 2), and
+/// those whose work is ahead of the frame (`from` 3: lists translated, some landing threads). With
+/// `VICTORY_HELPER_PRIORITY` all of them ran at one priority, the eight list translators beside the
+/// submitting thread and its helpers, and those were woken and not running yet while holding the
+/// write watch's journal. Takes the place of `VICTORY_HELPER_PRIORITY` where given.
+fn priority_tiers() -> Option<[i32; 3]> {
+    static TIERS: std::sync::OnceLock<Option<[i32; 3]>> = std::sync::OnceLock::new();
+    *TIERS.get_or_init(|| {
+        let v = std::env::var("VICTORY_PRIORITY_TIERS").ok()?;
+        let p: Vec<i32> = v.split(',').filter_map(|s| s.trim().parse::<i32>().ok()).map(|p| p.clamp(-2, 2)).collect();
+        (p.len() == 3).then(|| [p[0], p[1], p[2]])
+    })
+}
+
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets};
-    if let Some(priority) = helper_priority() {
+    if let Some(tiers) = priority_tiers() {
+        let priority = if what == "victory-submit" { tiers[0] } else if from <= 2 { tiers[1] } else { tiers[2] };
+        // SAFETY: this thread's own priority.
+        let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
+        tracing::info!(what, priority, set, "the thread's priority (VICTORY_PRIORITY_TIERS)");
+    } else if let Some(priority) = helper_priority() {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
         tracing::debug!(what, priority, set, "the thread's priority (VICTORY_HELPER_PRIORITY)");

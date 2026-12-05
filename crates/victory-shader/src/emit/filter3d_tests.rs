@@ -31,7 +31,7 @@ fn cases() -> Vec<([f32; 3], [f32; 4])> {
 }
 
 /// The program: the immediate sampler of the colour-grading tables
-/// (PS_CompositeNMB: clamp, linear, point mip), then for each case
+/// (the final composite: clamp, linear, point mip), then for each case
 /// `image_sample_lz` 3D of four channels at the case's point, stored.
 fn program() -> NativeProgram {
     let mut words = vec![

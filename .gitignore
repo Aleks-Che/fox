@@ -45,11 +45,10 @@
 
 # Typical game data (non-exhaustive on purpose; the policy check is an allowlist)
 *.bin
-# The one exception (docs/asset-policy.md): the BCPack format's constant tables.
-!/crates/victory-formats/src/bcpack-tables.bin
+# (The BCPack format's table file is never committed: docs/asset-policy.md.)
+bcpack-tables*
 *.dat
 *.pak
-*.rpf
 *.dds
 *.ktx
 *.ktx2
@@ -65,7 +64,6 @@
 *.mp4
 *.bik
 *.bk2
-*.awc
 *.zip
 *.7z
 *.rar
@@ -76,3 +74,7 @@
 *.swp
 Thumbs.db
 .DS_Store
+# The D3D12 Agility SDK runtime scripts\get-d3d12.ps1 fetches (Microsoft's, not part of this repository)
+/agility/
+
+target-diag/

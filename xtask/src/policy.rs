@@ -10,8 +10,9 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (The translator's one file is 570 KiB of source.)
-const MAX_FILE_SIZE: usize = 640 * 1024;
+// (The largest sources, the GPU host and the translator's lowering, are about 700 KiB each; the cap stays
+// well under what a game file would be, and the encoded-run and extension checks below still apply.)
+const MAX_FILE_SIZE: usize = 768 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
@@ -29,9 +30,14 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/victory-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+const EXCEPTIONS: &[(&str, &str)] = &[];
+
+/// File names refused wherever they are, whatever their extension, with a
+/// reason: data that comes from the player's own copy or the title profile,
+/// never from the repository.
+const REFUSED_NAMES: &[(&str, &str)] = &[(
+    "bcpack-tables",
+    "the BCPack format's table file: it is read from the title profile or the player's file (VICTORY_BCPACK_TABLES), never committed (docs/asset-policy.md)",
 )];
 
 /// Signatures of formats that must never be committed.
@@ -155,6 +161,12 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     if !allowed {
         problems.push("file type not on the allowlist".to_owned());
     }
+    let lower = name.to_ascii_lowercase();
+    for (refused, why) in REFUSED_NAMES {
+        if lower.starts_with(refused) {
+            problems.push(format!("refused by name: {why}"));
+        }
+    }
     if content.len() > MAX_FILE_SIZE {
         problems.push(format!(
             "{} bytes exceeds the {MAX_FILE_SIZE}-byte limit",
@@ -236,6 +248,13 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+    }
+
+    #[test]
+    fn refuses_the_format_table_file_by_name() {
+        assert!(!check("crates/victory-formats/src/bcpack-tables.dat", b"x").is_empty());
+        assert!(!check("docs/BCPACK-TABLES.md", b"text").is_empty(), "whatever its extension or case");
+        assert!(check("crates/victory-formats/src/bcpack.rs", b"fn main() {}\n").is_empty());
     }
 
     #[test]

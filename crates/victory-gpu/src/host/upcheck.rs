@@ -30,7 +30,64 @@ use crate::shadow::Shadow;
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UPCOPY_CHECK").is_some_and(|v| v == "1"))
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_UPCOPY_CHECK").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    // Not before `VICTORY_UPCOPY_CHECK_AFTER_S` seconds of the run, and not
+    // for the rest of a frame whose noted bytes passed the cap.
+    crate::host::now_ms() >= after_ms() && !over_this_frame()
+}
+
+/// Milliseconds of the run before the check begins
+/// (`VICTORY_UPCOPY_CHECK_AFTER_S`, 0 unless set: from the start). With the
+/// card-words switch beside it, a world's first frame took 27 s (every byte
+/// sent noted twice and compared as dwords) and the title's own watchdog
+/// ended the run; begun later, the check looks at frames that are settled.
+fn after_ms() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_UPCOPY_CHECK_AFTER_S").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) * 1000
+    })
+}
+
+/// The bytes the check notes in one frame at most
+/// (`VICTORY_UPCOPY_CHECK_FRAME_MB`, 64 unless set): past them, the rest of
+/// that frame is not looked at, so that a diagnostic never holds a frame up
+/// for long. Counted, and said in the line.
+fn frame_cap() -> u64 {
+    static BYTES: OnceLock<u64> = OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("VICTORY_UPCOPY_CHECK_FRAME_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(64).max(1) << 20
+    })
+}
+
+/// The frame the noted bytes are counted for, and the bytes so far.
+static FRAME_NOTED: Mutex<(u64, u64)> = Mutex::new((u64::MAX, 0));
+
+/// Frames left partly unlooked at for the cap, since the last line.
+static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether this frame's noted bytes passed [`frame_cap`].
+fn over_this_frame() -> bool {
+    let frame = crate::frame::current();
+    let noted = FRAME_NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    noted.0 == frame && noted.1 >= frame_cap()
+}
+
+/// Counts `bytes` noted in this frame; the first time they pass the cap, the
+/// frame counts as skipped.
+fn count_noted(bytes: u64) {
+    let frame = crate::frame::current();
+    let mut noted = FRAME_NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    if noted.0 != frame {
+        *noted = (frame, 0);
+    }
+    let cap = frame_cap();
+    let was = noted.1;
+    noted.1 = noted.1.saturating_add(bytes);
+    if was < cap && noted.1 >= cap {
+        SKIPPED.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// One dispatch looks at up to a piece: `words` words of the card's buffer
@@ -38,23 +95,7 @@ pub(crate) fn on() -> bool {
 /// be alike) and `new` (what the title has there now). Where the two are
 /// equal and the card's word is another one, it is counted, and the first
 /// found is kept: its offset, the card's value, the CPU's.
-const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=5, b0), SRV(t0), SRV(t1), UAV(u0)"
-cbuffer Look : register(b0) { uint at; uint words; uint was; uint now; uint found_at; };
-ByteAddressBuffer card : register(t0);
-ByteAddressBuffer cpu : register(t1);
-RWByteAddressBuffer found : register(u0);
-[RootSignature(RS)]
-[numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= words) return;
-    uint k = id.x * 4u, n;
-    uint c = card.Load(at + k), w = cpu.Load(was + k);
-    if (c == w || cpu.Load(now + k) != w) return;
-    found.InterlockedAdd(found_at, 1u, n);
-    if (n == 0u) found.Store3(found_at + 4u, uint3(at + k, c, w));
-}
-"#;
+const SOURCE: &str = crate::shader_sources::UPCOPY_CHECK;
 
 /// Bytes of an answer.
 const ANSWER: u64 = 16;
@@ -96,6 +137,8 @@ pub(crate) struct Taken {
     at: usize,
     was: Vec<u8>,
     new: Vec<u8>,
+    /// Which way of a refresh took it.
+    path: &'static str,
 }
 
 /// Refreshes since the last send, per copy (by its number).
@@ -104,15 +147,50 @@ static NOTED: Mutex<BTreeMap<u64, Vec<Taken>>> = Mutex::new(BTreeMap::new());
 /// At most this much is looked at per submission.
 const MOST: usize = 128 << 20;
 
+/// At most this many pieces are looked at per submission (a dispatch each).
+const MOST_PIECES: usize = 4096;
+
+/// Of a piece `[at, at + was.len())` of `copy`'s CPU side, which held `was`
+/// and holds `new` from here on, only the `runs` (offset, bytes, within the
+/// piece) go up to the card: one look for the whole piece, in which every
+/// word outside the runs is made to differ between `was` and `new`, so the
+/// compare (which counts only words the title did not change) passes it
+/// by. (One look per run made thousands of dispatches a submission, and a
+/// start that ran 19 frames a second with the check before ran one in five.)
+pub(crate) fn note_runs(copy: u64, at: usize, was: &[u8], new: &[u8], runs: &[(usize, usize)], path: &'static str) {
+    if runs.is_empty() {
+        return;
+    }
+    let n = was.len().min(new.len());
+    let mut new = new[..n].to_vec();
+    let mut sent = vec![false; n];
+    for &(r, m) in runs {
+        for flag in &mut sent[r.min(n)..(r + m).min(n)] {
+            *flag = true;
+        }
+    }
+    for (i, byte) in new.iter_mut().enumerate() {
+        if !sent[i] {
+            *byte = !was[i];
+        }
+    }
+    note(copy, at, &was[..n], &new, path);
+}
+
 /// Offsets `[at, at + was.len())` of `copy`'s CPU side held `was` and hold
-/// `new` from here on. (Whole words: a word only partly in it is left out.)
-pub(crate) fn note(copy: u64, at: usize, was: &[u8], new: &[u8]) {
+/// `new` from here on, and go up to the card as they are: only bytes that
+/// are sent may be noted, or words the card wrote and nothing sends count as
+/// sent over ([`note_runs`] for a piece of which only runs go up). `path`:
+/// which way of a refresh took them, for the lines.
+/// (Whole words: a word only partly in it is left out.)
+pub(crate) fn note(copy: u64, at: usize, was: &[u8], new: &[u8], path: &'static str) {
     let skip = at.wrapping_neg() & 3;
     let n = was.len().min(new.len()).saturating_sub(skip) & !3;
     if n == 0 {
         return;
     }
     let at = at + skip;
+    count_noted(2 * n as u64);
     let (mut was, new) = (was[skip..skip + n].to_vec(), new[skip..skip + n].to_vec());
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.entry(copy).or_default();
@@ -126,15 +204,15 @@ pub(crate) fn note(copy: u64, at: usize, was: &[u8], new: &[u8]) {
             t.new[a - t.at..b - t.at].copy_from_slice(&new[a - at..b - at]);
         }
     }
-    noted.push(Taken { at, was, new });
+    noted.push(Taken { at, was, new, path });
 }
 
 /// A submission's look at what it sends up, until it has run.
 pub(super) struct Looks {
     found: (ID3D12Resource, usize),
     _bytes: ID3D12Resource,
-    /// Per answer: the copy, and the bytes looked at.
-    of: Vec<(std::sync::Arc<Shadow>, usize)>,
+    /// Per answer: the copy, the bytes looked at, and the way they were taken.
+    of: Vec<(std::sync::Arc<Shadow>, usize, &'static str)>,
 }
 
 /// Per copy, since the last line: sends looked at, their bytes, words an
@@ -148,7 +226,7 @@ struct Stale {
     some: Vec<String>,
 }
 
-static STALE: Mutex<BTreeMap<(u64, u64), Stale>> = Mutex::new(BTreeMap::new());
+static STALE: Mutex<BTreeMap<(u64, u64, &'static str), Stale>> = Mutex::new(BTreeMap::new());
 
 /// Records the looks at what `dirty` sends up into `list`, ahead of the
 /// sends.
@@ -163,7 +241,8 @@ pub(super) fn record(
     for (shadow, _) in dirty {
         for taken in noted.remove(&shadow.id()).unwrap_or_default() {
             total += 2 * taken.was.len();
-            if total <= MOST {
+            // (At most [`MOST_PIECES`] looks, one dispatch each.)
+            if total <= MOST && all.len() < MOST_PIECES {
                 all.push((shadow.clone(), taken));
             }
         }
@@ -206,14 +285,14 @@ pub(super) fn record(
     Some(Looks {
         found: (found, answers as usize),
         _bytes: bytes,
-        of: all.into_iter().map(|(s, t)| (s, t.was.len())).collect(),
+        of: all.into_iter().map(|(s, t)| (s, t.was.len(), t.path)).collect(),
     })
 }
 
 impl Looks {
     /// Whether `shadow` was looked at: it is left in `COPY_DEST`.
     pub(super) fn hold(&self, shadow: &Shadow) -> bool {
-        self.of.iter().any(|(s, _)| s.id() == shadow.id())
+        self.of.iter().any(|(s, ..)| s.id() == shadow.id())
     }
 
     /// The submission has run: what it found is counted.
@@ -221,9 +300,9 @@ impl Looks {
         // SAFETY: the mapping holds an answer for each; the card has run.
         let answers = unsafe { std::slice::from_raw_parts(self.found.1 as *const [u32; 4], self.of.len()) };
         let mut stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
-        for ((shadow, bytes), &[words, at, card, cpu]) in self.of.iter().zip(answers) {
+        for ((shadow, bytes, path), &[words, at, card, cpu]) in self.of.iter().zip(answers) {
             let (start, len) = shadow.span();
-            let e = stale.entry((start, len)).or_default();
+            let e = stale.entry((start, len, *path)).or_default();
             e.looked += 1;
             e.bytes += *bytes as u64;
             if words > 0 {
@@ -239,7 +318,7 @@ impl Looks {
 }
 
 /// Once a second: what was found since.
-fn line(stale: &mut BTreeMap<(u64, u64), Stale>) {
+fn line(stale: &mut BTreeMap<(u64, u64, &'static str), Stale>) {
     static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let said = SAID.load(Ordering::Relaxed);
@@ -247,6 +326,14 @@ fn line(stale: &mut BTreeMap<(u64, u64), Stale>) {
         return;
     }
     let all = std::mem::take(stale);
+    let skipped = SKIPPED.swap(0, Ordering::Relaxed);
+    if skipped > 0 {
+        tracing::info!(
+            frames = skipped,
+            cap_mb = frame_cap() >> 20,
+            "up-copy check: frames whose noted bytes passed the cap were looked at only in part (VICTORY_UPCOPY_CHECK_FRAME_MB)"
+        );
+    }
     let sum = |f: fn(&Stale) -> u64| all.values().map(f).sum::<u64>();
     tracing::info!(
         frame = crate::frame::current(),
@@ -257,11 +344,20 @@ fn line(stale: &mut BTreeMap<(u64, u64), Stale>) {
         sum(|s| s.sends),
         sum(|s| s.words),
     );
+    // By the way they were taken: which way of a refresh sends older values.
+    let mut by_path: BTreeMap<&'static str, (u64, u64)> = BTreeMap::new();
+    for ((.., path), s) in &all {
+        let e = by_path.entry(*path).or_default();
+        e.0 += s.sends;
+        e.1 += s.words;
+    }
+    let by_path: Vec<String> = by_path.into_iter().map(|(path, (sends, words))| format!("{path}: {sends} pieces, {words} words")).collect();
+    tracing::info!("up-copy check, older values by the way a refresh took them: {}", by_path.join("; "));
     let mut worst: Vec<_> = all.into_iter().filter(|(_, s)| s.words > 0).collect();
     worst.sort_by_key(|(_, s)| std::cmp::Reverse(s.words));
-    for ((start, len), s) in worst.into_iter().take(12) {
+    for ((start, len, path), s) in worst.into_iter().take(12) {
         tracing::warn!(
-            "up-copy check: older values sent up to {start:#x}+{len:#x}: {} words in {} pieces: {}",
+            "up-copy check: older values sent up to {start:#x}+{len:#x} by {path}: {} words in {} pieces: {}",
             s.words,
             s.sends,
             s.some.join(", ")
@@ -488,8 +584,9 @@ fn look_for_stale() {
     }
 }
 
-/// Sends `list` (recorded by `f`) and waits for it.
-fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
+/// Sends `list` (recorded by `f`) and waits for it. Also the tiled windows
+/// probe's (`crate::tilepool`).
+pub(crate) fn run(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
     let (allocator, list) = host.make_prelude()?;
     // SAFETY: objects of our own, waited for before they go.
     unsafe {
@@ -661,7 +758,7 @@ mod tests {
     fn notes_are_cut_to_whole_words() {
         // Bytes 5..18 of a copy: the words at 8 and 12.
         let (was, new): (Vec<u8>, Vec<u8>) = ((5..18).collect(), (105..118).collect());
-        note(u64::MAX, 5, &was, &new);
+        note(u64::MAX, 5, &was, &new, "a test");
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).remove(&u64::MAX).expect("noted");
         let [t] = &noted[..] else { panic!("one piece") };
         assert_eq!((t.at, &t.was[..], &t.new[..]), (8, &was[3..11], &new[3..11]));
@@ -829,7 +926,8 @@ mod tests {
         settle_now(WHY_SYNC);
         let undone = card(host, &shadow)[(5 << 16) + 512] == 0;
         let stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
-        let found = stale.get(&shadow.span()).map_or(0, |s| s.words);
+        let span = shadow.span();
+        let found: u64 = stale.iter().filter(|((a, b, _), _)| (*a, *b) == span).map(|(_, s)| s.words).sum();
         eprintln!("undone on the card: {undone}; the check found {found} words");
         assert_eq!((undone, found), (true, 16));
     }
@@ -934,7 +1032,8 @@ mod tests {
         }
         eprintln!("read another submission's value (round, submission, whose + 1): {wrong:?}");
         let stale = STALE.lock().unwrap_or_else(|e| e.into_inner());
-        let found = stale.get(&shadow.span()).map_or(0, |s| s.words);
+        let span = shadow.span();
+        let found: u64 = stale.iter().filter(|((a, b, _), _)| (*a, *b) == span).map(|(_, s)| s.words).sum();
         eprintln!("the check at sends found {found} words");
         assert!(wrong.is_empty());
         assert_eq!(found, 0);

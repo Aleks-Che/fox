@@ -1,7 +1,7 @@
-# Starts the title with the settings this fork is played with (README.md, "How to run it").
-#   scripts\play.ps1 -Exe <path of your own copy's executable>
+# Starts the program with the settings this fork is played with (README.md, "How to run it").
+#   scripts\play.ps1 -Exe <path of the program's executable>
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
-# -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
+# -RayTracing   the program's own ray-traced indirect light: lit interiors, about a third slower
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.

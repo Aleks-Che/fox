@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
-#[path = "native_1440p.rs"]
-mod native_1440p;
+#[path = "run/display.rs"]
+mod display;
 
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
@@ -40,13 +40,13 @@ fn check_cpu_features() -> Result<()> {
 
 /// The executable a run was pointed at: the file itself, or, given a folder, the one
 /// executable in it (of several, the one whose name begins with `game`).
-/// What to tell when the executable is not the retail build that the 1440p
-/// and DLSS patches know: often it is that build, changed in place by
-/// another tool (an FPS unlock changed 6 bytes and kept the stock file as
-/// `.exe.bak`: issue #6 of the public repository). A file beside it whose
-/// name begins as the executable's, of the same size, that hashes to the
-/// retail build is named.
-fn changed_copy(exe: &Path) -> String {
+/// What to tell when a patch group's stock bytes are not in the executable:
+/// often it is the profile's executable, changed in place by another tool
+/// (an FPS unlock changed 6 bytes and kept the stock file as `.exe.bak`:
+/// issue #6 of the public repository). A file beside it whose name begins as
+/// the executable's, of the same size, that hashes to `image` (the profile's
+/// executable, hex) is named.
+fn changed_copy(exe: &Path, image: &str) -> String {
     let len = std::fs::metadata(exe).map_or(0, |m| m.len());
     let stem = exe.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
     let stock = exe
@@ -61,7 +61,7 @@ fn changed_copy(exe: &Path) -> String {
                 && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().starts_with(&stem))
                 && std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() == len)
         })
-        .find(|p| std::fs::read(p).is_ok_and(|bytes| blake3::hash(&bytes).to_hex().as_str() == native_1440p::RETAIL_BUILD));
+        .find(|p| std::fs::read(p).is_ok_and(|bytes| blake3::hash(&bytes).to_hex().as_str() == image));
     match stock {
         Some(stock) => format!(
             "{} is not the unchanged retail executable: it was changed in place (for example by an FPS patch). The unchanged one is {}: copy it back over the changed one, or choose the 1080p class or DLSS off. (For more than 30 fps use the launcher's frame-rate setting.)",
@@ -69,13 +69,13 @@ fn changed_copy(exe: &Path) -> String {
             stock.display()
         ),
         None => format!(
-            "{} is not the unchanged retail executable of version 1.0.2.1 (another build, or changed in place, for example by an FPS patch). 1440p output and DLSS need the unchanged file: restore it, or choose the 1080p class or DLSS off.",
+            "{} is not the unchanged retail executable of the supported version (another build, or changed in place, for example by an FPS patch). 1440p output and DLSS need the unchanged file: restore it, or choose the 1080p class or DLSS off.",
             exe.display()
         ),
     }
 }
 
-fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
+pub(crate) fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
     if !given.is_dir() {
         anyhow::ensure!(given.exists(), "{} does not exist: give the title's executable, or the folder it is in", given.display());
         return Ok(given.to_path_buf());
@@ -119,25 +119,43 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    // The title profile for this executable (or the one in the folder given),
+    // if one is there (docs/title-profile-format.md): read before anything
+    // asks it.
+    crate::title_profile::load(exe);
+    // The BCPack format's tables, from the profile or the player's file
+    // (none: said at the first packed texture, which then fails).
+    victory_hle::modules::dstorage::give_bcpack_tables(crate::title_profile::bcpack_tables());
+    // `VICTORY_DPI_AWARE=1`: before any window or monitor is asked about.
+    victory_hle::modules::lifecycle::dpi_aware();
     let cfg = victory_core::Config::load()?;
     // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
     // only if it offers one of them does the title render through its
-    // FidelityFX path, which DLSS takes over (`native_1440p::prepare_upscaler`).
+    // FidelityFX path, which DLSS takes over (the title profile's
+    // `upscaler_path` group).
     let asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
     let available = victory_hle::streamline::init(&asked);
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison, and on Series X what that path alone looks like.
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
-    let upscaler = (available.dlss || available.framegen || fsr_path).then_some(asked.mode);
+    let upscaler = (available.dlss || available.framegen || available.fsr_upscale || fsr_path).then_some(asked.mode);
     if fsr_path && !asked.any() {
         println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", asked.mode.name());
     }
     if asked.any() {
         println!(
-            "upscaling      DLSS {}, frame generation {}{}",
-            if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
+            "upscaling      {}, frame generation {}{}",
+            if available.dlss {
+                "DLSS on"
+            } else if available.fsr_upscale {
+                "AMD FSR in DLSS's place"
+            } else if asked.dlss {
+                "DLSS asked, not available"
+            } else {
+                "DLSS off"
+            },
             if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" },
             upscaler.map(|m| format!(", scene at the {} scale ({})", m.name(), m.scale())).unwrap_or_default()
         );
@@ -149,55 +167,143 @@ pub fn run(
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
-    match victory_game::identify(&hash) {
-        Some(build) => println!("build          {} ({hash})", build.label),
-        None => println!("build          unknown ({hash})"),
+    match victory_profile::get() {
+        Some(p) if p.image() == prepared.original_hash.as_bytes() => println!("build          the title profile's ({hash})"),
+        _ => println!("build          {hash}"),
     }
 
-    // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
+    // A 1440p-tall output instead of the program's own (the title profile's
+    // `native_output` and `scene_scale` groups, `run/display.rs`): 2560x1440
+    // (`VICTORY_NATIVE_1440P=1`, or `VICTORY_RENDER_1080P=1` for a 1920x1080
+    // scene scaled to 1440p) or 3440x1440 (`VICTORY_NATIVE_ULTRAWIDE=1`); and
+    // the upscaler route (`upscaler_path`). Each needs a title profile with
+    // its group: without one, the program's own output, said once. The
     // patched image goes to a folder of its own, beside the stock one.
+    let profile = victory_profile::get();
+    // A choice applies only with all its groups there: a native output its
+    // output and its scene's scale, the upscaler route its path and the
+    // scene's scale. All of a choice's groups are checked before any is
+    // written (`patch_groups::plan_prepared`).
+    let with_groups = |groups: &[&str]| profile.filter(|p| groups.iter().all(|g| p.has_group(g)));
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
-    let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
-    let images = if native_1440p {
+    let ultrawide = std::env::var("VICTORY_NATIVE_ULTRAWIDE").as_deref() == Ok("1");
+    // Another output size the console profile's budget holds (16:10 1920x1200).
+    let named = std::env::var("VICTORY_NATIVE_OUTPUT").ok().and_then(|v| display::named_output(&v)).filter(|_| !ultrawide);
+    let native_asked = render_1080p
+        || ultrawide
+        || named.is_some()
+        || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    let native = native_asked && with_groups(&["native_output", "scene_scale"]).is_some();
+    if native_asked && !native {
+        println!("display        a 1440p-tall output needs a title profile with it (docs/title-profile-format.md): the program's own output");
+    }
+    // A group whose stock bytes are not there: often the executable was
+    // changed in place (`changed_copy`).
+    let refused = |e: victory_profile::Refused| {
+        let e = anyhow::anyhow!("{e}");
+        match profile {
+            Some(p) => e.context(changed_copy(exe, &victory_profile::hex_of(p.image()))),
+            _ => e,
+        }
+    };
+    let upscaler_values = |mode: victory_hle::streamline::Mode| {
+        victory_profile::Values::default().u8("upscaler_mode", mode.ffx_mode()).f32("upscaler_scale", mode.scale())
+    };
+    let scale_values = |scale: f32| victory_profile::Values::default().f32("scene_scale", scale);
+    let upscaler_route = with_groups(&["upscaler_path", "scene_scale"]);
+    let no_route = "the upscaler route needs a title profile with it (docs/title-profile-format.md)";
+    let images = if let (true, Some(p)) = (native, profile) {
         anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
-        if upscaler.is_some() && render_1080p {
+        let (width, height) = match named {
+            Some(size) => size,
+            None if ultrawide => (display::ULTRAWIDE_WIDTH, display::HEIGHT),
+            None => (display::WIDTH, display::HEIGHT),
+        };
+        let wide_or_named = ultrawide || named.is_some();
+        if upscaler.is_some() && render_1080p && !wide_or_named {
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
-            .map_err(|e| if victory_game::identify(&hash).is_some() { e } else { e.context(changed_copy(exe)) })?;
-        // SAFETY: nothing else runs yet; the title and the display mode list
-        // read these later.
-        unsafe {
-            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{}x{}", native_1440p::WIDTH, native_1440p::HEIGHT));
-            std::env::set_var("VICTORY_NATIVE_1440P", "1");
-        }
-        match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
-            Some((mode, Ok(()))) => {
-                let [rw, rh] = mode.render_size([native_1440p::WIDTH, native_1440p::HEIGHT]);
-                println!(
-                    "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
-                    native_1440p::WIDTH,
-                    native_1440p::HEIGHT,
-                    mode.name()
-                );
-                cfg.cache_subdir(&format!("images/native-1440p-upscaler-{}-sdr", mode.name()))?
+        let (w, h, render_scale) = display::scene_for(width, height, render_1080p && upscaler.is_none() && !wide_or_named);
+        let output = victory_profile::Values::default()
+            .u32("output_width", width)
+            .u32("output_height", height)
+            .u32("scanout_bytes", display::scanout_bytes(width, height)?);
+        // With the upscaler route, all three groups at the mode's scale; if
+        // that cannot be, the output alone at its scene's scale.
+        let with_route = upscaler.map(|mode| {
+            let (up, scale) = (upscaler_values(mode), scale_values(mode.scale()));
+            let planned = match upscaler_route {
+                Some(_) => victory_loader::patch_groups::plan_prepared(p, &[("native_output", &output), ("upscaler_path", &up), ("scene_scale", &scale)], &prepared)
+                    .map_err(|e| e.to_string()),
+                None => Err(no_route.to_string()),
+            };
+            (mode, planned)
+        });
+        // (`None`: nothing of the native output could be written; the
+        // program's own output, said once.)
+        let images = match with_route {
+            Some((mode, Ok(runs))) => {
+                victory_loader::patch_groups::write_prepared(&runs, &mut prepared);
+                let [rw, rh] = mode.render_size([width, height]);
+                println!("display        {width}x{height} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})", mode.name());
+                let profile = match named {
+                    Some((nw, nh)) => format!("{nw}x{nh}"),
+                    None if ultrawide => "ultrawide".to_string(),
+                    None => "1440p".to_string(),
+                };
+                Some(cfg.cache_subdir(&format!("images/native-{profile}-upscaler-{}-sdr", mode.name()))?)
             }
             other => {
                 if let Some((_, Err(e))) = other {
-                    println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
+                    println!("upscaling      the title's FidelityFX path was not patched in: {e}");
                 }
-                println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::WIDTH, native_1440p::HEIGHT);
-                cfg.cache_subdir(if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" })?
+                let scale = scale_values(render_scale);
+                match victory_loader::patch_groups::apply_prepared(p, &[("native_output", &output), ("scene_scale", &scale)], &mut prepared) {
+                    Ok(_) => {
+                        println!("display        {width}x{height} SDR, scene {w}x{h}");
+                        let sub = match named {
+                            Some((nw, nh)) => format!("images/native-{nw}x{nh}-sdr"),
+                            None if ultrawide => "images/native-ultrawide-sdr".to_string(),
+                            None if render_1080p => "images/1080p-to-1440p-sdr".to_string(),
+                            None => "images/native-1440p-sdr".to_string(),
+                        };
+                        Some(cfg.cache_subdir(&sub)?)
+                    }
+                    Err(e) => {
+                        println!("display        the 1440p-tall output was not patched in, the program's own output instead: {:#}", refused(e));
+                        None
+                    }
+                }
             }
+        };
+        match images {
+            Some(images) => {
+                // SAFETY: nothing else runs yet; the title and the display
+                // mode list read these later.
+                unsafe {
+                    std::env::set_var("VICTORY_DISPLAY_MODE", format!("{width}x{height}"));
+                    std::env::set_var("VICTORY_OUTPUT_SIZE", format!("{width}x{height}"));
+                    std::env::set_var("VICTORY_NATIVE_1440P", "1");
+                }
+                images
+            }
+            None => cfg.cache_subdir("images")?,
         }
     } else if let Some(mode) = upscaler {
-        match native_1440p::prepare_upscaler(&mut prepared, mode) {
+        let (up, scale) = (upscaler_values(mode), scale_values(mode.scale()));
+        let applied = match upscaler_route {
+            Some(p) => victory_loader::patch_groups::apply_prepared(p, &[("upscaler_path", &up), ("scene_scale", &scale)], &mut prepared)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            None => Err(no_route.to_string()),
+        };
+        match applied {
             Ok(()) => {
                 println!("display        the title's output, scene at {} of it through its FidelityFX path ({})", mode.scale(), mode.name());
                 cfg.cache_subdir(&format!("images/upscaler-{}", mode.name()))?
             }
             Err(e) => {
-                println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
+                println!("upscaling      the title's FidelityFX path was not patched in: {e}");
                 cfg.cache_subdir("images")?
             }
         }
@@ -227,9 +333,12 @@ pub fn run(
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    // A missing manifest leaves id 0 and no storage quota. By the folder's own spelling of its
+    // name (`MicrosoftGame.Config` in a package): a share that opens by exact name refused this
+    // one, and the start went on as title 0 with no quota (`victory_loader::file_in`).
+    let manifest = victory_loader::file_in(title_dir, "MicrosoftGame.config")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(
@@ -251,7 +360,8 @@ pub fn run(
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
-        victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
+        let path = victory_loader::file_in(title_dir, name).unwrap_or_else(|| title_dir.join(name));
+        victory_hle::runtime::set_image_path(dll.base(), &path);
     }
     let imported: Vec<&str> = image
         .info()
@@ -271,8 +381,8 @@ pub fn run(
         );
         println!("missing dlls   {message}");
         // None of their imports can be bound, so the title stops at its first
-        // call into one (the game, build 1.0.2.1, at +0x2237178 during
-        // System Init, #930) with nothing saying why. Stubs only if asked for.
+        // call into one, early in its start (#930), with nothing saying why.
+        // Stubs only if asked for.
         if execute && matches!(unimplemented, Unimplemented::Trap) {
             anyhow::bail!(
                 "the title's own DLLs are missing: {message} (`--unimplemented zero` runs it anyway)"
@@ -307,6 +417,9 @@ pub fn run(
     // The title's FidelityFX calls go through ours when DLSS or frame
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    // And its calls of the platform's structure-builder library go through ours for the
+    // census of hardware ray tracing (`VICTORY_HW_RT_CENSUS=1`; bound as before otherwise).
+    let interposed = victory_hle::modules::xboxbvh::Interpose { inner: &interposed };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;
@@ -314,26 +427,30 @@ pub fn run(
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
-    // clock ticks at that interval (victory-gpu), and the title is given
-    // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
-    // overrides it; `off` leaves the title alone).
+    // clock ticks at that interval (victory-gpu), and with a title profile
+    // that has a `frame_rate` group the title is given the matching rate
+    // (VICTORY_TITLE_FPS overrides it; `off` leaves the title alone).
     #[cfg(windows)]
     if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {
-        use victory_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
+        use victory_loader::frame_rate::{sim_rate, title_interval_us, title_rate};
         let asked = std::env::var("VICTORY_TITLE_FPS").ok();
-        match title_rate(ms, asked.as_deref()) {
-            Some(rate) => {
+        match (title_rate(ms, asked.as_deref()), victory_profile::get().filter(|p| p.has_group("frame_rate"))) {
+            (Some(rate), Some(p)) => {
                 let size = image.info().size_of_image as usize;
+                let values = victory_profile::Values::default().u32("rate", rate).u32("sim_rate", sim_rate(rate));
                 // SAFETY: the image stays mapped and nothing of it has run yet.
-                let done = unsafe { apply(image.base(), size, rate, &SITES) };
-                let patched = done.iter().filter(|d| **d == Patched::Done).count();
-                println!(
-                    "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
-                    SITES.len(),
-                    title_interval_us(rate, false)
-                );
+                match unsafe { victory_loader::patch_groups::apply_mapped(p, "frame_rate", &values, image.base(), size) } {
+                    Ok(written) => println!(
+                        "frame rate: our clock {ms} ms; the title's rate {rate} ({written} bytes of the profile's frame_rate group written; it asks for {} us at 60 Hz)",
+                        title_interval_us(rate, false)
+                    ),
+                    Err(e) => println!("frame rate: our clock {ms} ms; the title's own rate left as it is ({e})"),
+                }
             }
-            None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
+            (Some(_), None) => println!(
+                "frame rate: our clock {ms} ms; the title's own rate left as it is (giving it another needs a title profile with it: docs/title-profile-format.md)"
+            ),
+            (None, _) => println!("frame rate: our clock {ms} ms; the title's own rate left as it is"),
         }
     }
     if !execute {
@@ -425,16 +542,23 @@ fn watch(base: usize, size: usize) {
 }
 
 /// Debugging aid: `VICTORY_TIMER_LOG=1` logs the title's timers once a
-/// second (`victory_loader::frame_rate`): its frame time and limiter flag,
-/// and each timer's two times, step in seconds and in milliseconds. Whether
-/// game time keeps to the wall clock at any frame rate is read from these.
+/// second, at the title profile's places (`frame_time_us`, `limiter_on`,
+/// `timer.0` to `timer.N`; none without a profile): the frame time and
+/// limiter flag, and each timer's two times, step in seconds and in
+/// milliseconds. Whether game time keeps to the wall clock at any frame rate
+/// is read from these.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn timers(base: usize, size: usize) {
-    use victory_loader::frame_rate::{FRAME_US, LIMITER_ON, TIMERS};
     if std::env::var("VICTORY_TIMER_LOG").ok().as_deref() != Some("1") {
         return;
     }
-    if TIMERS.iter().chain([&FRAME_US, &LIMITER_ON]).any(|&rva| rva + 0x14 > size) {
+    let place = |name: &str| victory_profile::get().and_then(|p| p.place(name)).map(|at| at as usize);
+    let (Some(frame_us), Some(limiter_on)) = (place("frame_time_us"), place("limiter_on")) else {
+        eprintln!("VIctory: VICTORY_TIMER_LOG needs a title profile with the timers' places: off");
+        return;
+    };
+    let timers: Vec<usize> = (0..).map_while(|i| place(&format!("timer.{i}"))).collect();
+    if timers.iter().chain([&frame_us, &limiter_on]).any(|&rva| rva + 0x14 > size) {
         return;
     }
     std::thread::spawn(move || {
@@ -445,7 +569,7 @@ fn timers(base: usize, size: usize) {
         };
         loop {
             std::thread::sleep(std::time::Duration::from_secs(1));
-            let timers: Vec<String> = TIMERS
+            let lines: Vec<String> = timers
                 .iter()
                 .map(|&t| {
                     let step = f32::from_bits(u32_at(t + 0xc));
@@ -455,17 +579,18 @@ fn timers(base: usize, size: usize) {
             eprintln!(
                 "VIctory: the title's timers at {} ms: frame_us {} limiter {} frames {}; timers (time ms, frames, step s, step ms): {}",
                 start.elapsed().as_millis(),
-                u32_at(FRAME_US),
-                u32_at(LIMITER_ON) & 0xff,
+                u32_at(frame_us),
+                u32_at(limiter_on) & 0xff,
                 victory_hle::frames_begun(),
-                timers.join(" | ")
+                lines.join(" | ")
             );
         }
     });
 }
 
 /// Debugging aid (every build): `VICTORY_SETTINGS_DUMP=<file>` appends the title's
-/// graphics settings object (`victory_loader::frame_rate::settings_snapshot`)
+/// graphics settings object (`victory_loader::frame_rate::settings_snapshot`,
+/// at the title profile's `settings.*` places; off without them)
 /// to the file each time it changes, checked every 2 s, with the console
 /// profile in the header. Runs on the Series S and the Series X profile
 /// side by side show which of its fields are the quality the title picks
@@ -480,7 +605,7 @@ fn timers(base: usize, size: usize) {
 /// makes it do so. With either variable alone the other part is left out.
 #[cfg(windows)]
 fn settings_dump(base: usize, size: usize) {
-    use victory_loader::frame_rate::{SETTINGS_BYTES, settings_snapshot, settings_text};
+    use victory_loader::frame_rate::{SETTINGS_BYTES, SettingsPlace, settings_snapshot, settings_text};
     let file = std::env::var("VICTORY_SETTINGS_DUMP").ok();
     let hex = |s: &str| u64::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
     let sets: Vec<(usize, u32)> = std::env::var("VICTORY_SETTINGS_SET")
@@ -493,6 +618,14 @@ fn settings_dump(base: usize, size: usize) {
     if file.is_none() && sets.is_empty() {
         return;
     }
+    let place = |name: &str| victory_profile::get().and_then(|p| p.place(name)).map(|v| v as usize);
+    let (Some(root), Some(slot), Some(method), Some(offset)) =
+        (place("settings.root"), place("settings.slot"), place("settings.method"), place("settings.offset"))
+    else {
+        eprintln!("VIctory: VICTORY_SETTINGS_DUMP and VICTORY_SETTINGS_SET need a title profile with the settings' places: off");
+        return;
+    };
+    let settings = SettingsPlace { root, slot, method, offset };
     let console = victory_hle::console::current().name();
     std::thread::spawn(move || {
         let start = std::time::Instant::now();
@@ -505,7 +638,7 @@ fn settings_dump(base: usize, size: usize) {
             let soon = !sets.is_empty() && start.elapsed().as_secs() < 60;
             std::thread::sleep(std::time::Duration::from_millis(if soon { 2 } else { 2000 }));
             // SAFETY: the title's image, mapped for the life of the process.
-            let Some((at, mut bytes)) = (unsafe { settings_snapshot(base, size) }) else {
+            let Some((at, mut bytes)) = (unsafe { settings_snapshot(base, size, settings) }) else {
                 continue;
             };
             for &(field, value) in &sets {
@@ -646,7 +779,8 @@ impl LateDlls {
                         dll.base()
                     );
                     show(name, dll.bind_imports(&resolver, self.policy)?);
-                    set_image_path(dll.base(), &self.title_dir.join(name));
+                    let path = victory_loader::file_in(&self.title_dir, name).unwrap_or_else(|| self.title_dir.join(name));
+                    set_image_path(dll.base(), &path);
                 }
                 // Visible before their `DllMain`s run, which may load more.
                 mapped.extend(new.iter().cloned());
@@ -733,13 +867,13 @@ mod absent_tests {
             "d3d12_xs.dll",
             "XboxBvhBuilder.dll",
             "MSVCP140.dll",
-            "Bink2Scarlett.dll",
+            "Middleware.dll",
             "xboxbvhbuilder.dll",
         ];
         let mapped = ["msvcp140.dll"];
         assert_eq!(
             absent_title_dlls(&imported, &mapped, &wanted),
-            ["XboxBvhBuilder.dll", "Bink2Scarlett.dll"]
+            ["XboxBvhBuilder.dll", "Middleware.dll"]
         );
     }
 

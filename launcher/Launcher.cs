@@ -36,14 +36,64 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Settings and start for the foxhound layer")]
 [assembly: AssemblyCompany("readmet3xt-lab")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
-[assembly: AssemblyVersion("0.8.1.0")]
-[assembly: AssemblyFileVersion("0.8.1.0")]
+[assembly: AssemblyVersion("0.8.3.3")]
+[assembly: AssemblyFileVersion("0.8.3.3")]
 
 namespace Foxhound
 {
     // The launcher reads no keys, changes no other program's window and starts no system tools: the
     // game's own window tells it of F1 and F2 (VICTORY_LAUNCHER_KEYS) and takes its display mode itself
     // (VICTORY_DISPLAY). Those things, done from outside the game, made antivirus programs flag it.
+    // Authenticode, as the layer checks AMD's and NVIDIA's DLLs before loading them: the file's
+    // signature valid (no revocation lookup), and here also its signer named.
+    static class Trust
+    {
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct FileInfo { public uint Size; public string Path; public IntPtr Handle; public IntPtr Subject; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct Data
+        {
+            public uint Size; public IntPtr Policy, Sip; public uint Ui, Revocation, Choice; public IntPtr File;
+            public uint StateAction; public IntPtr State, Url; public uint ProvFlags, UiContext; public IntPtr Settings;
+        }
+        [DllImport("wintrust.dll", CharSet = CharSet.Unicode)]
+        static extern int WinVerifyTrust(IntPtr hwnd, [MarshalAs(UnmanagedType.LPStruct)] Guid action, ref Data data);
+        static readonly Guid GenericVerifyV2 = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+        static readonly Dictionary<string, bool> seen = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
+        // Whether `path` carries a valid signature whose signer's name holds `signer` (kept per file and time).
+        public static bool SignedBy(string path, string signer)
+        {
+            string key;
+            try { key = path + "|" + File.GetLastWriteTimeUtc(path).Ticks; }
+            catch (IOException) { return false; }
+            catch (UnauthorizedAccessException) { return false; }
+            bool ok;
+            if (seen.TryGetValue(key, out ok)) return ok;
+            FileInfo file = new FileInfo { Size = (uint)Marshal.SizeOf(typeof(FileInfo)), Path = path };
+            IntPtr filePtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(FileInfo)));
+            try
+            {
+                Marshal.StructureToPtr(file, filePtr, false);
+                // WTD_UI_NONE, WTD_REVOKE_NONE, WTD_CHOICE_FILE, WTD_STATEACTION_VERIFY then CLOSE,
+                // WTD_REVOCATION_CHECK_NONE | WTD_CACHE_ONLY_URL_RETRIEVAL.
+                Data data = new Data { Size = (uint)Marshal.SizeOf(typeof(Data)), Ui = 2, Revocation = 0, Choice = 1, File = filePtr, StateAction = 1, ProvFlags = 0x10 | 0x1000 };
+                ok = WinVerifyTrust(IntPtr.Zero, GenericVerifyV2, ref data) == 0;
+                data.StateAction = 2;
+                WinVerifyTrust(IntPtr.Zero, GenericVerifyV2, ref data);
+                Marshal.DestroyStructure(filePtr, typeof(FileInfo));
+            }
+            finally { Marshal.FreeHGlobal(filePtr); }
+            if (ok)
+            {
+                try { ok = System.Security.Cryptography.X509Certificates.X509Certificate.CreateFromSignedFile(path).Subject.IndexOf(signer, StringComparison.OrdinalIgnoreCase) >= 0; }
+                catch (System.Security.Cryptography.CryptographicException) { ok = false; }
+            }
+            seen[key] = ok;
+            return ok;
+        }
+    }
+
     static class Native
     {
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -170,6 +220,67 @@ namespace Foxhound
     // commit limit). While the game runs the test PC commits about 48 GB in all (31 GB of RAM, the rest
     // in its page file); past the limit allocations fail and the title stops ("Failed to allocate ...").
     // A page file whose size Windows manages grows as needed: no warning then.
+    // Windows 10's own Direct3D 12 refuses the root signatures every translated shader uses (descriptor
+    // heaps indexed directly); victory.exe then loads Microsoft's newer runtime (the D3D12 Agility SDK)
+    // from a D3D12 folder beside it (apps\victory\src\agility.rs). `victory get-d3d12` fetches it.
+    static class D3d12Check
+    {
+        static bool Windows10()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+                {
+                    int build;
+                    return k != null && int.TryParse(Convert.ToString(k.GetValue("CurrentBuildNumber", "")), out build) && build < 22000;
+                }
+            }
+            catch (Exception) { return false; }
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetModuleHandleW(string name);
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi)] static extern IntPtr GetProcAddress(IntPtr module, string name);
+
+        // Under Wine or Proton (its ntdll exports wine_get_version, as xmem.rs asks). Proton
+        // says it is Windows 10, but its Direct3D 12 (vkd3d-proton) takes the root signatures
+        // and reads no D3D12 folder, and the fetch needs Windows PowerShell and Microsoft's
+        // signature check, which Wine has not: asking for it only stopped the start (#79).
+        static bool Wine()
+        {
+            try
+            {
+                IntPtr ntdll = GetModuleHandleW("ntdll.dll");
+                if (ntdll != IntPtr.Zero && GetProcAddress(ntdll, "wine_get_version") != IntPtr.Zero) return true;
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Wine")) { return k != null; }
+            }
+            catch (Exception) { return false; }
+        }
+
+        // True on Windows 10 (not Wine) while D3D12\D3D12Core.dll is not beside victory.exe.
+        // VICTORY_D3D12_CHECK=0 skips the question (victory.exe then starts with Windows' own).
+        public static bool Missing(string here)
+        {
+            if (Environment.GetEnvironmentVariable("VICTORY_D3D12_CHECK") == "0") return false;
+            return Windows10() && !Wine() && !File.Exists(Path.Combine(Path.Combine(here, "D3D12"), "D3D12Core.dll"));
+        }
+
+        // The launcher started on its own, away from its folder (opened from inside the zip,
+        // which Windows unpacks one file at a time into a temporary folder): victory.exe is
+        // not beside it, and neither is the D3D12 folder (#79, "victory.exe from the same
+        // folder works").
+        public static string Away(string here)
+        {
+            if (File.Exists(Path.Combine(here, "victory.exe"))) return null;
+            return "victory.exe is not beside Foxhound.exe (" + here + ").\n\n" +
+                "Unpack the whole release zip into one folder first, then start Foxhound.exe from there (not from inside the zip).";
+        }
+
+        public const string Question =
+            "This is Windows 10. Its own Direct3D 12 refuses the root signatures the game's translated shaders need, and the game would stop at the start.\n\n" +
+            "Microsoft's newer runtime (the D3D12 Agility SDK, D3D12Core.dll) takes them. Download it now from nuget.org (about 20 MB, once)?\n\n" +
+            "It goes into the D3D12 folder beside victory.exe and is kept only when Microsoft signed it. It is Microsoft's, under Microsoft's licence (saved beside it).";
+    }
+
     static class MemoryCheck
     {
         [StructLayout(LayoutKind.Sequential)]
@@ -319,7 +430,7 @@ namespace Foxhound
         public string Name = "";
         public double Gb;   // 0: not found
         public bool Nvidia { get { return Name.IndexOf("NVIDIA", StringComparison.OrdinalIgnoreCase) >= 0; } }
-        // DLSS Multi Frame Generation (3x, 4x): GeForce RTX 50 cards.
+        // DLSS Multi Frame Generation (3x to 6x): GeForce RTX 50 cards.
         public bool Rtx50 { get { return Nvidia && System.Text.RegularExpressions.Regex.IsMatch(Name, @"RTX\s*50\d\d"); } }
         public bool Amd { get { return Name.IndexOf("AMD", StringComparison.OrdinalIgnoreCase) >= 0 || Name.IndexOf("Radeon", StringComparison.OrdinalIgnoreCase) >= 0; } }
 
@@ -412,28 +523,43 @@ namespace Foxhound
 
     static class Settings
     {
+        // Hardware ray tracing: the "Ray tracing" row's third choice, hidden (and not passed on) until its release.
+        // (static readonly, not const: a const false here makes the compiler warn of unreachable choices.)
+        public static readonly bool HwRtShown = false;
+
         public static Opt[] Options(Card card)
         {
             string cardText = card.Gb > 0 ? string.Format("{0}, {1:0.#} GB", card.Name, card.Gb) : "not found";
             return new Opt[] {
                 new Opt("resolution", "Resolution", false, "1440",
-                    new string[] { "1080", "1440", "4k" },
-                    new string[] { "1080p class: Series S profile (lightest)", "1440p: Series X profile (tested)", "4K: Series X profile" },
-                    "The console profile the title is told it runs on, and its output size. Series S: the title's own low-resolution scene (1080p output), the lightest on the card's memory; for cards under 12 GB, with DLSS and Frame Generation as on Series X. 1440p on the Series X profile is the tested choice. 4K is the profile's stock output (scene 1440p unless DLSS sets it)."),
-                new Opt("dlss", "DLSS", false, "quality",
-                    new string[] { "off", "dlaa", "quality", "balanced", "performance" },
-                    new string[] { "Off (the title's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)" },
-                    "NVIDIA RTX cards, both profiles (on Series S it takes the place of the title's own upscaling to 1080p). Needs the folder of NVIDIA's Streamline SDK (set above; NVIDIA's licence does not let it be shipped here). A smaller scene is less work for the card; where the processor is the limit it changes nothing."),
+                    new string[] { "1080", "1440", "3440", "4k" },
+                    new string[] { "1080p class: Series S profile (lightest)", "1440p: Series X profile (tested)", "3440x1440 ultrawide: Series X profile (one display)", "4K: Series X profile" },
+                    "The console profile the program is told it runs on, and its output size. Series S: the program's own low-resolution scene (1080p output), the lightest on the card's memory; for cards under 12 GB, with DLSS and Frame Generation as on Series X. 1440p on the Series X profile is the tested choice. 3440x1440 ultrawide is the same Series X profile at a wider output, run on one 3440x1440 display with DLSS on. 4K is the profile's stock output (scene 1440p unless DLSS sets it)."),
+                new Opt("dlss", "DLSS", false, "balanced",
+                    new string[] { "off", "dlaa", "quality", "balanced", "performance", "ultraperformance" },
+                    new string[] { "Off (the program's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)", "Ultra Performance (scene at 33%)" },
+                    "NVIDIA RTX cards, both profiles (on Series S it takes the place of the program's own upscaling to 1080p). Needs the folder of NVIDIA's Streamline SDK (set above; NVIDIA's licence does not let it be shipped here). A smaller scene is less work for the card; where the processor is the limit it changes nothing."),
+                new Opt("fsr", "FSR upscaling", false, "off",
+                    new string[] { "off", "auto", "3" },
+                    new string[] { "Off", "FSR (FSR 4 where the driver offers it, else FSR 3.1)", "FSR 3.1" },
+                    "AMD FSR upscales the program's scene on the PC, on any card and both profiles, in the place of the program's own (which on the Series X profile upscales nothing). Used only when DLSS is off. FSR 4 runs only where AMD's driver offers it (Radeon RX 9000 with a current driver); elsewhere FSR 3.1 runs and the log says which. Needs AMD's FidelityFX upscaler DLL (amd_fidelityfx_upscaler_dx12.dll from AMD's FidelityFX SDK) in the fidelityfx folder beside victory.exe; it is not shipped here. With it, AMD FSR 3 frame generation also works on the Series X profile."),
                 new Opt("framegen", "Frame Generation", false, "0",
-                    card.Rtx50 ? new string[] { "0", "1", "3", "4" } : new string[] { "0", "1" },
+                    card.Rtx50 ? new string[] { "0", "1", "3", "4", "5", "6", "fsr", "lossless" } : new string[] { "0", "1", "fsr", "lossless" },
                     card.Rtx50
-                        ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation, untested)", "4x (Multi Frame Generation, untested)" }
-                        : new string[] { "Off", "On (RTX 40 or later, needs DLSS)" },
-                    "DLSS Frame Generation: frames between the title's are made by the card (smoother, not more responsive; best from 30 fps up). Needs DLSS on and hardware-accelerated GPU scheduling in Windows. 3x and 4x (RTX 50 only) are DLSS Multi Frame Generation, not tested here. Experimental: reports of the title stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
+                        ? new string[] { "Off", "2x (needs DLSS)", "3x (Multi Frame Generation, untested)", "4x (Multi Frame Generation, untested)", "5x (Multi Frame Generation, untested)", "6x (Multi Frame Generation, untested)", "AMD FSR 3, 2x", "Lossless Scaling (start it yourself)" }
+                        : new string[] { "Off", "On (RTX 40 or later, needs DLSS)", "AMD FSR, 2x (needs DLSS or FSR upscaling)", "Lossless Scaling (start it yourself)" },
+                    "DLSS Frame Generation: frames between the program's are made by the card (smoother, not more responsive; best from a steady 30 fps up). Needs DLSS on, hardware-accelerated GPU scheduling in Windows, and full screen (in a window it shows no extra frames). 3x to 6x (RTX 50 only) are DLSS Multi Frame Generation, not tested here; the game asks for no more than the card and driver report, so a choice above that gives what they offer. " +
+                    "AMD FSR frame generation (FSR 4 where AMD's driver offers it, on Radeon RX 9000; FSR 3 elsewhere, and the log says which): frames between the program's made in the game from its depth and motion vectors, with the picture without the interface (any card; it needs DLSS or FSR upscaling on either profile, which feeds it: without one the game can stop on its own check, so it stays off and the log says why. AMD and Intel cards have no DLSS: choose FSR upscaling). Needs AMD's FidelityFX files (amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll from AMD's FidelityFX SDK, MIT licence) in a fidelityfx folder beside victory.exe. On the development PC: about 27 rendered and 54 shown a second, smoother, but with artefacts where frames differ most at this base rate (rain, hard edges, thin details); with DLSS Quality the whole PC froze after a few minutes of busy play, with Balanced not in 14 minutes. " +
+                    "Lossless Scaling: the game is set up for the Lossless Scaling app's frame generation, which you start yourself (LSFG, X2 or Adaptive, then Scale and click the game): borderless full screen, DLSS Frame Generation off, frames shown at the next refresh. It sees the finished picture, so the interface and small bright details can smear, and it shares the card with the game: on the development PC busy scenes fell to 15 rendered and 30 shown a second. This choice sets the game up as in the one session that did not freeze there (a window, DLSS Balanced, 2.5 GB of the card left to the app, our helper threads at normal priority); with DLSS Quality and full screen two sessions froze the whole PC. " +
+                    "Experimental: reports of the program stopping at its first loading with DLSS on: with the 60 fps frame rate (RTX 4090, RTX 5070 Ti), and with 30 fps on a PC whose memory for programs (RAM and page file) was nearly used up (RTX 5070, issue #9)."),
+                new Opt("fg_min", "Frame generation under 30 fps", false, "on",
+                    new string[] { "on", "30" },
+                    new string[] { "Keep it on", "Turn frame generation off while the game runs under 30 fps" },
+                    "Your choice: by default frame generation runs whenever you turn it on. With the second choice it is held off while the game's own frames come under a steady 30 a second (a generated frame between two slow ones is shown late) and comes back when 30 holds again; the log says each switch."),
                 new Opt("display", "Display", false, "fullscreen",
                     new string[] { "fullscreen", "borderless", "windowed" },
-                    new string[] { "Fullscreen (borderless, fills the monitor)", "Borderless window", "Window with a title bar (shows fps)" },
-                    "How the game's window is shown (the game sets it when it starts). Exclusive fullscreen is not available."),
+                    new string[] { "Fullscreen (black bars as needed)", "Borderless window", "Window with a title bar (shows fps)" },
+                    "How the game's window is shown (the game sets it when it starts). Fullscreen keeps the picture's aspect ratio with black bars when the monitor differs; the explicit 3440x1440 ultrawide resolution keeps its wide output. Exclusive fullscreen is not available."),
                 new Opt("vram", "VRAM limit", false, "auto",
                     new string[] { "auto", "6", "8", "10", "12", "16", "20", "24" },
                     new string[] { "Auto (what Windows gives; card: " + cardText + ")", "6 GB", "8 GB", "10 GB", "12 GB", "16 GB", "20 GB", "24 GB" },
@@ -442,14 +568,26 @@ namespace Foxhound
                     new string[] { "auto", "sharp", "ondemand" },
                     new string[] { "Auto (all detail)", "All detail loaded (sharp)", "Detail on demand (less VRAM, blurry or missing textures)" },
                     "All detail loaded: every texture level is put on the card. On demand: levels are loaded as they are needed; less memory, but on a full card textures stay blurry or missing (Series S test at 6 GB, 2026-11-28). Auto: all detail on every card."),
+                new Opt("water", "Water", false, "light",
+                    new string[] { "light", "nopatches" },
+                    new string[] { "With its light (dark patches can show)", "No dark patches (darker water, faster)" },
+                    "The water's see-through light is made tile by tile by two of the game's programs whose translation for NVIDIA cards leaves some tiles black: dark patches around people and floating objects. Leaving them out removes every patch and about 15 ms of the card's work a frame in water scenes, and the water looks darker and bluer (no teal glow). A real fix of the translation would bring the light back without the patches."),
                 new Opt("ambient", "Dark areas", false, "0.8",
                     new string[] { "0.6", "0.8", "1.0", "1.3", "1.6" },
                     new string[] { "Darker (0.6)", "As tested (0.8)", "Brighter (1.0)", "Bright (1.3)", "Brightest (1.6)" },
-                    "Ray tracing is off: an estimate stands in for the light that reaches rooms and shadows indirectly. This is the share of that estimate that is used; a higher value lifts dark rooms and shadows."),
+                    "When ray tracing is off: an estimate stands in for the light that reaches rooms and shadows indirectly. This is the share of that estimate that is used; a higher value lifts dark rooms and shadows."),
+                // One row, so software and hardware ray tracing exclude each other; "hardware" is listed only with HwRtShown.
+                new Opt("rt", "Ray tracing", false, "off",
+                    HwRtShown ? new string[] { "off", "software", "hardware" } : new string[] { "off", "software" },
+                    HwRtShown
+                        ? new string[] { "Off (an estimate lights rooms and shadows)", "Software, experimental (costs frame rate)", "Hardware, experimental (cards with ray-tracing hardware)" }
+                        : new string[] { "Off (an estimate lights rooms and shadows)", "Software, experimental (costs frame rate)" },
+                    "Experimental, off by default. Software: the program's own ray-traced light (rooms lit by what bounces in, light probes, shadows of its lights) runs as translated programs on any card, with no ray-tracing hardware used. It can cost a lot of frame rate (tens of milliseconds a frame on some cards). While it is on, the \"Dark areas\" setting has no effect (the program's own light takes its place). It also places up to 4 GB more on the card for the program's memory as its shaders read it; on a card with less room that memory stays in the PC's memory, which is slower. Changing this setting makes the shaders go through again once, so the next start takes longer. Known: moving objects can show wrong shadows or light for a moment." +
+                    (HwRtShown ? " Hardware: the program's ray-tracing structures are built by the card's own ray-tracing hardware instead (a card with DXR tier 1.1 and shader model 6.5; on another card it stays off and the log says why). It also works on 6 and 8 GB cards: the layer sizes the card memory it takes for this to each card itself, and the launcher sets no limit for it. Software and Hardware are one setting, so only one of them runs." : "")),
                 new Opt("fps", "Frame rate", false, "title",
-                    new string[] { "title", "40", "60" },
-                    new string[] { "30 fps (the title's own)", "40 fps (experimental)", "60 fps (up to 60; recommended with 30 GB RAM)" },
-                    "The rate the title is told to run at (its own setting is 30; its frame time, its limiter and its simulation step follow, so the game is not faster, only smoother). The layer needs about 26 ms a frame in gameplay on the tested PC, so 40 is near what it reaches and 60 is not reached yet; frames then come as fast as they are made. Frame Generation doubles what is shown. Experimental: with 60 fps and DLSS two runs stopped where the world first loads (\"Failed to allocate upload buffer\", issue #9); at 30 fps one PC did too, with its memory for programs (RAM and page file) nearly used up."),
+                    new string[] { "title", "40", "60", "none" },
+                    new string[] { "30 fps (the program's own)", "40 fps (experimental)", "60 fps (up to 60; uneven in busy scenes)", "No limit (experimental: as fast as frames are made)" },
+                    "The rate the program is told to run at (its own setting is 30; its frame time, its limiter and its simulation step follow, so the game is not faster, only smoother). The layer needs about 26 ms a frame in gameplay on the tested PC, so 40 is near what it reaches and 60 is not reached yet; frames then come as fast as they are made. No limit: the layer's clock does not wait at all and the program is given its own no-limit setting; useful only where frames come faster than 60, and pacing follows the scene. Frame Generation doubles what is shown. Experimental: with 60 fps and DLSS two runs stopped where the world first loads (\"Failed to allocate upload buffer\", issue #9); at 30 fps one PC did too, with its memory for programs (RAM and page file) nearly used up."),
                 new Opt("profile", "Profile", false, "1",
                     new string[] { "1", "2", "3", "4" },
                     new string[] { "Profile 1 (the saves so far)", "Profile 2", "Profile 3", "Profile 4" },
@@ -458,6 +596,14 @@ namespace Foxhound
                     new string[] { "normal", "above", "high" },
                     new string[] { "Normal", "Above normal", "High" },
                     "The priority Windows gives the game's process. Changes at once. Higher can steady frame times when other programs are busy."),
+                new Opt("pads", "PlayStation pads", false, "direct",
+                    new string[] { "direct", "windows" },
+                    new string[] { "Read directly (USB and Bluetooth)", "Only through Windows (Steam Input, DS4Windows)" },
+                    "A DualSense or DualShock 4 is read directly, by cable or Bluetooth, with no other program needed. Choose \"Only through Windows\" when Steam Input, DS4Windows or a similar program already turns the pad into an Xbox one (the pad would otherwise be read twice), or when its buttons come out wrong."),
+                new Opt("stats", "Statistics on screen", false, "off",
+                    new string[] { "off", "on" },
+                    new string[] { "Off", "On (frame rate, memory; F3 hides and shows)" },
+                    "A small box in the upper left corner of the picture: frames per second, the longest frame, draws, the card's and the PC's memory in use. For comparing settings and for screenshots in reports. F3 hides and shows it while playing."),
                 new Opt("build", "Layer build", false, "release",
                     new string[] { "release", "diag" },
                     new string[] { "Release", "Diagnostics (slower; F2 saves the frame)" },
@@ -469,17 +615,20 @@ namespace Foxhound
             };
         }
 
-        // The switch set tested on an RTX 4070 SUPER (see scripts\play-foxhound.ps1 for what each is).
+        // The switch set tested on a 12 GB RTX card (see scripts\play-foxhound.ps1 for what each is).
         static readonly string[] Base = {
             "VICTORY_THIN=1", "VICTORY_JOIN_PARTS=8", "VICTORY_RELAY=2", "VICTORY_RELAY_COPY=1", "VICTORY_WIDE_BACK=1",
             "VICTORY_CARD_REHASH_RUNS=1", "VICTORY_JOIN_COPIES=1", "VICTORY_CARD_STEPS=2", "VICTORY_CARD_AWAKE=1",
             "VICTORY_CARD_BUFFERS_MIN_KB=64", "VICTORY_INDIRECT_WINDOW=1", "VICTORY_INDIRECT_BATCH=2", "VICTORY_UPLOAD_AHEAD=1",
             "VICTORY_SHOW_AFTER=1", "VICTORY_MAP_THREADS=1", "VICTORY_WC_NO_BACK=1", "VICTORY_WC_NO_BACK_MIN_KB=1024",
             "VICTORY_SOFT_VIEWS=copies", "VICTORY_TEXTURE_POOL=1", "VICTORY_RIPE_BLOCKS=0", "VICTORY_TEXTURE_NO_WAIT=1",
-            "VICTORY_TEXTURE_CATCHUP=0", "VICTORY_TEXTURE_STAGE_MS=16", "VICTORY_LEVELS_ON_DEMAND=0", "VICTORY_PRELUDE_UPLOADS=1",
+            "VICTORY_TEXTURE_CATCHUP=0", "VICTORY_TEXTURE_STAGE_MS=24", "VICTORY_LEVELS_ON_DEMAND=0", "VICTORY_PRELUDE_UPLOADS=1",
             "VICTORY_SHOW_NEW_LATER=1", "VICTORY_POOL_SMALL=0", "VICTORY_TABLED_REREAD=1", "VICTORY_QUEUE_HOST_TEXTURES=0",
             // A frame's texture passes within 8 ms together; helpers woken at each submission's start (PR #13).
             "VICTORY_TEXSPK_PASS_MS=8", "VICTORY_PASSES_HOT=1",
+            // Submissions prepared while the one before is sent, the write watch asked beside the first steps,
+            // card steps' slots on the sender (v0.8.2; measured with DLSS Balanced and 60 fps on a 12 GB RTX card).
+            "VICTORY_SUBMIT_SPLIT=1", "VICTORY_ASK_FIRST=1", "VICTORY_OFF_LINE=1",
             // Write faults open guarded blocks without the guards' lock (issue #8): the title's threads
             // waited 13-17 ms a frame for it; frame time 2-3 % lower (runs mem5/mem6).
             "VICTORY_FAULT_UNLOCKED=1",
@@ -489,17 +638,38 @@ namespace Foxhound
             "VICTORY_STORE_BESIDE=1", "VICTORY_GUARD_HOT=50",
             "VICTORY_HEAP_SYNC_FIRST=1", "VICTORY_SYNC_IN_PLACE=1", "VICTORY_SPANS_QUICK=1", "VICTORY_SYNC_FINE=1",
             "VICTORY_HEAP_SYNC_AT_SUBMIT=1", "VICTORY_HELPER_PRIORITY=1", "VICTORY_AMBIENT=0.8", "VICTORY_AMBIENT_AIR=1.5",
-            "VICTORY_AMBIENT_SPECULAR=1", "VICTORY_EARLY_DEPTH=1", "VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298",
+            "VICTORY_AMBIENT_SPECULAR=1", "VICTORY_EARLY_DEPTH=1",
             "VICTORY_PIPELINE_BOOK=1",
+            // A slot written with another texture keeps showing the one it showed (any of the same dimension)
+            // until the new one is up; the texture queue taken as a snapshot; texture passes of 24 ms (and,
+            // with more than 16 GB of RAM, memory pressure by the PC's own size: below). Short drives at
+            // Recommended on a 12 GB RTX card, median / slowest tenth fps: 19.9 / 17.1 without them, 25.1 / 18.9
+            // with all four. Each is turned back in "Further switches" (KEEP_SHOWN=1, QUEUE_SNAPSHOT=0,
+            // TEXTURE_STAGE_MS=16, PRESSURE_RELATIVE=0).
+            "VICTORY_KEEP_SHOWN=2", "VICTORY_QUEUE_SNAPSHOT=1",
         };
 
         // Switches that do not change a shader's translation: left out of the stamp that decides
-        // whether the shaders are gone through again.
+        // whether the shaders are gone through again. (VICTORY_BVH_BUILDER is not among them: the
+        // shadow rays are translated by it, and the shader cache keys on it. Nor is VICTORY_HW_RT: its ray
+        // queries are to be translated in. So a change of the "Ray tracing" row goes through the shaders again.)
         public static readonly string[] NotOfShaders = {
-            "VICTORY_DLSS", "VICTORY_DLSS_MODE", "VICTORY_FRAMEGEN", "VICTORY_STREAMLINE_DIR", "VICTORY_VRAM_BUDGET_MB",
+            "VICTORY_DLSS", "VICTORY_DLSS_MODE", "VICTORY_DLSS_PRESET", "VICTORY_FRAMEGEN", "VICTORY_STREAMLINE_DIR", "VICTORY_FIDELITYFX_DIR", "VICTORY_VRAM_BUDGET_MB",
             "VICTORY_FRAME_INTERVAL_MS", "VICTORY_RECORD", "VICTORY_LOG", "VICTORY_GAME_DIR", "VICTORY_LEVELS_ON_DEMAND", "VICTORY_RIPE_BLOCKS",
-            "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE",
-            "VICTORY_PLACED_ORDER", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG",
+            "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_AMBIENT_FLOOR", "VICTORY_AMBIENT_SPECULAR_LAYERS", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE",
+            "VICTORY_PLACED_ORDER", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG", "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_LEAVE_OUT_PROFILE", "VICTORY_MAP_ONCE", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR", "VICTORY_BCPACK_SAMPLES", "VICTORY_WATER_LEAVE_OUT", "VICTORY_TITLE_EXE", "VICTORY_BCPACK_TABLES",
+            "VICTORY_COMMIT_GROWTH",
+            "VICTORY_MESH_ONE_DIM",
+            "VICTORY_HID_PADS", "VICTORY_FRAMEGEN_RESERVE_MB", "VICTORY_PANEL", "VICTORY_MEMORY_MAP", "VICTORY_DLSS_SHED",
+            "VICTORY_SPARE_WARM_MB", "VICTORY_LOW_SPARE_MB", "VICTORY_TITLE_SPARE_MB",
+            "VICTORY_NEUTRAL_PENDING",
+            "VICTORY_AMBIENT_FILTER",
+            "VICTORY_FSR_UPSCALE", "VICTORY_FSR_SHARPNESS", "VICTORY_FSR_VERSION", "VICTORY_FSR_FRAMEGEN_VERSION", "VICTORY_FRAMEGEN_MIN_FPS",
+            "VICTORY_DSTORAGE_LOG", "VICTORY_DSTORAGE_LOG_MEM_KB", "VICTORY_DSTORAGE_TRACE", "VICTORY_DSTORAGE_WORKERS", "VICTORY_DSTORAGE_PRIORITY",
+            "VICTORY_DSTORAGE_IO", "VICTORY_DSTORAGE_HALF", "VICTORY_DSTORAGE_RETRIES", "VICTORY_DSTORAGE_STAGING_MB", "VICTORY_CARD_ROOM_FOR_TARGETS_MADE_MB", "VICTORY_CARD_ROOM_FOR_TARGETS_AFTER_MB", "VICTORY_WINDOW_KB", "VICTORY_WINDOW_TAILS", "VICTORY_ASK_NEAR", "VICTORY_LIST_UPLOAD_FLOOR", "VICTORY_FILE_BUFFERED", "VICTORY_FIT_BARS", "VICTORY_FIT_AS", "VICTORY_QUERY_COUNT", "VICTORY_WARM_BAD_SKIP", "VICTORY_MARK_KEY",
+            "VICTORY_STALE_TEXTURES", "VICTORY_FLIP_REQUEUE", "VICTORY_TEXTURE_LOOK_MS", "VICTORY_NEUTRAL_ALPHA", "VICTORY_QUERIES",
+            "VICTORY_CARD_STEPS_ASIDE",
+            "VICTORY_KEEP_SHOWN", "VICTORY_PRESSURE_RELATIVE", "VICTORY_QUEUE_SNAPSHOT", "VICTORY_TEXTURE_STAGE_MS",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
@@ -514,6 +684,47 @@ namespace Foxhound
         {
             string dir = s.Get("streamline_dir", "");
             return dir.Length > 0 && File.Exists(Path.Combine(dir, "sl.interposer.dll")) ? dir : "";
+        }
+
+        // AMD's FidelityFX DLLs FSR needs (the player's own copy of the SDK: never shipped here).
+        public static readonly string[] FfxDlls = { "amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_loader_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll" };
+
+        // Why `dir` cannot serve FSR, or null: each DLL there and signed by AMD.
+        public static string FfxProblem(string dir)
+        {
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return "no FidelityFX folder is set";
+            foreach (string dll in FfxDlls)
+            {
+                string path = Path.Combine(dir, dll);
+                if (!File.Exists(path)) return dll + " is not in that folder";
+                if (!Trust.SignedBy(path, "Advanced Micro Devices")) return dll + " carries no valid AMD signature";
+            }
+            return null;
+        }
+
+        // The folder at or below `folder` (at most `depth` down) holding AMD's upscaler DLL.
+        public static string FfxFolder(string folder, int depth)
+        {
+            try
+            {
+                if (File.Exists(Path.Combine(folder, FfxDlls[0]))) return folder;
+                if (depth == 0) return null;
+                foreach (string sub in Directory.GetDirectories(folder))
+                {
+                    string found = FfxFolder(sub, depth - 1);
+                    if (found != null) return found;
+                }
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            return null;
+        }
+
+        // The FidelityFX folder chosen, if it still serves FSR ("": none).
+        public static string FidelityFxDir(Store s)
+        {
+            string dir = s.Get("fidelityfx_dir", "");
+            return FfxProblem(dir) == null ? dir : "";
         }
 
         // Where the layer keeps its caches unless told otherwise (victory-core's default).
@@ -531,41 +742,107 @@ namespace Foxhound
             return StreamlineDir(s).Length > 0 && (card.Nvidia || card.Gb == 0);
         }
 
+        // The title profile for the chosen game (victory.exe title-profile status): "loaded <folder>",
+        // "other-version <folder>", "refused <folder>: <why>", "not-loaded", or why it could not be asked.
+        // Without one loaded, the options that need it (1440p and ultrawide output, DLSS and FSR upscaling,
+        // frame generation that needs them, frame rates above the title's own) are greyed and not passed.
+        public static string ProfileState = "not-loaded";
+        public static bool ProfileLoaded { get { return ProfileState.StartsWith("loaded "); } }
+        public const string NeedsProfile = "needs the title profile";
+
         public static Dictionary<string, string> Environment_(Store s, Card card)
         {
             Dictionary<string, string> env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (string kv in Base) { int eq = kv.IndexOf('='); env[kv.Substring(0, eq)] = kv.Substring(eq + 1); }
             string res = s.Get("resolution", "1440");
-            if (res == "1440") env["VICTORY_NATIVE_1440P"] = "1";
-            string dlss = s.Get("dlss", "quality");
+            if (res == "3440" && ProfileLoaded) env["VICTORY_NATIVE_ULTRAWIDE"] = "1";
+            else if (res == "1200" && ProfileLoaded) env["VICTORY_NATIVE_OUTPUT"] = "1920x1200";
+            else if (res == "1440" && ProfileLoaded) env["VICTORY_NATIVE_1440P"] = "1";
+            string dlss = ProfileLoaded ? s.Get("dlss", "balanced") : "off";
+            // Frame generation held off under 30 fps only when the player asks for it.
+            if (s.Get("fg_min", "on") == "30") env["VICTORY_FRAMEGEN_MIN_FPS"] = "30";
+            // FSR on the PC: the title's upscaling, when DLSS is not on (the layer takes one or the other).
+            string fsr = ProfileLoaded ? s.Get("fsr", "off") : "off";
+            string ffx = FidelityFxDir(s);
+            if (ffx.Length > 0) env["VICTORY_FIDELITYFX_DIR"] = ffx;
+            if (fsr != "off" && ffx.Length > 0 && !(dlss != "off" && DlssUsable(s, card)))
+            {
+                // AMD's PC upscaler in DLSS's place: the scene at the DLSS mode's scale (Quality unless set).
+                env["VICTORY_FSR_UPSCALE"] = "1";
+                if (fsr == "3") env["VICTORY_FSR_VERSION"] = "3";
+            }
             if (dlss != "off" && DlssUsable(s, card))
             {
                 env["VICTORY_DLSS"] = "1";
                 env["VICTORY_DLSS_MODE"] = dlss;
                 env["VICTORY_STREAMLINE_DIR"] = StreamlineDir(s);
                 string fg = s.Get("framegen", "0");
-                if (fg == "1" || fg == "3" || fg == "4")
+                if (fg == "1" || fg == "3" || fg == "4" || fg == "5" || fg == "6")
                 {
                     env["VICTORY_FRAMEGEN"] = "1";
-                    // 3x and 4x: Multi Frame Generation, RTX 50 only (the layer asks no more than the card can).
+                    // 3x to 6x: Multi Frame Generation, RTX 50 only (the layer asks no more than the card can).
                     if (fg != "1" && card.Rtx50) env["VICTORY_FRAMEGEN_FRAMES"] = fg;
                 }
             }
             double limit;
             if (double.TryParse(s.Get("vram", "auto"), out limit)) env["VICTORY_VRAM_BUDGET_MB"] = ((int)(limit * 1024)).ToString();
             string textures = s.Get("textures", "auto");
-            // (auto was "on demand under 11 GB" until 2026-11-28: on a 6 GB card it left the opening's textures and
+            // (auto was "on demand under 11 GB" until 2026-11-28: on a 6 GB card it left a first scene's textures and
             // models missing, ~19,600 waiting; off, as the layer's default, they load)
             if (textures == "ondemand") env["VICTORY_LEVELS_ON_DEMAND"] = "1";
             env["VICTORY_AMBIENT"] = s.Get("ambient", "0.8");
+            // Software ray tracing: the program's structure builder and its traces run as translated shaders
+            // (the stand-in light turns itself off while the builder runs: ambient.rs on()).
+            string rt = s.Get("rt", "off");
+            if (rt == "software") env["VICTORY_BVH_BUILDER"] = "1";
+            // Hardware ray tracing, only while the choice is shown (a value kept from a build that showed it does
+            // nothing otherwise). No budget is set here: the layer sizes the structures' memory to each card itself.
+            else if (rt == "hardware" && HwRtShown) env["VICTORY_HW_RT"] = "1";
             env["VICTORY_DISPLAY"] = s.Get("display", "fullscreen");
+            if (s.Get("pads", "direct") == "windows") env["VICTORY_HID_PADS"] = "0";
+            if (s.Get("stats", "off") == "on") env["VICTORY_PANEL"] = "1";
+            // PCs with 16 GB of RAM (Windows reports a little less): the layer's windows on title memory 1 MiB
+            // apart instead of 4 MiB, with their tails trimmed. On a 16 GB laptop (a tester's measurement) the
+            // windows went from 3,400 to 2,598 MB and the memory shared with the card from 6.0 to 5.2 GB. Extra
+            // switches set below still override these.
+            double ramGb = MemoryCheck.RamGb();
+            if (ramGb > 0 && ramGb <= 16.5) { env["VICTORY_WINDOW_KB"] = "1024"; env["VICTORY_WINDOW_TAILS"] = "1"; }
+            // More than 16 GB: memory pressure judged by the PC's own size (measured with 32 GB; a PC with 16 GB
+            // keeps the old rule, as it was not measured there).
+            if (ramGb > 16.5) env["VICTORY_PRESSURE_RELATIVE"] = "1";
+            // Water without its tiled light (the two programs that leave black tiles on NVIDIA).
+            if (s.Get("water", "light") == "nopatches") env["VICTORY_WATER_LEAVE_OUT"] = "1";
+            // Lossless Scaling (an app the player starts): DLSS Frame Generation off (the DLSS block above sets it only
+            // for 1, 3 and 4), borderless full screen, and frames shown at the next refresh, so its capture of the
+            // window gets whole frames.
+            // AMD FSR 3 frame generation (the layer checks AMD's signatures; without the files it stays off and says so).
+            if (s.Get("framegen", "0") == "fsr" && ffx.Length > 0 && ProfileLoaded)
+            {
+                env["VICTORY_FSR_FRAMEGEN"] = "1";
+                // Generation kept inside the picture, the letterbox bars cleared (VIctory-NVIDIA 12e9a1c9).
+                env["VICTORY_FG_RECT"] = "auto";
+                env["VICTORY_FG_BARS_CLEAR"] = "1";
+            }
+            if (s.Get("framegen", "0") == "lossless")
+            {
+                // As in the one Lossless Scaling session that did not freeze the development PC (2026-11-30): a window
+                // (the app scales it), our helper threads at normal priority, frames at the next refresh, and 2.5 GB of
+                // the card left to the app when the card's memory is set to automatic.
+                env["VICTORY_DISPLAY"] = "windowed";
+                env["VICTORY_TEARING"] = "0";
+                env["VICTORY_HELPER_PRIORITY"] = "0";
+                if (!env.ContainsKey("VICTORY_VRAM_BUDGET_MB") && card.Gb > 4) env["VICTORY_VRAM_BUDGET_MB"] = ((int)((card.Gb - 2.5) * 1024)).ToString();
+            }
             env["VICTORY_LAUNCHER_KEYS"] = "1";
             if (!File.Exists(ControlSet.FilePath)) new ControlSet().Save();
             env["VICTORY_CONTROLS_FILE"] = ControlSet.FilePath;
             if (CacheDir(s).Length > 0) env["VICTORY_CACHE_DIR"] = CacheDir(s);
-            string fps = s.Get("fps", "title");
+            string fps = ProfileLoaded ? s.Get("fps", "title") : "title";
             if (fps == "40") env["VICTORY_FRAME_INTERVAL_MS"] = "25";
             else if (fps == "60") env["VICTORY_FRAME_INTERVAL_MS"] = "16.667";
+            // No limit: our clock does not wait, and with the profile's frame_rate group the program gets rate 0, its own
+            // "no limit" (victory_loader::frame_rate::title_rate).
+            else if (fps == "none") env["VICTORY_FRAME_INTERVAL_MS"] = "0";
             // Profiles 2-4: saves and settings in a data folder of their own (issue #11).
             string profile = s.Get("profile", "1");
             if (profile == "2" || profile == "3" || profile == "4")
@@ -573,7 +850,7 @@ namespace Foxhound
                 env["VICTORY_DATA_DIR"] = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "victory", "data-profile" + profile);
                 env["VICTORY_GAMERTAG"] = "Player " + profile;
             }
-            if (s.Get("log", "full") == "warn") env["VICTORY_LOG"] = "warn";
+            env["VICTORY_LOG"] = s.Get("log", "full") == "warn" ? "warn" : "info";
             if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
@@ -622,10 +899,13 @@ namespace Foxhound
 
     // The "Recommended settings" button: looks at the graphics card (model, memory), the monitor (pixels, refresh
     // rate), the RAM, the processor's threads and Windows' GPU scheduling, and picks the lists' values for the
-    // highest frame rate that keeps the picture. Measured on one PC only (RTX 4070 SUPER 12 GB, 1440p, 32 GB,
+    // highest frame rate that keeps the picture. Measured on one PC only (a 12 GB RTX card, 1440p, 32 GB,
     // 16 threads): what is chosen for other hardware follows the rules below, not tests, and the window says so.
     static class Recommended
     {
+        // 6 GB and under: DLSS Ultra Performance once the small-card profile shows the scene's size limits such cards.
+        static readonly bool SmallUltra = false;
+
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         struct DevMode
         {
@@ -691,18 +971,30 @@ namespace Foxhound
                 ram > 0 ? string.Format("{0:0} GB", Math.Ceiling(ram)) : "not found",
                 threads);
             List<KeyValuePair<string, string>> picks = new List<KeyValuePair<string, string>>();
-            // The console profile and the output: by the card's memory, then by the monitor.
+            // The console profile and the output: by the card's memory, then by the monitor (v0.8.2 tiers; measured on a
+            // 12 GB card only, the others follow from memory use: the Series X profile takes about 11.6 GB at 1440p).
             string res = store.Get("resolution", "1440");
             if (card.Gb <= 0) notes.Add("No graphics card was found: the resolution is left as it is.");
-            else if (card.Gb < 11)
+            else if (card.Gb < 10)
             {
                 res = "1080";
-                notes.Add("Under 11 GB of card memory: the Series S profile (the Series X profile uses about 11.6 GB at 1440p).");
+                notes.Add(string.Format("{0:0} GB of card memory: the Series S profile (1080p inside), the lightest on memory. Close other programs that use the graphics card.", card.Gb));
+            }
+            // The PC's memory decides too: on the tested PC (32 GB, 2026-12-01) the game held 27 to 28 GB with the
+            // Series X profile within two minutes, which a PC of the 16 GB class can only page (foxhound#285, #297).
+            // Under 20 GB (Windows reports a little less than is installed, and 24 GB PCs are left alone): Series S,
+            // whatever the card. Series S is lighter, not light: measured the same day it held 22 to 25 GB within
+            // two minutes (card budgets of 6, 8 and 12 GB) and 27.5 GB after five minutes of play, so a 16 GB PC
+            // pages with either profile; the note says so.
+            else if (ram > 0 && ram < 20)
+            {
+                res = "1080";
+                notes.Add(string.Format("{0:0} GB of RAM: the Series S profile (1080p inside), the lighter of the two on the PC's memory. It still holds 22 to 25 GB (the Series X profile about 28 GB), so expect paging and stutter; close other programs and keep the page file on a fast drive.", Math.Ceiling(ram)));
             }
             else if (card.Gb >= 15.5 && height >= 2160)
             {
                 res = "4k";
-                notes.Add("4K monitor and 16 GB or more of card memory: 4K output with DLSS Performance (scene at 1080p). Not tested on the development PC, which has a 1440p monitor.");
+                notes.Add("4K monitor and 16 GB or more of card memory: 4K output. Not tested on the development PC, which has a 1440p monitor.");
             }
             else
             {
@@ -717,12 +1009,27 @@ namespace Foxhound
             bool generate = false;
             if (usable)
             {
-                picks.Add(new KeyValuePair<string, string>("dlss", res == "4k" ? "performance" : card.Gb > 0 && card.Gb < 8 ? "balanced" : "quality"));
-                // Frame Generation: left off. On the tested PC (2026-11-29) it held the title at 14 fps (the present
-                // call blocked about 67 ms a frame), cost 1.4 GB of card memory and smeared the interface when
-                // the picture without it was missing.
-                if (series >= 40)
-                    notes.Add("Frame Generation is left off: on the tested PC it dropped the game to 14 fps and smeared the interface. It can still be turned on by hand.");
+                // Under 10 GB: Performance (memory); 10 to 19 GB: Balanced (4K: Performance); 20 GB and more: Quality (4K: Balanced).
+                // (6 GB and under, `small`: Ultra Performance once the small-card profile shows the scene's size is
+                // what limits such cards; until then Performance, as for every card under 10 GB.)
+                bool small = card.Gb > 0 && card.Gb < 7;
+                string mode = small && SmallUltra ? "ultraperformance"
+                    : card.Gb > 0 && card.Gb < 10 ? "performance"
+                    : card.Gb >= 19.5 ? (res == "4k" ? "balanced" : "quality")
+                    : res == "4k" ? "performance" : "balanced";
+                picks.Add(new KeyValuePair<string, string>("dlss", mode));
+                // Frame Generation: left off. Until v0.8.2 it held the title at 14 fps on the tested PC (the present
+                // call blocked about 67 ms a frame; foxhound#153); since v0.8.3 it shows 60 frames for 30 rendered
+                // there (2026-12-01, 12 GB card), and the layer leaves a sixteenth of the card's budget (256 to
+                // 512 MB) free for it. Still off here: it costs card memory, and it was tested on one card only.
+                // The owner's rule (2026-12-02): frame generation only where a steady 30 frames are rendered without
+                // it; generated frames over fewer feel worse than they look. Under 10 GB of card memory (the Series S
+                // profile, DLSS Performance) the rendered rate was not shown to hold 30, so it stays off and the note
+                // says to leave it off.
+                if (series >= 40 && card.Gb > 0 && card.Gb < 10)
+                    notes.Add("Frame Generation stays off: it is meant for a game that already renders a steady 30 fps, which cards with under 10 GB of memory were not shown to hold. Leave it off unless the statistics panel shows 30 rendered fps in busy scenes.");
+                else if (series >= 40)
+                    notes.Add("Frame Generation is left off. Turn it on only if the game already renders a steady 30 fps without it (the statistics panel shows the rendered rate); it then shows 60 (tested on a 12 GB card: 30 rendered, 60 shown) and needs some card memory of its own.");
                 picks.Add(new KeyValuePair<string, string>("framegen", generate ? "1" : "0"));
             }
             else if (card.Nvidia && series >= 20 && Settings.StreamlineDir(store).Length == 0)
@@ -731,13 +1038,17 @@ namespace Foxhound
             // 30.0 to 38.8 fps median (never under 33.5 there), busy scenes from 30.0 to 31.7, the picture the same.
             // The two stops with 60 (issue #9) were PCs short of memory for programs: 60 only with 30 GB of RAM or
             // more and 12 processor threads or more.
-            bool sixty = ram >= 30 && threads >= 12;
-            picks.Add(new KeyValuePair<string, string>("fps", sixty ? "60" : "title"));
-            if (sixty) notes.Add("Frame rate 60: the game runs as fast as frames are made, up to 60 (tested: about 39 fps in gameplay against 30, busy city scenes stay near 20-30).");
-            else notes.Add("Frame rate 30: 60 needs 30 GB of RAM and 12 processor threads or more.");
+            // v0.8.2 (user's choice, 2026-11-30): a steady 30 is recommended for everyone; 60 raises light scenes
+            // only and makes the rate swing between them and busy ones.
+            picks.Add(new KeyValuePair<string, string>("fps", "title"));
+            if (ram >= 30 && threads >= 12) notes.Add("Frame rate 30, steady. 60 can be chosen by hand: more frames in light scenes (about 39 fps tested), busy scenes stay near 20-30, so the rate swings.");
+            else notes.Add("Frame rate 30, steady (60 also needs 30 GB of RAM and 12 processor threads or more).");
             picks.Add(new KeyValuePair<string, string>("vram", "auto"));
             picks.Add(new KeyValuePair<string, string>("textures", "auto"));
             picks.Add(new KeyValuePair<string, string>("ambient", "0.8"));
+            // v0.8.2 fixed the water's dark blocks: its lighting is on again for everyone.
+            picks.Add(new KeyValuePair<string, string>("water", "light"));
+            if (card.Amd) notes.Add("AMD card: no DLSS; set FSR upscaling (FSR 4 where the driver offers it) and, if you like, AMD FSR 3 frame generation (smoother, some artefacts in rain and on edges). Both need AMD's FidelityFX DLLs in the fidelityfx folder.");
             if (generate) notes.Add("Frame rate 30 with Frame Generation: 60 frames a second are shown.");
             if (ram > 0 && ram < 30) notes.Add(string.Format("{0:0} GB of RAM: the tested PC has 32 GB, and the game uses about 48 GB of memory in all. The page file must cover the rest (Play warns when it cannot).", ram));
             if (threads < 12) notes.Add(string.Format("{0} processor threads (tested: 16): the processor is the limit in busy scenes, expect under 30 fps there.", threads));
@@ -770,7 +1081,7 @@ namespace Foxhound
                 text.Append("\nNotes\n");
                 foreach (string note in notes) text.Append("- ").Append(note).Append("\n");
             }
-            text.Append("\nMeasured on one PC (RTX 4070 SUPER 12 GB, 1440p). For other hardware these are rules, not test results.");
+            text.Append("\nMeasured on one PC (a 12 GB RTX card, 1440p). For other hardware these are rules, not test results.");
             if (changes == 0)
             {
                 if (quiet) return false;
@@ -818,20 +1129,29 @@ namespace Foxhound
         public static void Fit(Form f)
         {
             float k = Dpi / 96f;
-            if (Math.Abs(k - 1f) < 0.01f) return;
             Point at = f.Location;
             Size before = f.ClientSize;
-            f.Scale(new SizeF(k, k));
-            f.Location = at;
-            // Windows keeps a window within the screen: what does not fit is reached by scrolling.
+            if (Math.Abs(k - 1f) >= 0.01f)
+            {
+                f.Scale(new SizeF(k, k));
+                f.Location = at;
+            }
+            // A window taller or wider than the screen's working area (a small screen, or large scaling) is
+            // cut to it, and what does not fit is reached by scrolling, so the Play row can always be reached.
             Size full = new Size((int)Math.Round(before.Width * k), (int)Math.Round(before.Height * k));
             Rectangle work = Screen.FromPoint(at).WorkingArea;
             int chromeW = f.Width - f.ClientSize.Width, chromeH = f.Height - f.ClientSize.Height;
-            if (full.Width + chromeW > work.Width || full.Height + chromeH > work.Height)
+            bool tall = full.Height + chromeH > work.Height;
+            bool wide = full.Width + chromeW > work.Width;
+            if (tall || wide)
             {
-                f.Size = new Size(Math.Min(full.Width + chromeW, work.Width), Math.Min(full.Height + chromeH, work.Height));
+                // Room for the vertical scroll bar, so a window that only lacks height scrolls up and down only.
+                int bar = tall ? SystemInformation.VerticalScrollBarWidth : 0;
+                f.Size = new Size(Math.Min(full.Width + chromeW + bar, work.Width), Math.Min(full.Height + chromeH, work.Height));
                 f.AutoScroll = true;
                 f.AutoScrollMinSize = full;
+                f.Location = new Point(Math.Max(work.Left, Math.Min(f.Left, work.Right - f.Width)),
+                                       Math.Max(work.Top, Math.Min(f.Top, work.Bottom - f.Height)));
             }
         }
     }
@@ -880,6 +1200,57 @@ namespace Foxhound
         }
     }
 
+    // A folder asked for by its path (typed or pasted) or through the folder picker (Browse): foxhound#94, #162.
+    class FolderForm : ScaledForm
+    {
+        readonly TextBox box = new TextBox();
+
+        string Chosen { get { return box.Text.Trim().Trim('"').Trim(); } }
+
+        FolderForm(string description, string start, bool newFolder)
+        {
+            Text = "Foxhound";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false; MinimizeBox = false; ShowInTaskbar = false;
+            StartPosition = FormStartPosition.CenterParent;
+            BackColor = Theme.Back;
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = new Size(640, 210);
+            Label what = Theme.Label(description, Theme.Body, Theme.Text);
+            what.AutoSize = false; what.Location = new Point(20, 14); what.Size = new Size(600, 84);
+            Label how = Theme.Label("Type or paste the folder's path, or choose it with Browse.", Theme.Small, Theme.Dim);
+            how.Location = new Point(20, 102);
+            box.Font = Theme.Body; box.Location = new Point(20, 124); box.Width = 490;
+            box.BackColor = Theme.Panel; box.ForeColor = Theme.Text; box.BorderStyle = BorderStyle.FixedSingle;
+            box.Text = start ?? "";
+            Button browse = Theme.Button("Browse...", false);
+            browse.Location = new Point(520, 120); browse.Width = 100;
+            browse.Click += delegate
+            {
+                using (FolderBrowserDialog d = new FolderBrowserDialog())
+                {
+                    d.Description = description;
+                    d.ShowNewFolderButton = newFolder;
+                    if (Directory.Exists(Chosen)) d.SelectedPath = Chosen;
+                    if (d.ShowDialog(this) == DialogResult.OK) box.Text = d.SelectedPath;
+                }
+            };
+            Button ok = Theme.Button("OK", true);
+            ok.Location = new Point(410, 162); ok.Width = 100; ok.DialogResult = DialogResult.OK;
+            Button cancel = Theme.Button("Cancel", false);
+            cancel.Location = new Point(520, 162); cancel.Width = 100; cancel.DialogResult = DialogResult.Cancel;
+            AcceptButton = ok; CancelButton = cancel;
+            Controls.AddRange(new Control[] { what, how, box, browse, ok, cancel });
+        }
+
+        // The folder given, null when the dialog was left or nothing was entered.
+        public static string Ask(IWin32Window owner, string description, string start, bool newFolder)
+        {
+            using (FolderForm f = new FolderForm(description, start, newFolder))
+                return f.ShowDialog(owner) == DialogResult.OK && f.Chosen.Length > 0 ? f.Chosen : null;
+        }
+    }
+
     // The rows of options: a label, a list, and (in the F1 menu) when a change takes effect.
     class OptionsPanel : Panel
     {
@@ -898,7 +1269,7 @@ namespace Foxhound
             options = Settings.Options(card);
             BackColor = Theme.Back;
             Width = width;
-            int y = 0, labelWidth = 130, tagWidth = menu ? 96 : 0;
+            int y = 0, labelWidth = menu ? 130 : 196, tagWidth = menu ? 96 : 0;
             foreach (Opt o in options)
             {
                 Label l = Theme.Label(o.Label, Theme.Body, Theme.Text);
@@ -944,10 +1315,16 @@ namespace Foxhound
                 int at = Array.IndexOf(o.Values, store.Get(o.Key, o.Otherwise));
                 c.SelectedIndex = at < 0 ? Array.IndexOf(o.Values, o.Otherwise) : at;
             }
-            bool dlss = Settings.DlssUsable(store, card);
+            bool profile = Settings.ProfileLoaded;
+            bool dlss = Settings.DlssUsable(store, card) && profile;
             boxes["dlss"].Enabled = dlss;
-            boxes["framegen"].Enabled = dlss && store.Get("dlss", "quality") != "off";
+            boxes["fsr"].Enabled = profile;
+            boxes["fps"].Enabled = profile;
+            // (Lossless Scaling needs no DLSS: the choice stays open on every card.)
+            boxes["framegen"].Enabled = true;
             boxes["build"].Enabled = Settings.DiagThere();
+            // FSR needs AMD's DLLs: greyed until a FidelityFX folder serves it (the hint says why).
+            boxes["fsr"].Enabled = Settings.FidelityFxDir(store).Length > 0;
             filling = false;
         }
 
@@ -963,9 +1340,12 @@ namespace Foxhound
         void ShowHint(Opt o)
         {
             string more = "";
-            if ((o.Key == "dlss" || o.Key == "framegen") && !Settings.DlssUsable(store, card))
+            if (o.Key == "dlss" && !Settings.DlssUsable(store, card) || o.Key == "framegen" && !Settings.DlssUsable(store, card) && store.Get("framegen", "0") != "lossless")
                 more = Settings.SeriesS(store) ? " (Not with the Series S profile.)"
                     : !card.Nvidia && card.Gb > 0 ? " (No NVIDIA card found.)" : " (Set the Streamline folder in the launcher window first.)";
+            string ffxWhy = Settings.FfxProblem(store.Get("fidelityfx_dir", ""));
+            if (ffxWhy != null && (o.Key == "fsr" || o.Key == "framegen" && store.Get("framegen", "0") == "fsr"))
+                more += " (FSR is off: " + ffxWhy + ". Set the FidelityFX folder in the launcher window.)";
             Hint.Text = o.Hint + more;
         }
 
@@ -976,6 +1356,30 @@ namespace Foxhound
             Opt o = (Opt)c.Tag;
             if (c.SelectedIndex < 0) return;
             store.Set(o.Key, o.Values[c.SelectedIndex]);
+            // Frame generation of AMD's or Lossless Scaling's with DLSS Quality froze the development PC; with Balanced not.
+            // The player's DLSS choice is theirs: asked, never changed silently (owner, 2026-12-02).
+            string fgNow = store.Get("framegen", "0"), dlssNow = store.Get("dlss", "balanced");
+            if (o.Key == "framegen" && (fgNow == "fsr" || fgNow == "lossless") && (dlssNow == "quality" || dlssNow == "dlaa")
+                && MessageBox.Show(c.FindForm(),
+                    "AMD FSR 3 or Lossless Scaling frame generation together with DLSS " + (dlssNow == "dlaa" ? "DLAA" : "Quality") +
+                    " froze the development PC; with DLSS Balanced it did not.\n\nSet DLSS to Balanced? (No keeps your choice.)",
+                    "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button1) == DialogResult.Yes)
+                store.Set("dlss", "balanced");
+            // AMD FSR frame generation takes its inputs from an upscaling of ours: DLSS's or FSR's. Without
+            // one the title runs its own upscaler beside it and can stop on its own check. Asked, never set
+            // silently (owner, 2026-12-02); No keeps the choice, and the layer then leaves frame generation
+            // off and says why.
+            string fsrNow = store.Get("fsr", "off");
+            bool upscalerOn = (store.Get("dlss", "balanced") != "off" && store.Get("dlss", "balanced") != "dlaa" && Settings.DlssUsable(store, card)) || fsrNow != "off";
+            if ((o.Key == "framegen" && store.Get("framegen", "0") == "fsr" || (o.Key == "fsr" || o.Key == "dlss") && store.Get("framegen", "0") == "fsr") && !upscalerOn
+                && MessageBox.Show(c.FindForm(),
+                    "AMD FSR frame generation needs DLSS or FSR upscaling: without one the game can stop on its own check, and frame generation stays off.\n\nTurn FSR upscaling on" + (store.Get("dlss", "balanced") == "dlaa" ? " in place of DLSS DLAA (DLAA upscales nothing)" : "") + "? (No keeps your choice.)",
+                    "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button1) == DialogResult.Yes)
+            {
+                store.Set("fsr", "auto");
+                // (FSR upscaling runs only with DLSS off: the layer takes one or the other.)
+                if (store.Get("dlss", "balanced") == "dlaa") store.Set("dlss", "off");
+            }
             store.Save();
             Fill();
             ShowHint(o);
@@ -1011,7 +1415,14 @@ namespace Foxhound
             detail.Location = new Point(26, 114); detail.Size = new Size(508, 66);
             Button cancel = Theme.Button("Cancel", false);
             cancel.Location = new Point(444, 186); cancel.Width = 90;
-            cancel.Click += delegate { if (Cancelled != null) Cancelled(); };
+            // Asked first, with No as the default: a stray click or key on this window ended a preparation
+            // twice in one evening (2026-12-01), and what was compiled so far would have been kept either way.
+            cancel.Click += delegate
+            {
+                if (MessageBox.Show(this, "Stop getting ready and go back to the launcher?\n\nWhat is done so far is kept; the rest is done at the next start.",
+                        "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                if (Cancelled != null) Cancelled();
+            };
             skip = Theme.Button("Skip: compile while playing", false);
             skip.Location = new Point(236, 186); skip.Width = 198;
             skip.Visible = false;
@@ -1040,7 +1451,7 @@ namespace Foxhound
     // The keyboard and mouse controls: %LOCALAPPDATA%\foxhound\controls.txt. The game reads it
     // (VICTORY_CONTROLS_FILE) when it starts and again within half a second of every change.
     // Lines "<function> <key> <key>" (virtual keys in hex, 0 for none), "mouse 0|1",
-    // "sensitivity <x>", "invert_y 0|1", "deadzone <x>". A gamepad works beside them.
+    // "sensitivity <x>", "invert_y 0|1", "deadzone <x>", "curve <x>", "full_at <n>". A gamepad works beside them.
     class ControlSet
     {
         public static readonly string FilePath = Path.Combine(Store.Dir, "controls.txt");
@@ -1066,13 +1477,17 @@ namespace Foxhound
         public double Sensitivity = 1.0;
         public bool InvertY;
         public double Deadzone = 0.2;
+        // The mouse's response: the curve's power (1: a straight line, as before) and the counts a
+        // second that turn the camera at full speed (1200, as before) (gameinput.rs, mouse_stick).
+        public double Curve = 1.0;
+        public double FullAt = 1200;
 
         public ControlSet() { Reset(); }
 
         public void Reset()
         {
             Array.Copy(Defaults, Keys, Keys.Length);
-            Mouse = true; Sensitivity = 1.0; InvertY = false; Deadzone = 0.2;
+            Mouse = true; Sensitivity = 1.0; InvertY = false; Deadzone = 0.2; Curve = 1.0; FullAt = 1200;
         }
 
         public static ControlSet Load()
@@ -1090,6 +1505,8 @@ namespace Foxhound
                     else if (w[0] == "invert_y") c.InvertY = w[1] == "1";
                     else if (w[0] == "sensitivity" && double.TryParse(w[1], NumberStyles.Float, CultureInfo.InvariantCulture, out v)) c.Sensitivity = v;
                     else if (w[0] == "deadzone" && double.TryParse(w[1], NumberStyles.Float, CultureInfo.InvariantCulture, out v)) c.Deadzone = v;
+                    else if (w[0] == "curve" && double.TryParse(w[1], NumberStyles.Float, CultureInfo.InvariantCulture, out v)) c.Curve = v;
+                    else if (w[0] == "full_at" && double.TryParse(w[1], NumberStyles.Float, CultureInfo.InvariantCulture, out v)) c.FullAt = v;
                     else
                     {
                         int i = Array.IndexOf(Names, w[0]);
@@ -1112,8 +1529,8 @@ namespace Foxhound
             StringBuilder b = new StringBuilder();
             for (int i = 0; i < Names.Length; i++)
                 b.AppendFormat(CultureInfo.InvariantCulture, "{0} {1:X2} {2:X2}\n", Names[i], Keys[2 * i], Keys[2 * i + 1]);
-            b.AppendFormat(CultureInfo.InvariantCulture, "mouse {0}\nsensitivity {1:0.##}\ninvert_y {2}\ndeadzone {3:0.##}\n",
-                Mouse ? 1 : 0, Sensitivity, InvertY ? 1 : 0, Deadzone);
+            b.AppendFormat(CultureInfo.InvariantCulture, "mouse {0}\nsensitivity {1:0.##}\ninvert_y {2}\ndeadzone {3:0.##}\ncurve {4:0.##}\nfull_at {5:0}\n",
+                Mouse ? 1 : 0, Sensitivity, InvertY ? 1 : 0, Deadzone, Curve, FullAt);
             try { Directory.CreateDirectory(Store.Dir); File.WriteAllText(FilePath, b.ToString()); }
             catch (IOException) { }
         }
@@ -1163,7 +1580,7 @@ namespace Foxhound
         readonly Button[] cells = new Button[48];
         readonly Label hint;
         readonly CheckBox mouse, invert;
-        readonly NumericUpDown sensitivity;
+        readonly NumericUpDown sensitivity, curve, fullAt;
         Button listening;
         bool justBound;
         bool filling;   // (setting the boxes saves nothing)
@@ -1213,6 +1630,21 @@ namespace Foxhound
             invert = new CheckBox(); invert.Text = "Invert vertical"; invert.AutoSize = true; invert.ForeColor = Theme.Text;
             invert.Location = new Point(210, my + 33);
             invert.CheckedChanged += delegate { if (filling) return; set.InvertY = invert.Checked; set.Save(); };
+            // The response: 1 and 1200 are the straight line as before; a curve above 1 aims finer when
+            // the mouse moves slowly, a higher full-speed point spreads the curve over faster movement.
+            Label cl = Theme.Label("Response curve", Theme.Body, Theme.Text);
+            cl.Location = new Point(26, my + 70);
+            curve = new NumericUpDown();
+            curve.DecimalPlaces = 1; curve.Increment = 0.1m; curve.Minimum = 0.3m; curve.Maximum = 3m;
+            curve.Width = 70; curve.Location = new Point(150, my + 67);
+            curve.ValueChanged += delegate { if (filling) return; set.Curve = (double)curve.Value; set.Save(); };
+            Label fl = Theme.Label("Full speed at (counts/s)", Theme.Body, Theme.Text);
+            fl.Location = new Point(250, my + 70);
+            fullAt = new NumericUpDown();
+            fullAt.DecimalPlaces = 0; fullAt.Increment = 100m; fullAt.Minimum = 200m; fullAt.Maximum = 20000m;
+            fullAt.Width = 80; fullAt.Location = new Point(430, my + 67);
+            fullAt.ValueChanged += delegate { if (filling) return; set.FullAt = (double)fullAt.Value; set.Save(); };
+            Controls.AddRange(new Control[] { cl, curve, fl, fullAt });
             Button defaults = Theme.Button("Defaults", false);
             defaults.Width = 120; defaults.Location = new Point(24 + 880 - 254, my + 26);
             defaults.Click += delegate { set.Reset(); set.Save(); Fill(); };
@@ -1220,7 +1652,7 @@ namespace Foxhound
             done.Width = 120; done.Location = new Point(24 + 880 - 120, my + 26);
             done.Click += delegate { Close(); };
             Controls.AddRange(new Control[] { mouse, sl, sensitivity, invert, defaults, done });
-            ClientSize = new Size(24 + 880 + 24, my + 26 + 34 + 20);
+            ClientSize = new Size(24 + 880 + 24, my + 26 + 34 + 20 + 36);
             Fill();
         }
 
@@ -1231,6 +1663,8 @@ namespace Foxhound
             mouse.Checked = set.Mouse;
             sensitivity.Value = Math.Max(sensitivity.Minimum, Math.Min(sensitivity.Maximum, (decimal)set.Sensitivity));
             invert.Checked = set.InvertY;
+            curve.Value = Math.Max(curve.Minimum, Math.Min(curve.Maximum, (decimal)set.Curve));
+            fullAt.Value = Math.Max(fullAt.Minimum, Math.Min(fullAt.Maximum, (decimal)set.FullAt));
             filling = false;
         }
 
@@ -1322,13 +1756,13 @@ namespace Foxhound
             restart.Location = new Point(338, by); restart.Width = 150;
             restart.Click += delegate
             {
-                if (Ask("Restart the game now?\n\nSettings marked \"after restart\" take effect. Progress since the title's last save is lost.") && Restart != null) Restart();
+                if (Ask("Restart the game now?\n\nSettings marked \"after restart\" take effect. Progress since the last save is lost.") && Restart != null) Restart();
             };
             Button quit = Theme.Button("Quit the game", false);
             quit.Location = new Point(498, by); quit.Width = 154;
             quit.Click += delegate
             {
-                if (Ask("Quit the game?\n\nProgress since the title's last save is lost.") && Quit != null) Quit();
+                if (Ask("Quit the game?\n\nProgress since the last save is lost.") && Quit != null) Quit();
             };
             Controls.AddRange(new Control[] { head, note, panel, waiting, other, back, keys, restart, quit });
             ClientSize = new Size(680, by + 34 + 26);
@@ -1359,7 +1793,8 @@ namespace Foxhound
         readonly Store store = Store.Load();
         readonly Card card = Card.Detect();
         readonly string here = Path.GetDirectoryName(Application.ExecutablePath);
-        readonly TextBox gameBox, streamlineBox, cacheBox, extraBox;
+        readonly TextBox gameBox, streamlineBox, fidelityfxBox, cacheBox, extraBox;
+        TextBox profileBox;
         readonly Label status;
         readonly OptionsPanel panel;
         readonly System.Windows.Forms.Timer watch = new System.Windows.Forms.Timer();
@@ -1385,6 +1820,7 @@ namespace Foxhound
         // the game.
         public MainForm(string[] args)
         {
+            string requestedStreamline = null;
             for (int n = 0; n < args.Length; n++)
             {
                 if (args[n] == "--play") playAtOnce = true;
@@ -1394,6 +1830,27 @@ namespace Foxhound
                     string given = args[++n];
                     string exe = File.Exists(given) ? given : Directory.Exists(given) ? Settings.FindExecutable(given) : null;
                     if (exe != null) { store.Set("game_exe", Path.GetFullPath(exe)); store.Save(); }
+                }
+                else if (args[n] == "--streamline" || args[n] == "--streamline-dir")
+                {
+                    // The Streamline SDK's folder (or its bin\x64) without the folder picker (foxhound#162);
+                    // checked after the loop (PR #293 by Yoshi-233): a missing or wrong folder keeps the saved
+                    // one, says why, and with --play or --prepare ends with exit code 1.
+                    requestedStreamline = n + 1 < args.Length && !args[n + 1].StartsWith("--", StringComparison.Ordinal)
+                        ? args[++n] : "";
+                }
+            }
+            bool invalidStreamline = false;
+            if (requestedStreamline != null)
+            {
+                string found = Directory.Exists(requestedStreamline) ? InterposerFolder(Path.GetFullPath(requestedStreamline), 3) : null;
+                invalidStreamline = found == null;
+                if (!invalidStreamline)
+                {
+                    store.Set("streamline_dir", found);
+                    if (store.Get("dlss", "off") == "off" && store.Get("dlss_off_no_folder", "") == "1") store.Set("dlss", "balanced");
+                    store.Set("dlss_off_no_folder", "");
+                    store.Save();
                 }
             }
             Text = "Foxhound";
@@ -1405,31 +1862,81 @@ namespace Foxhound
             const int w = 600, x = 28;
             Label head = Theme.Label("Foxhound", Theme.Head, Theme.Text);
             head.Location = new Point(x, 18);
-            Label sub = Theme.Label("Runs your own copy of the title. No game files are included.", Theme.Small, Theme.Dim);
+            Label sub = Theme.Label("Runs Xbox Series executables you supply. No game files are included.", Theme.Small, Theme.Dim);
             sub.Location = new Point(x + 2, 56);
             int y = 88;
             gameBox = PathRow("Game folder", x, y, w, PickGame);
             y += 34;
             streamlineBox = PathRow("Streamline folder", x, y, w, PickStreamline);
             y += 34;
+            fidelityfxBox = PathRow("FidelityFX folder", x, y, w, PickFidelityFx);
+            y += 34;
             cacheBox = PathRow("Cache folder", x, y, w, PickCache);
+            // Translated shaders of other builds (each build translates its own once): asked
+            // before anything goes, and never this build's, the pipelines or the saves.
+            cacheBox.Width -= 112;
+            Button clearOld = Theme.Button("Clear old", false);
+            clearOld.Location = new Point(x + w - 88 - 108, y - 1); clearOld.Size = new Size(100, 28);
+            clearOld.Click += delegate { ClearOldCaches(); };
+            Controls.Add(clearOld);
+            y += 34;
+            // The title profile (docs/title-profile-format.md in the source): what the engine knows of the title,
+            // kept outside this release; loaded once from a file the player has, checked against the game.
+            Label profileLabel = Theme.Label("Title profile", Theme.Body, Theme.Text);
+            profileLabel.Location = new Point(x, y + 5);
+            profileBox = new TextBox();
+            profileBox.ReadOnly = true; profileBox.BackColor = Theme.Panel; profileBox.ForeColor = Theme.Text; profileBox.BorderStyle = BorderStyle.FixedSingle;
+            profileBox.Font = Theme.Body;
+            profileBox.Location = new Point(x + 130, y + 1); profileBox.Width = w - 130 - 160;
+            Button loadProfile = Theme.Button("Load title profile...", false);
+            loadProfile.Location = new Point(x + w - 152, y - 1); loadProfile.Size = new Size(152, 28);
+            loadProfile.Click += delegate { LoadProfile(); };
+            Controls.AddRange(new Control[] { profileLabel, profileBox, loadProfile });
             y += 42;
             if (!store.Has("resolution") && card.Gb > 0 && card.Gb < 11) store.Set("resolution", "1080");
-            if (!store.Has("dlss") && Settings.StreamlineDir(store).Length == 0) FindStreamline();
-            panel = new OptionsPanel(store, card, false, w);
-            panel.Location = new Point(x, y);
-            y += panel.Height + 4;
+            if (!invalidStreamline && !store.Has("dlss") && Settings.StreamlineDir(store).Length == 0) FindStreamline();
+            if (Settings.FidelityFxDir(store).Length == 0) FindFidelityFx();
+            // Landscape: the settings lists in a column of their own on the right, so the window fits a
+            // 1366x768 screen whole; the folders, further switches, the help text and Play stay on the left.
+            // Responsive: two columns when the screen's working area (at its scaling) is wide and tall enough
+            // for them, otherwise one column under the folders, which scrolls on a short screen (Scaling.Fit).
+            const int optW = 560, gap = 32;
+            Rectangle work = Screen.FromPoint(Cursor.Position).WorkingArea;
+            float k = Scaling.Dpi / 96f;
+            bool landscape = work.Width >= (int)((x + w + gap + optW + x + 16) * k) && work.Height >= (int)(700 * k);
+            int optX = landscape ? x + w + gap : x;
+            panel = new OptionsPanel(store, card, false, landscape ? optW : w);
+            int rightBottom = 0;
+            if (landscape)
+            {
+                panel.Location = new Point(optX, 22);
+                // The help text under the lists moves to the left column, where there is room for it.
+                panel.Controls.Remove(panel.Hint);
+                panel.Height -= 72;
+                rightBottom = 22 + panel.Height;
+            }
+            else
+            {
+                panel.Location = new Point(x, y);
+                y += panel.Height + 4;
+            }
             Label extraLabel = Theme.Label("Further switches", Theme.Body, Theme.Text);
             extraLabel.Location = new Point(x, y + 4);
             extraBox = new TextBox();
             extraBox.Multiline = true; extraBox.ScrollBars = ScrollBars.Vertical;
             extraBox.BackColor = Theme.Panel; extraBox.ForeColor = Theme.Text; extraBox.BorderStyle = BorderStyle.FixedSingle;
             extraBox.Font = Scaling.Font("Consolas", 9f);
-            extraBox.Location = new Point(x + 130, y); extraBox.Size = new Size(w - 130, 50);
+            extraBox.Location = new Point(x + 130, y); extraBox.Size = new Size(w - 130, landscape ? 110 : 50);
             extraBox.Text = store.Get("extra", "").Replace("\n", "\r\n");
             extraBox.Enter += delegate { panel.Hint.Text = "One NAME=value a line, for example AMBIENT=0.6 (VICTORY_ is put in front). The switches are described in the README and in the code where each is read. They override the lists above."; };
             extraBox.Leave += delegate { store.Set("extra", extraBox.Text.Replace("\r", "")); store.Save(); };
-            y += 60;
+            if (landscape)
+            {
+                y += 118;
+                panel.Hint.Location = new Point(x, y); panel.Hint.Size = new Size(w, 96);
+                y += 100;
+            }
+            else y += 60;
             status = new Label();
             status.Font = Theme.Small; status.ForeColor = Theme.Accent;
             status.Location = new Point(x, y); status.Size = new Size(w, 34);
@@ -1458,11 +1965,17 @@ namespace Foxhound
                 if (Recommended.Ask(this, store, card, false)) { panel.Fill(); status.Text = "The recommended settings are set."; }
             };
             Controls.AddRange(new Control[] { head, sub, recommend, panel, extraLabel, extraBox, status, play, keys, shortcut, logs, quit });
-            ClientSize = new Size(w + 2 * x, y + 62);
+            if (landscape) Controls.Add(panel.Hint);
+            ClientSize = landscape ? new Size(optX + optW + x, Math.Max(y + 62, rightBottom + 22)) : new Size(w + 2 * x, y + 62);
             AcceptButton = play;
             watch.Interval = 40;
             watch.Tick += delegate { Watch(); };
-            Shown += delegate { FirstStart(); };
+            Shown += delegate
+            {
+                if (!invalidStreamline) { FirstStart(); return; }
+                status.Text = "--streamline needs the unpacked SDK folder or the folder containing sl.interposer.dll.";
+                if (playAtOnce) { Console.Error.WriteLine(status.Text); Environment.ExitCode = 1; Close(); }
+            };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
                 store.Set("extra", extraBox.Text.Replace("\r", ""));
@@ -1470,7 +1983,80 @@ namespace Foxhound
                 if (game != null && !quitting) { e.Cancel = true; Hide(); }
             };
             ShowPaths();
+            Shown += delegate { CheckProfile(); };
             panel.Fill();
+        }
+
+        // Asks victory.exe whether a title profile is there for the chosen game, and shows it.
+        // (victory.exe hashes the game's executable, 100 MB and more: asked on a thread of its own, and the row
+        // says so meanwhile.)
+        void CheckProfile()
+        {
+            string exe = store.Get("game_exe", "");
+            if (exe.Length == 0 || !File.Exists(exe) || !File.Exists(Victory)) { ShowProfile("not-loaded"); return; }
+            profileBox.Text = "checking...";
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                string answer = AskVictory("title-profile status \"" + exe + "\"");
+                try { BeginInvoke((Action)delegate { ShowProfile(answer); }); }
+                catch (InvalidOperationException) { }
+            });
+        }
+
+        // Whether the profile's state is known yet (set by ShowProfile).
+        bool profileKnown;
+
+        void ShowProfile(string answer)
+        {
+            profileKnown = true;
+            Settings.ProfileState = answer;
+            string state = Settings.ProfileState;
+            if (state.StartsWith("loaded ")) profileBox.Text = "loaded";
+            else if (state.StartsWith("other-version ")) profileBox.Text = "for another version of the game: not loaded (" + Settings.NeedsProfile + ": 1440p, DLSS, FSR, 40/60 fps)";
+            else if (state.StartsWith("refused ")) profileBox.Text = "not loaded: " + state.Substring(8);
+            else profileBox.Text = "not loaded (" + Settings.NeedsProfile + ": 1440p and ultrawide output, DLSS, FSR, 40/60 fps)";
+            if (panel != null) panel.Fill();
+        }
+
+        // Lets the player choose a profile.toml (its tables beside it); victory.exe checks it against the game
+        // and copies it to %LOCALAPPDATA%\foxhound\profiles\<the game's hash>.
+        void LoadProfile()
+        {
+            string exe = store.Get("game_exe", "");
+            if (exe.Length == 0 || !File.Exists(exe)) { status.Text = "Choose the game folder first."; return; }
+            using (OpenFileDialog d = new OpenFileDialog())
+            {
+                d.Title = "Title profile (profile.toml, with its table files beside it)";
+                d.Filter = "Title profile|profile.toml|TOML files|*.toml";
+                if (d.ShowDialog(this) != DialogResult.OK) return;
+                string answer = AskVictory("title-profile install \"" + d.FileName + "\" \"" + exe + "\"");
+                if (answer.StartsWith("loaded ")) status.Text = "Title profile: loaded.";
+                else if (answer.StartsWith("other-version ")) status.Text = "Title profile: for another version of the game, not loaded.";
+                else status.Text = "Title profile: not loaded (" + answer + ").";
+            }
+            CheckProfile();
+        }
+
+        // One line from victory.exe (title-profile commands), or why there is none.
+        string AskVictory(string arguments)
+        {
+            try
+            {
+                using (Process p = new Process())
+                {
+                    p.StartInfo = Info(Victory, arguments, here, new Dictionary<string, string>());
+                    // (Its errors read as they come, so that a full pipe of them cannot hold up its output.)
+                    p.ErrorDataReceived += delegate { };
+                    p.Start();
+                    p.BeginErrorReadLine();
+                    string output = p.StandardOutput.ReadToEnd();
+                    if (!p.WaitForExit(60000)) return "victory.exe did not answer";
+                    foreach (string line in output.Split('\n'))
+                        if (line.Trim().Length > 0) return line.Trim();
+                    return "victory.exe gave no answer";
+                }
+            }
+            catch (Exception e) { return e.Message; }
         }
 
         TextBox PathRow(string label, int x, int y, int w, Action pick)
@@ -1494,6 +2080,8 @@ namespace Foxhound
             gameBox.Text = exe.Length > 0 ? Path.GetDirectoryName(exe) : "(not set)";
             string sl = Settings.StreamlineDir(store);
             streamlineBox.Text = sl.Length > 0 ? sl : "(not set: no DLSS)";
+            string ffx = Settings.FidelityFxDir(store);
+            fidelityfxBox.Text = ffx.Length > 0 ? ffx : "(not set: no FSR)";
             string cache = Settings.CacheDir(store);
             cacheBox.Text = cache.Length > 0 ? cache : "(default: " + Settings.DefaultCacheDir + ")";
         }
@@ -1508,7 +2096,7 @@ namespace Foxhound
             string exe = store.Get("game_exe", "");
             if (exe.Length == 0 || !File.Exists(exe))
             {
-                MessageBox.Show(this, "Welcome.\n\nChoose the folder that holds your own copy of the title (the folder with its .exe). It is asked once.", "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show(this, "Welcome.\n\nChoose the folder of the program to run (the folder with its .exe). It is asked once.", "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 PickGame();
             }
             if (store.Get("shortcut_made", "0") != "1" && File.Exists(store.Get("game_exe", "")))
@@ -1532,24 +2120,21 @@ namespace Foxhound
         {
             while (true)
             {
-                using (FolderBrowserDialog d = new FolderBrowserDialog())
+                string now = store.Get("game_exe", "");
+                string chosen = FolderForm.Ask(this, "The folder of the program to run (the folder with its .exe).", now.Length > 0 ? Path.GetDirectoryName(now) : "", false);
+                if (chosen == null) return;
+                // (The path of the .exe itself is taken too.)
+                string exe = File.Exists(chosen) ? Path.GetFullPath(chosen) : Directory.Exists(chosen) ? Settings.FindExecutable(chosen) : null;
+                if (exe != null)
                 {
-                    d.Description = "The folder that holds your own copy of the title (the folder with its .exe).";
-                    d.ShowNewFolderButton = false;
-                    string now = store.Get("game_exe", "");
-                    if (now.Length > 0) d.SelectedPath = Path.GetDirectoryName(now);
-                    if (d.ShowDialog(this) != DialogResult.OK) return;
-                    string exe = Settings.FindExecutable(d.SelectedPath);
-                    if (exe != null)
-                    {
-                        store.Set("game_exe", exe);
-                        store.Save();
-                        ShowPaths();
-                        status.Text = "";
-                        return;
-                    }
-                    if (MessageBox.Show(this, "The title's executable was not found in\n" + d.SelectedPath + "\n(nor one folder below). Choose another folder?", "Foxhound", MessageBoxButtons.RetryCancel, MessageBoxIcon.Warning) != DialogResult.Retry) return;
+                    store.Set("game_exe", exe);
+                    store.Save();
+                    ShowPaths();
+                    CheckProfile();
+                    status.Text = "";
+                    return;
                 }
+                if (MessageBox.Show(this, "No executable was found in\n" + chosen + "\n(nor one folder below). Choose another folder?", "Foxhound", MessageBoxButtons.RetryCancel, MessageBoxIcon.Warning) != DialogResult.Retry) return;
             }
         }
 
@@ -1581,18 +2166,69 @@ namespace Foxhound
                 string found = InterposerFolder(guess, 3);
                 if (found != null) { store.Set("streamline_dir", found); return; }
             }
-            if (!store.Has("dlss")) store.Set("dlss", "off");
+            // Off because no Streamline folder is known: marked, so that giving the folder later turns DLSS on, while
+            // a player's own "off" stays off.
+            if (!store.Has("dlss")) { store.Set("dlss", "off"); store.Set("dlss_off_no_folder", "1"); }
         }
 
         // The folder of the translated shaders and pipelines (several GB): another drive when C: is full.
+        static string Gb(long bytes)
+        {
+            return bytes >= (1L << 30) ? string.Format("{0:0.0} GB", bytes / (double)(1L << 30)) : string.Format("{0:0} MB", bytes / (double)(1L << 20));
+        }
+
+        // "Clear old": `victory caches` lists the shader translations of other builds in the cache
+        // folder (by the translator's stamp, apps\victory\src\caches.rs); after the player agrees,
+        // `victory caches --delete` removes them. This build's translations, the pipelines, the
+        // patched images and the data folder (the saves) are never touched.
+        void ClearOldCaches()
+        {
+            if (game != null) { status.Text = "Close the game first."; return; }
+            if (!File.Exists(Victory)) { status.Text = "victory.exe is not beside this launcher. Keep the files of the release together."; return; }
+            Directory.CreateDirectory(Store.LogDir);
+            string log = Path.Combine(Store.LogDir, "caches.log");
+            Dictionary<string, string> env = Settings.Environment_(store, card);
+            long[] found = new long[2];
+            long[] freed = new long[2];
+            List<string> kept = new List<string>();
+            Action<string> read = delegate(string line)
+            {
+                string[] parts = line.Split(' ');
+                long a, b;
+                if (parts.Length == 3 && (parts[0] == "total" || parts[0] == "deleted") && long.TryParse(parts[1], out a) && long.TryParse(parts[2], out b))
+                {
+                    long[] into = parts[0] == "total" ? found : freed;
+                    lock (into) { into[0] = a; into[1] = b; }
+                }
+                else if (parts.Length >= 2 && parts[0] == "kept") lock (kept) kept.Add(parts[1]);
+            };
+            Cursor = Cursors.WaitCursor;
+            int code;
+            try { code = RunTool("caches", env, log, read); }
+            finally { Cursor = Cursors.Default; }
+            if (code != 0) { status.Text = "The caches could not be looked at (see caches.log under Logs)."; return; }
+            if (found[1] == 0) { status.Text = "There are no translated shaders of other builds in the cache folder."; return; }
+            string where = Settings.CacheDir(store).Length > 0 ? Settings.CacheDir(store) : Settings.DefaultCacheDir;
+            string ask = string.Format(
+                "Translated shaders of other Foxhound builds take {0} in {1} ({2} folder(s)). This build does not use them.\n\n" +
+                "Remove them? This build's translated shaders, the pipelines and your saves are kept. An older build started again translates its shaders again (a few minutes, once).",
+                Gb(found[0]), Path.Combine(where, "shaders"), found[1]);
+            if (MessageBox.Show(this, ask, "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            Cursor = Cursors.WaitCursor;
+            try { code = RunTool("caches --delete", env, log, read); }
+            finally { Cursor = Cursors.Default; }
+            if (code != 0) { status.Text = "The old caches could not be removed (see caches.log under Logs)."; return; }
+            status.Text = "Freed " + Gb(freed[0]) + "." + (kept.Count > 0 ? " " + kept.Count + " item(s) were in use or read only and are kept (see caches.log)." : "");
+        }
+
         void PickCache()
         {
-            using (FolderBrowserDialog d = new FolderBrowserDialog())
             {
-                d.Description = "A folder for Foxhound's caches (translated shaders, pipelines: several GB). They are made again there on the next start (once). The old folder (" + Settings.DefaultCacheDir + " unless changed before) can then be deleted by hand. Choose the default folder to go back.";
-                d.ShowNewFolderButton = true;
-                if (d.ShowDialog(this) != DialogResult.OK) return;
-                string chosen = Path.GetFullPath(d.SelectedPath);
+                string asked = FolderForm.Ask(this, "A folder for Foxhound's caches (translated shaders, pipelines: several GB). They are made again there on the next start (once). The old folder (" + Settings.DefaultCacheDir + " unless changed before) can then be deleted by hand. Choose the default folder to go back.", store.Get("cache_dir", ""), true);
+                if (asked == null) return;
+                string chosen;
+                try { chosen = Path.GetFullPath(asked); Directory.CreateDirectory(chosen); }
+                catch (Exception) { MessageBox.Show(this, "That folder cannot be used:\n" + asked, "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
                 bool isDefault = string.Equals(chosen.TrimEnd(Path.DirectorySeparatorChar), Settings.DefaultCacheDir.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase);
                 store.Set("cache_dir", isDefault ? "" : chosen);
                 store.Save();
@@ -1600,21 +2236,48 @@ namespace Foxhound
             }
         }
 
+        // A FidelityFX folder found without asking: the one given to the layer, or "fidelityfx" beside Foxhound.
+        void FindFidelityFx()
+        {
+            foreach (string guess in new string[] { Environment.GetEnvironmentVariable("VICTORY_FIDELITYFX_DIR"), Path.Combine(here, "fidelityfx") })
+            {
+                if (string.IsNullOrEmpty(guess) || !Directory.Exists(guess)) continue;
+                string found = Settings.FfxFolder(guess, 4);
+                if (found != null && Settings.FfxProblem(found) == null) { store.Set("fidelityfx_dir", found); store.Save(); return; }
+            }
+        }
+
+        void PickFidelityFx()
+        {
+            string asked = FolderForm.Ask(this, "The folder of AMD's FidelityFX SDK (downloaded from AMD's GPUOpen and unpacked), or the folder holding its amd_fidelityfx_*_dx12.dll files.", store.Get("fidelityfx_dir", ""), false);
+            if (asked == null) return;
+            string found = Directory.Exists(asked) ? Settings.FfxFolder(asked, 4) : null;
+            string why = found == null ? "no " + Settings.FfxDlls[0] + " in that folder or below it" : Settings.FfxProblem(found);
+            if (why != null)
+            {
+                MessageBox.Show(this, "That folder cannot serve FSR: " + why + ".", "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            store.Set("fidelityfx_dir", found);
+            store.Save();
+            ShowPaths();
+            panel.Fill();
+        }
+
         void PickStreamline()
         {
-            using (FolderBrowserDialog d = new FolderBrowserDialog())
             {
-                d.Description = "The folder of NVIDIA's Streamline SDK (the one you downloaded from NVIDIA and unpacked; its bin\\x64 holds sl.interposer.dll).";
-                d.ShowNewFolderButton = false;
-                if (d.ShowDialog(this) != DialogResult.OK) return;
-                string found = InterposerFolder(d.SelectedPath, 3);
+                string asked = FolderForm.Ask(this, "The folder of NVIDIA's Streamline SDK (the one you downloaded from NVIDIA and unpacked; its bin\\x64 holds sl.interposer.dll).", store.Get("streamline_dir", ""), false);
+                if (asked == null) return;
+                string found = Directory.Exists(asked) ? InterposerFolder(asked, 3) : null;
                 if (found == null)
                 {
                     MessageBox.Show(this, "No sl.interposer.dll in that folder or below it.", "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
                 store.Set("streamline_dir", found);
-                if (store.Get("dlss", "off") == "off") store.Set("dlss", "quality");
+                if (store.Get("dlss", "off") == "off" && store.Get("dlss_off_no_folder", "") == "1") store.Set("dlss", "balanced");
+                store.Set("dlss_off_no_folder", "");
                 store.Save();
                 ShowPaths();
                 panel.Fill();
@@ -1646,8 +2309,18 @@ namespace Foxhound
             if (!File.Exists(Victory)) { status.Text = "victory.exe is not beside this launcher."; return; }
             string exe = store.Get("game_exe", "");
             if (exe.Length == 0 || !File.Exists(exe)) { PickGame(); exe = store.Get("game_exe", ""); if (exe.Length == 0 || !File.Exists(exe)) return; }
+            // (A start at once, from a shortcut: the profile's state before the switches are made of it.)
+            if (!profileKnown) ShowProfile(AskVictory("title-profile status \"" + exe + "\""));
             string memory = MemoryCheck.Warning();
             if (memory != null && MessageBox.Show(this, memory, "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            string away = D3d12Check.Away(here);
+            if (away != null) { MessageBox.Show(this, away, "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Warning); status.Text = "victory.exe is not beside Foxhound.exe."; return; }
+            bool fetchD3d12 = D3d12Check.Missing(here);
+            if (fetchD3d12 && MessageBox.Show(this, D3d12Check.Question, "Foxhound", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            {
+                status.Text = "On Windows 10 the game needs Microsoft's Direct3D 12 runtime beside victory.exe.";
+                return;
+            }
             Dictionary<string, string> env = Settings.Environment_(store, card);
             env["VICTORY_GAME_DIR"] = Path.GetDirectoryName(exe);
             string console = Settings.SeriesS(store) ? "series-s" : "series-x";
@@ -1657,7 +2330,7 @@ namespace Foxhound
             loading.Cancelled += delegate { cancelled = true; EndProcess(tool); EndProcess(game); };
             loading.Show();
             Hide();
-            Thread t = new Thread(delegate() { Prepare(exe, console, env); });
+            Thread t = new Thread(delegate() { Prepare(exe, console, env, fetchD3d12); });
             t.IsBackground = true;
             t.Start();
         }
@@ -1673,22 +2346,45 @@ namespace Foxhound
             Ui(delegate { if (loading != null) loading.Show_(stage, detail, done, total); });
         }
 
+        // An unattended preparation has no launcher window to return to on failure.
+        void PrepareFailed(string message, int code)
+        {
+            Ui(delegate
+            {
+                if (prepareOnly) { Environment.ExitCode = code; Application.Exit(); }
+                else BackToLauncher(message);
+            });
+        }
+
         // (Worker thread.) Shaders, pipelines, then the title.
-        void Prepare(string exe, string console, Dictionary<string, string> env)
+        void Prepare(string exe, string console, Dictionary<string, string> env, bool fetchD3d12)
         {
             try
             {
                 Directory.CreateDirectory(Store.LogDir);
+                if (fetchD3d12)
+                {
+                    Stage("Fetching Microsoft's Direct3D 12 runtime", "Windows 10 needs it: about 20 MB from nuget.org, once.", -1, 0);
+                    int got = RunTool("get-d3d12", env, Path.Combine(Store.LogDir, "get-d3d12.log"), delegate(string line) { });
+                    if (cancelled) { PrepareFailed("Cancelled.", 1); return; }
+                    if (got != 0 || D3d12Check.Missing(here)) { PrepareFailed("Microsoft's Direct3D 12 runtime could not be fetched (see get-d3d12.log under Logs).", got == 0 ? 1 : got); return; }
+                }
                 Dictionary<string, string> toolEnv = new Dictionary<string, string>(env, StringComparer.OrdinalIgnoreCase);
                 // The tools cannot ask the card as a run does: NVIDIA and Intel cards run waves of
                 // 32 lanes, AMD cards the console's 64.
                 if (!card.Amd) toolEnv["VICTORY_HOST_WAVE"] = "32";
+                // The shader tools load the same title profile as the run, from this executable.
+                toolEnv["VICTORY_TITLE_EXE"] = exe;
                 FileInfo layer = new FileInfo(Victory);
                 List<string> parts = new List<string>();
                 foreach (KeyValuePair<string, string> p in toolEnv)
                     if (Array.IndexOf(Settings.NotOfShaders, p.Key.ToUpperInvariant()) < 0) parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);
-                string stamp = layer.Length + " " + layer.LastWriteTimeUtc.Ticks + " " + Path.GetDirectoryName(exe) + " " + string.Join(" ", parts.ToArray());
+                // The title profile decides translations too (its key is in the shader cache's): loading one
+                // or another makes the shaders translate ahead again.
+                string profileFile = Settings.ProfileLoaded ? Path.Combine(Settings.ProfileState.Substring(7), "profile.toml") : "";
+                string profileStamp = profileFile.Length > 0 && File.Exists(profileFile) ? Settings.ProfileState + " " + File.GetLastWriteTimeUtc(profileFile).Ticks : "no-profile";
+                string stamp = layer.Length + " " + layer.LastWriteTimeUtc.Ticks + " " + Path.GetDirectoryName(exe) + " " + profileStamp + " " + string.Join(" ", parts.ToArray());
                 string stampFile = Path.Combine(Store.Dir, "prepared.txt");
                 string before = File.Exists(stampFile) ? File.ReadAllText(stampFile) : "";
                 string prepLog = Path.Combine(Store.LogDir, "prepare.log");
@@ -1698,19 +2394,19 @@ namespace Foxhound
                 {
                     int total = 0;
                     int.TryParse(store.Get("shader_total", "0"), out total);
-                    // The title 1.0.2.1 has 25,758 (before a first pass has counted them here).
+                    // The supported build has 25,758 (before a first pass has counted them here).
                     if (total == 0) total = 25758;
                     int last = 0;
-                    Stage("Translating the title's shaders", "Once per version of Foxhound and set of switches: a few minutes.", -1, 0);
+                    Stage("Translating the program's shaders", "Once per version of Foxhound and set of switches: a few minutes.", -1, 0);
                     int code = RunTool("shaders \"" + Path.GetDirectoryName(exe) + "\"", toolEnv, prepLog, delegate(string line)
                     {
                         Match m = Regex.Match(line, @"^(\d+) shaders in the cache");
                         if (!m.Success) return;
                         last = int.Parse(m.Groups[1].Value);
-                        Stage("Translating the title's shaders", string.Format("{0:N0} shaders done, {1:0} s. Once per version of Foxhound and set of switches.", last, (DateTime.Now - began).TotalSeconds), last, total);
+                        Stage("Translating the program's shaders", string.Format("{0:N0} shaders done, {1:0} s. Once per version of Foxhound and set of switches.", last, (DateTime.Now - began).TotalSeconds), last, total);
                     });
-                    if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
-                    if (code != 0) { Ui(delegate { BackToLauncher("The shaders could not be translated (see prepare.log under Logs). Is the game folder right?"); }); return; }
+                    if (cancelled) { PrepareFailed("Cancelled.", 1); return; }
+                    if (code != 0) { PrepareFailed("The shaders could not be translated (see prepare.log under Logs). Is the game folder right?", code); return; }
                     File.WriteAllText(stampFile, stamp);
                     if (last > 0) { int t = last; Ui(delegate { store.Set("shader_total", t.ToString()); store.Save(); }); }
                 }
@@ -1718,7 +2414,7 @@ namespace Foxhound
                 Stage("Compiling pipelines", "Those earlier runs asked for. Seconds; much longer after an update of Foxhound or of the graphics driver.", -1, 0);
                 int known = -1;
                 Ui(delegate { if (loading != null) loading.CanSkip(true); });
-                RunTool("warm", toolEnv, prepLog, delegate(string line)
+                int warmCode = RunTool("warm", toolEnv, prepLog, delegate(string line)
                 {
                     Match k = Regex.Match(line, @"^(\d+) pipelines known");
                     if (k.Success) known = int.Parse(k.Groups[1].Value);
@@ -1732,13 +2428,14 @@ namespace Foxhound
                     Stage("Compiling pipelines", string.Format("{0:N0} of {1:N0}, {2}.", done, all, rest) + slow, done, all);
                 });
                 Ui(delegate { if (loading != null) loading.CanSkip(false); });
-                if (cancelled) { Ui(delegate { BackToLauncher("Cancelled."); }); return; }
+                if (cancelled) { PrepareFailed("Cancelled.", 1); return; }
                 if (prepareOnly)
                 {
+                    if (warmCode != 0) { PrepareFailed("Pipeline preparation did not finish (see prepare.log under Logs).", warmCode); return; }
                     Ui(delegate { if (loading != null) { loading.Close(); loading = null; } Application.Exit(); });
                     return;
                 }
-                Stage("Starting the title", known == 0
+                Stage("Starting the program", known == 0
                     ? "First run on this PC: every scene compiles its pipelines the first time it is shown. The first scene keeps the loading picture while they are made (up to two minutes); later ones can be slow and miss objects for about a minute. This is remembered; the next start compiles them here, ahead. F1 while playing: settings."
                     : "The window appears in about half a minute. F1 while playing: settings, restart, quit.", -1, 0);
                 Ui(delegate { Start(exe, console, env); });
@@ -1746,7 +2443,7 @@ namespace Foxhound
             catch (Exception e)
             {
                 string text = e.Message;
-                Ui(delegate { BackToLauncher("Could not prepare: " + text); });
+                PrepareFailed("Could not prepare: " + text, 1);
             }
         }
 
@@ -1788,7 +2485,9 @@ namespace Foxhound
                 p.BeginOutputReadLine(); p.BeginErrorReadLine();
                 p.WaitForExit();
                 tool = null;
-                return p.ExitCode;
+                int code = p.ExitCode;
+                if (code != 0) w.WriteLine("victory.exe exited with code " + code);
+                return code;
             }
         }
 
@@ -1849,7 +2548,7 @@ namespace Foxhound
             }
             catch (Exception e)
             {
-                BackToLauncher("The title could not be started: " + e.Message);
+                BackToLauncher("The program could not be started: " + e.Message);
             }
         }
 
@@ -1898,8 +2597,8 @@ namespace Foxhound
                 try { code = game.ExitCode; } catch (InvalidOperationException) { }
                 if (quitting) { Application.Exit(); return; }
                 BackToLauncher(window == IntPtr.Zero
-                    ? "The title ended before its window appeared (code " + code + ")." + LastError() + " The rest is at the end of the newest log (Logs)."
-                    : "The title ended (code " + code + "). Log: " + Path.GetFileName(logPath));
+                    ? "The program ended before its window appeared (code " + code + ")." + LastError() + " The rest is at the end of the newest log (Logs)."
+                    : "The program ended (code " + code + "). Log: " + Path.GetFileName(logPath));
                 return;
             }
             if (window == IntPtr.Zero)
@@ -2012,6 +2711,14 @@ namespace Foxhound
                 {
                     MessageBox.Show("Foxhound is running already (press F1 in the game for its settings).", "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
+                }
+                // FSR upscaling did not start in the last game (the game leaves this note): the
+                // advice once, then the note goes.
+                string fsrNote = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "fsr-could-not-start.txt");
+                if (File.Exists(fsrNote))
+                {
+                    try { File.Delete(fsrNote); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                    MessageBox.Show("FSR could not start on this driver in the last game; the picture was stretched from the lower internal size instead, so it looked softer.\n\nTurn FSR off here, or update the graphics driver.", "Foxhound", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
                 Application.Run(new MainForm(args));
             }

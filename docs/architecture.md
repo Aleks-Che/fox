@@ -21,7 +21,7 @@
                                          victory-shader ◄─► cache_dir
 ```
 
-Shaders are translated when the title creates a pipeline, from the bytes it
+Shaders are translated when the program creates a pipeline, from the bytes it
 passes, wherever it loaded them from (executable, archive, memory).
 Converting them ahead of time from files is only a warm-up.
 
@@ -31,13 +31,13 @@ Converting them ahead of time from files is only a warm-up.
 |-------|------|
 | `victory-core` | config, asset-policy guard, logging |
 | `victory-pe` | read-only PE32+ and import-library analysis |
-| `victory-loader` | prepare, map, bind and start the title image |
+| `victory-loader` | prepare, map, bind and start the program image |
 | `victory-hle` | console API implementations, host pass-through policy |
 | `victory-gpu` | D3D12.X objects, command lists and GPU memory → host D3D12 |
 | `victory-shader` | Xbox shader containers → host shaders |
 | `victory-formats` | the GPU's texture layouts (sizes, tiling, detiling), BCPack, audio codecs |
 | `victory-pipeline` | converter trait, content-addressed cache |
-| `victory-game` | the title-specific formats, build identities, hooks |
+| `victory-game` | the program-specific formats, build identities, hooks |
 | `apps/victory` | command-line front end |
 | `xtask` | asset-policy check, git hooks |
 | `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
@@ -47,11 +47,11 @@ any Xbox Series title.
 
 ## Import resolution
 
-For every `dll!function` the title imports, in order:
+For every `dll!function` the program imports, in order:
 
 1. our implementation in `victory-hle::modules` (always wins);
 2. the host's own function, if `HostPolicy` allows that DLL;
-3. an export of a DLL the title ships beside its executable, mapped like
+3. an export of a DLL the program ships beside its executable, mapped like
    the executable (only DLLs neither of the above serves);
 4. a generated stub that names the import when called (`--unimplemented
    trap` breaks into the debugger and aborts; `zero` logs once and returns 0).

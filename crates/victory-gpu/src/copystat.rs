@@ -460,12 +460,12 @@ mod command_tests {
     fn commands_are_named_by_their_pipeline() {
         use super::command_key;
         assert_eq!(
-            command_key("dispatch 182x1x1 [compute 24f989b98dcb03f0] | 24f989b98dcb03f0: u4=0xa6b080 [heap 341380: x]"),
-            "dispatch [compute 24f989b98dcb03f0]"
+            command_key("dispatch 182x1x1 [compute 0123456789abcdef] | 0123456789abcdef: u4=0xa6b080 [heap 341380: x]"),
+            "dispatch [compute 0123456789abcdef]"
         );
         assert_eq!(
-            command_key("indirect kind 10 max 1 at 0xd9358fce0 [mesh 0750cb2d975c7563, pixel 085d374c5a795549] | t"),
-            "indirect [mesh 0750cb2d975c7563, pixel 085d374c5a795549]"
+            command_key("indirect kind 10 max 1 at 0xd9358fce0 [mesh 1111222233334444, pixel 5555666677778888] | t"),
+            "indirect [mesh 1111222233334444, pixel 5555666677778888]"
         );
         assert_eq!(command_key("texture upload 0x271b61c28b0 (2048x2048x1 f99 mips 10) sub 0"), "texture upload");
         assert_eq!(command_key("alias copy of 0x26f66aca780 into 0x26fbdc93890"), "alias copy");
@@ -756,13 +756,8 @@ fn log_memory() {
     let census = crate::resource::census();
     let kinds: Vec<u64> = crate::resource::KINDS.iter().map(|k| k.load(Relaxed)).collect();
     let card = crate::host::host()
-        .and_then(|h| h.video_memory())
+        .and_then(|h| h.sample_video_memory(Some("with the memory line")))
         .unwrap_or_default();
-    // Everything the system says of the two memory groups, beside the
-    // budget and use the lines below print.
-    if let Some(h) = crate::host::host() {
-        h.log_video_memory("with the memory line");
-    }
     // What else holds memory: the map, on a thread of its own, with every
     // sixth line; and what the shader table and the pipeline library keep.
     static LINES: AtomicU64 = AtomicU64::new(0);
@@ -915,6 +910,10 @@ fn log_memory() {
         mb(own[3]),
         own[7],
     );
+    // Tiled windows (`VICTORY_WINDOWS_TILED`), when on.
+    if let Some(line) = crate::shadow::tiled_line() {
+        tracing::info!("memory, {line}");
+    }
     // Round 2: what the view table still holds and what goes around it,
     // what host lists cost, the card's share that is the layer's own or
     // the title's no more, and which big blocks are ours.
@@ -1236,7 +1235,7 @@ pub(crate) fn log(frames: f64) {
     );
     tracing::info!(
         "waits for the write trackers' locks per frame, all threads (number, time): {}",
-        crate::watch::lock_waits(frames as f64)
+        crate::watch::lock_waits(frames)
     );
     let [copies, blocks, opened, stores, unknown, full, stayed, copied_same, records] =
         [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|n| crate::titlewrite::DONE[n].load(std::sync::atomic::Ordering::Relaxed));

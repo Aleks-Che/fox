@@ -64,14 +64,7 @@ pub(super) struct Placed {
 impl Placed {
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
-        let source = touches(written, self.src, self.src + self.len);
-        if source && self.from.is_some() {
-            return Waits::Yes;
-        }
-        match source || touches(written, self.dst, self.dst + self.len) {
-            true => Waits::ForReaders,
-            false => Waits::No,
-        }
+        waits_for(self.dst, self.src, self.len, self.from.is_some(), written)
     }
 
     /// At submission, in the order of the steps: the list's upload memory
@@ -103,6 +96,19 @@ impl Placed {
 /// Whether a copy waits for flights before its submission is prepared: not;
 /// yes, as it takes a source on the CPU that they may write; or only if
 /// another step of the submission reads its destination on the CPU.
+/// [`Placed::waits`] of a copy of `len` bytes from `src` to `dst`, through upload memory if
+/// `uploads`.
+pub(super) fn waits_for(dst: usize, src: usize, len: usize, uploads: bool, written: &[(usize, usize)]) -> Waits {
+    let source = touches(written, src, src + len);
+    if source && uploads {
+        return Waits::Yes;
+    }
+    match source || touches(written, dst, dst + len) {
+        true => Waits::ForReaders,
+        false => Waits::No,
+    }
+}
+
 pub(super) enum Waits {
     No,
     ForReaders,

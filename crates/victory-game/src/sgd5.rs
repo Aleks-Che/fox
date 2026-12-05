@@ -151,7 +151,7 @@ mod tests {
         let mut file = MAGIC.to_vec();
         file.extend_from_slice(&[1, 2, 3, 4]);
         file.extend(record_bytes(
-            "VS_Blit_0011aabb_Wrapped",
+            "VS_Copy_0011aabb_Wrapped",
             0x32,
             b"first container",
         ));
@@ -162,7 +162,7 @@ mod tests {
         assert!(is_sgd5(&file));
         let found: Vec<_> = records(&file).collect();
         assert_eq!(found.len(), 2);
-        assert_eq!(found[0].name, Some("VS_Blit_0011aabb_Wrapped"));
+        assert_eq!(found[0].name, Some("VS_Copy_0011aabb_Wrapped"));
         assert_eq!(found[0].kind, 0x32);
         assert_eq!(found[0].unpack().as_deref(), Some(&b"first container"[..]));
         assert_eq!(found[1].name, Some(long.as_str()));

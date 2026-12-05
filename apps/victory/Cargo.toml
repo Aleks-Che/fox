@@ -15,6 +15,7 @@ victory-hle.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
 victory-game.workspace = true
 victory-formats.workspace = true
+victory-profile.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
@@ -33,3 +34,6 @@ diagnostics = [
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

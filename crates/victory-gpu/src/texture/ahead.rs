@@ -104,9 +104,8 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
-    let most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
     if !crate::residency::allow_staging_growth(false)
-        || BYTES.load(Relaxed) >= most
+        || busy()
         || copy.flags() & 0x7 != 0
         || copy.state.load(Relaxed) != 0
         || copy.grown.load(Relaxed)
@@ -114,7 +113,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
         || !crate::pool::fresh(&copy.texture)
         || super::host_wrote(resource as usize)
-        || crate::resource::alias_of(resource).is_some()
+        || crate::resource::is_aliased(resource)
     {
         return turned_down();
     }
@@ -145,8 +144,52 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
 
 /// Sends a job of [`take`] on its way.
 pub(crate) fn send(job: &Arc<Job>) {
+    *OUT.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
     QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
     QUEUE.1.notify_one();
+}
+
+/// Jobs sent and not finished yet, what waits for them called included.
+static OUT: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// The bytes on their way at most ([`MOST`]).
+fn most() -> u64 {
+    if crate::residency::limited_host_ram() { 32 << 20 } else { MOST }
+}
+
+/// Whether [`take`] turns down every texture now for the bytes on their way.
+pub(crate) fn busy() -> bool {
+    BYTES.load(Relaxed) >= most()
+}
+
+/// Waits until [`busy`] is not, or until `until`, or until a list wants the
+/// texture pass (`crate::host::aside::TEXTURE_PASS_WANTED`: the pass beside
+/// the lists must not keep it waiting); whether it is not busy.
+pub(crate) fn wait_room(until: std::time::Instant) -> bool {
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    while busy() {
+        let now = std::time::Instant::now();
+        if now >= until || crate::host::aside::TEXTURE_PASS_WANTED.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            return false;
+        }
+        let wait = (until - now).min(std::time::Duration::from_millis(5));
+        way = LANDED.wait_timeout(way, wait).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    true
+}
+
+/// Waits until every job sent has run and called what waited for it, or
+/// until `until`; whether they have.
+pub(crate) fn wait_idle(until: std::time::Instant) -> bool {
+    let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *out > 0 {
+        let now = std::time::Instant::now();
+        if now >= until {
+            return false;
+        }
+        out = OUT.1.wait_timeout(out, until - now).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    true
 }
 
 /// Waits until every upload currently on its way here has finished copying
@@ -345,6 +388,11 @@ fn finish(jobs: Vec<Arc<Job>>) {
         way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
         LANDED.notify_all();
+    }
+    {
+        let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+        *out = out.saturating_sub(jobs.len() as u64);
+        OUT.1.notify_all();
     }
     crate::descriptor::host::flip_now();
 }

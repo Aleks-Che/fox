@@ -2,7 +2,7 @@
 
 A diagnostics build can write down one frame's D3D12 work (what the host
 layer sends to the card, and the memory it reads) and run it again without
-the title, to see where the card's time goes and to try changes in seconds.
+the program, to see where the card's time goes and to try changes in seconds.
 Code: `crates/victory-gpu/src/replay`.
 
 ## Recording
@@ -23,7 +23,7 @@ were all recorded; the next frame is captured: everything sent to the drawing
 queue between two presents (the first may be the swap chain's own work for
 the frame before). One capture per process. At the frame's first submission
 the card is drained and its memory copied out; before each later one the card
-is drained again and what the CPU changed is written. The title stands still
+is drained again and what the CPU changed is written. The program stands still
 meanwhile. `frame recorder: the frame is captured` in the log and `frame.bin`
 in the folder mean it is done; `failed.txt` that it failed.
 
@@ -31,19 +31,19 @@ in the folder mean it is done; `failed.txt` that it failed.
 (and in every replay's report). Only the line with the totals, waits of the
 drawing queue and lists of another queue (the relay's copies) are expected.
 
-Measured on a made-up frame of a title's size (12,000 resources, 1.5 million
+Measured on a made-up frame of a large program's size (12,000 resources, 1.5 million
 views, 30 submissions, 40,000 calls): a frame takes 3-10 ms more with the
 recorder on, the capture stands still for 5.4 s and is 9 GB (8 GB of the card's
 memory at 2.3 GB/s, 1 GB the CPU wrote). The recorder holds a copy of the
 memory both sides see that the frame reads, and 1 GB or more of read-back
 buffers, until it is done.
 
-In a real frame of the title the capture can be much slower (foxhound #18:
+In a real frame of the program the capture can be much slower (foxhound #18:
 1.27 GB written in 30 s on an RTX 5060 Ti with `VICTORY_RELAY=2`), and the
 title ends itself when one of its threads has not moved for 30 s. So the
 capture of the card's memory is given up after `VICTORY_RECORD_LIMIT_S`
 seconds (20 when unset; 0: no limit): `failed.txt` says how far it got, the
-recorder stops, and the title goes on.
+recorder stops, and the program goes on.
 
 ## Running it
 
@@ -53,7 +53,7 @@ recorder stops, and the title goes on.
 capture. Each loop puts back what the one before changed and sends the frame
 without waiting between submissions. Reported, from timestamps on the card:
 the frame (first list's start to last list's end), each submission, copies
-that stand for what the CPU wrote between submissions (not the title's cost),
+that stand for what the CPU wrote between submissions (not the program's cost),
 and gaps. With `--timing detailed`, each command: sums by kind and the
 costliest pipelines with the names the runtime logs and their DXIL hashes
 (blake3). A command's time is from the end of the one before to its own end:
@@ -76,7 +76,7 @@ with the presented one.
 | `--only 3..7` | runs these lists; of the others only barriers |
 | `--no-merge` | copies of what the CPU wrote also overwrite the card's own results (below) |
 | `--skip-shader <text>` | leaves out what runs pipelines with the text in their name or DXIL hash (repeatable) |
-| `--shaders <folder>` | takes shaders from the folder where it has them: `<hash>.dxil`, by the hash the runtime names the title's shader by (a pass of ours: its own DXIL hash); with `--compare --shaders-b <folder>` a second set, turn by turn with the first |
+| `--shaders <folder>` | takes shaders from the folder where it has them: `<hash>.dxil`, by the hash the runtime names the program's shader by (a pass of ours: its own DXIL hash); with `--compare --shaders-b <folder>` a second set, turn by turn with the first |
 | `--retranslate <folder>` | only writes that folder: the capture's shaders translated by this build with the `VICTORY_*` switches of this run (`--view-limit`, `--raw-views`: the view heap's null slot and where raw views start, as the capture's shaders have them) |
 | `--no-restore` | leaves what a loop changed, and makes no copies to restore from (of a capture that does not fit in the card's memory with them) |
 | `--pace <ms>` | a wait after each submission sent: the card stands idle between them, as in a game that prepares the next one |
@@ -86,7 +86,7 @@ with the presented one.
 
 Use the median of several loops; the first is slower. An experiment that
 leaves out waits or work can draw another picture and, with wild data, lose
-the device: save work in other programs first. Do not run the title at the
+the device: save work in other programs first. Do not run the program at the
 same time.
 
 ## What draws a pixel
@@ -115,7 +115,7 @@ unseen". Copies of 3D textures' targets are of the slice drawn to.
 
 ## Runs that differ
 
-Shaders that give out places with atomics (the title's culling) give other
+Shaders that give out places with atomics (the program's culling) give other
 ones in every run. The host layer brings such results to title memory and
 sends 64 KiB pieces of it up again, so the recorded copies hold the recorded
 run's results. Put over a replay's own, lists and what points into them are of

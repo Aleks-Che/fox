@@ -19,6 +19,7 @@ use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
+pub(crate) mod query_count;
 pub(crate) mod thin;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
@@ -109,9 +110,9 @@ struct List {
     graphics_root_headers: [u32; 128],
     compute_root_headers: [u32; 128],
     pipeline_shadow: [u32; 8],
-    /// Newer titles' lists are larger: the title's state flush
-    /// (title+0x32786) copies a pipeline's 32 bytes to +0x544..+0x564 and
-    /// tests +0x548, so its layout runs past 0x560. Its size is unknown;
+    /// Newer titles' lists are larger: a title's state flush copies a
+    /// pipeline's 32 bytes to +0x544..+0x564 of the list and tests +0x548,
+    /// so the list's layout runs past 0x560. Its size is unknown;
     /// this keeps our fields clear of whatever the title writes there.
     newer: [u32; 256],
     /// Ours, after the console layout: memory handed out by
@@ -302,7 +303,7 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
-/// their preludes and buffers, 12 % of the submitting thread in the opening,
+/// their preludes and buffers, 12 % of the submitting thread in the first scene,
 /// profile cpu-1), and the most upload memory they may keep
 /// between them (a list keeps scratch chunks over a reset only while lists
 /// do not share them, `VICTORY_SCRATCH_POOL=0`).
@@ -1004,6 +1005,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         let Some(list) = host_list(this) else {
             return;
         };
+        crate::host::prof::mark(list, crate::host::prof::COPY, 0, String::new);
         if let (Some(to), Some(from)) = (
             crate::resource::host_resource(dst),
             crate::resource::host_resource(src),
@@ -1309,15 +1311,53 @@ fn read_back(
     if dst.kind != FOOTPRINT || src.kind == FOOTPRINT {
         return Err("not a texture subresource into a placed footprint");
     }
-    if (x, y, z) != (0, 0, 0) {
-        return Err("a destination corner other than the footprint's");
-    }
     let host = crate::host::host().ok_or("no host")?;
-    let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an unknown format")?;
-    // The title's buffer holds every row at its own pitch.
-    let bytes = pitch * (rows - 1) + row;
-    let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let (footprint, size, offset, shape) = if readback_regions() {
+        // Only the rows and slices of the box land in the title's buffer, at
+        // the destination corner; its padding and the texels around the box
+        // stay as they were (a whole footprint's rows were written, and a
+        // corner other than its own was refused). After VIctory-NVIDIA
+        // bbefd8cf (NemesisDawn, GPL-3.0-or-later, as this).
+        // SAFETY: the title passes no box or six coordinates in the host's layout.
+        let extent = if let Some(&[left, top, front, right, bottom, back]) = unsafe { source_box.as_ref() } {
+            if right <= left || bottom <= top || back <= front {
+                return Ok(());
+            }
+            [right - left, bottom - top, back - front]
+        } else {
+            // No box: the source subresource, which may be smaller than the
+            // destination's footprint.
+            let mut layout = windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut total = 0;
+            let sub = src.footprint.offset as u32;
+            // SAFETY: a live texture; room for one footprint.
+            let desc = unsafe { texture.GetDesc() };
+            unsafe { host.device.GetCopyableFootprints(&desc, sub, 1, 0, Some(&mut layout), None, None, Some(&mut total)) };
+            if total == u64::MAX || desc.MipLevels == 0 {
+                return Err("an unknown source subresource");
+            }
+            let level = sub % u32::from(desc.MipLevels);
+            let width = u32::try_from((desc.Width >> level).max(1)).map_err(|_| "a source too wide")?;
+            let height = (desc.Height >> level).max(1);
+            [layout.Footprint.Width.min(width), layout.Footprint.Height.min(height), layout.Footprint.Depth]
+        };
+        dst.footprint.readback_region([x, y, z], extent).ok_or("a box that does not fit the destination")?
+    } else {
+        if (x, y, z) != (0, 0, 0) {
+            return Err("a destination corner other than the footprint's");
+        }
+        let (footprint, [size, row, rows, pitch]) = dst.footprint.host_rows().ok_or("an unknown format")?;
+        let shape = crate::resource::ReadbackRows {
+            row: row as usize,
+            rows: rows as usize,
+            depth: 1,
+            pitch: pitch as usize,
+            slice_pitch: (rows * pitch) as usize,
+        };
+        (footprint, size, dst.footprint.offset, shape)
+    };
+    let data = buffer_range(dst.resource, offset, shape.guest_bytes() as u64).ok_or("a destination outside its buffer")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -1335,8 +1375,8 @@ fn read_back(
     #[cfg(feature = "diagnostics")]
     list.note_op(|| {
         format!(
-            "read back of {:?} sub {} into buffer {:?}+{:#x}: {rows} rows of {row} bytes",
-            src.resource, src.footprint.offset as u32, dst.resource, dst.footprint.offset
+            "read back of {:?} sub {} into buffer {:?}+{:#x}: {} slices of {} rows of {} bytes",
+            src.resource, src.footprint.offset as u32, dst.resource, offset, shape.depth, shape.rows, shape.row
         )
     });
     // SAFETY: an open list; both locations in the host's layout (asserted
@@ -1346,8 +1386,18 @@ fn read_back(
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
-    list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    list.defer_read_back(buffer, data, shape);
     Ok(())
+}
+
+/// Whether a read back lands only the box it copies, at the destination's
+/// corner (`VICTORY_READBACK_REGION`, on unless `=0`: every row of the
+/// destination's footprint, and a corner other than its own refused, as
+/// before).
+#[cfg(windows)]
+fn readback_regions() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READBACK_REGION").is_none_or(|v| v != "0"))
 }
 
 #[allow(clippy::too_many_arguments)] // the method's own arguments
@@ -1576,9 +1626,49 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     let _ = (this, x, y, z, flags);
 }
 
-/// `BeginQuery`/`EndQuery(heap, type, index)`: queries are answered when
-/// resolved.
-extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
+/// `BeginQuery(heap, type, index)`: queries are answered when resolved
+/// (counted with `VICTORY_QUERY_COUNT=1`, [`query_count`]). With
+/// `VICTORY_QUERIES=1` an occlusion query (types 0 and 1) runs on the card
+/// (`crate::query::occlusion`).
+pub(super) extern "system" fn query_begin(this: This, heap: This, kind: u32, index: u32) {
+    if query_count::on() {
+        query_count::begin(kind);
+    }
+    #[cfg(windows)]
+    if kind <= 1
+        && crate::query::occlusion::enabled()
+        && let Some(list) = host_list(this)
+    {
+        // (A title list is a direct host list, which occlusion queries need.)
+        // SAFETY: a type query on an open list.
+        debug_assert!(unsafe { list.list.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT);
+        let native = list.queries.lock().unwrap_or_else(|e| e.into_inner()).begin(&list.list, heap, kind, index);
+        if let Some(native) = native {
+            list.keep(&native);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, index);
+}
+
+/// `EndQuery(heap, type, index)`: as [`query_begin`].
+pub(super) extern "system" fn query_end(this: This, heap: This, kind: u32, index: u32) {
+    if query_count::on() {
+        query_count::end(kind);
+    }
+    #[cfg(windows)]
+    if kind <= 1
+        && crate::query::occlusion::enabled()
+        && let Some(list) = host_list(this)
+    {
+        let native = list.queries.lock().unwrap_or_else(|e| e.into_inner()).end(&list.list, heap, kind, index);
+        if let Some(native) = native {
+            list.keep(&native);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (this, heap, index);
+}
 
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Timestamps
@@ -1589,9 +1679,9 @@ extern "system" fn query_mark(_: This, _heap: This, _kind: u32, _index: u32) {}
 /// not measured ones (time spans come out as the submission's length).
 extern "system" fn resolve_queries(
     this: This,
-    _heap: This,
+    heap: This,
     kind: u32,
-    _first: u32,
+    first: u32,
     count: u32,
     buffer: This,
     offset: u64,
@@ -1616,7 +1706,37 @@ extern "system" fn resolve_queries(
     if end > size {
         return;
     }
+    if query_count::on() {
+        query_count::resolve(kind, count, crate::resource::buffer_heap(buffer), data as u64 + offset, end - offset);
+    }
+    // With `VICTORY_QUERIES=1`: occlusion results measured in this host list after their end,
+    // else "visible" as before (`crate::query::occlusion`).
+    #[cfg(windows)]
+    let measured = (kind == OCCLUSION || kind == BINARY) && crate::query::occlusion::enabled();
+    #[cfg(windows)]
+    let list = if measured { host_list(this) } else { None };
+    #[cfg(not(windows))]
+    let _ = (heap, first);
     for i in 0..u64::from(count) {
+        #[cfg(windows)]
+        let what = match (&list, what) {
+            (Some(list), Written::Value(fallback)) => {
+                use crate::query::occlusion;
+                let answer = list.queries.lock().unwrap_or_else(|e| e.into_inner()).answer(heap, kind, first + i as u32);
+                match answer {
+                    Ok(address) => Written::Measured { address, fallback },
+                    Err(why) => {
+                        occlusion::late(why);
+                        what
+                    }
+                }
+            }
+            (None, _) if measured => {
+                crate::query::occlusion::late(crate::query::occlusion::Late::NotHere);
+                what
+            }
+            _ => what,
+        };
         // Wider results are written as 8-byte pieces.
         for piece in 0..bytes / 8 {
             // SAFETY: inside the buffer, checked above.
@@ -1624,6 +1744,10 @@ extern "system" fn resolve_queries(
             let what = if piece == 0 { what } else { Written::Value(0) };
             defer_write(this, at as u64, what, 8);
         }
+    }
+    #[cfg(windows)]
+    if measured {
+        crate::query::occlusion::line();
     }
 }
 
@@ -1658,6 +1782,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
     {
         with_state(this, |_, state| state.synced());
         if let Some(list) = host_list(this) {
+            crate::host::prof::mark(list, crate::host::prof::WAIT, 0, String::new);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             #[cfg(feature = "diagnostics")]
             {
@@ -1907,6 +2032,10 @@ mod state {
         if indirect != 0 {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
+            #[cfg(windows)]
+            if let Some(list) = super::host_list(this) {
+                list.taint_queries();
+            }
             return;
         }
         with_state(this, |list, s| s.dispatch_mesh(list, x));
@@ -1967,7 +2096,7 @@ extern "system" fn draw(_: This) {
 }
 
 /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
-/// offset)`. The title's signatures (title+0x2479466, 2026-11-24)
+/// offset)`. The signatures seen so far (2026-11-24)
 /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
 /// (12), mesh dispatch (12), and the console's single-pass dispatch, type
 /// 105 (stride 12: the three group counts; its flags live in the
@@ -1986,10 +2115,17 @@ extern "system" fn execute_indirect(
 ) {
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
+        #[cfg(windows)]
+        if let Some(list) = host_list(this) {
+            list.taint_queries();
+        }
         return;
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    if query_count::on() {
+        query_count::indirect(address, counter);
+    }
     let mut ran = false;
     #[cfg(windows)]
     if let ([[kind, ..]], Some(address)) = (args, address)
@@ -2011,6 +2147,10 @@ extern "system" fn execute_indirect(
     }
     if ran {
         return;
+    }
+    #[cfg(windows)]
+    if let Some(list) = host_list(this) {
+        list.taint_queries();
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
@@ -2074,9 +2214,9 @@ impl ValueWait {
     /// allocation (0xd00000000), where one question took about 8 ms, and a
     /// queue asks at every submission and every signal, for each queue that
     /// stands at a wait (the title has five queues). That was
-    /// 1.0-2.2 s of every cutscene frame on the thread that submits (runs
+    /// 1.0-2.2 s of every heavy scene frame on the thread that submits (runs
     /// 36-49: "between its submissions ... kernel"; 47 of 110 looks at
-    /// that thread in run 49 found it in this question).
+    /// that thread in one run found it in this question).
     /// `VICTORY_WAIT_ASK=1` asks first, as before.
     pub(crate) fn met(&self) -> bool {
         #[cfg(all(windows, feature = "diagnostics"))]
@@ -2406,8 +2546,8 @@ const METHODS: [(usize, *const ()); 52] = [
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [
-    (28, query_mark as *const ()),             // 0xe0 BeginQuery
-    (29, query_mark as *const ()),             // 0xe8 EndQuery
+    (28, query_begin as *const ()),            // 0xe0 BeginQuery
+    (29, query_end as *const ()),              // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
     (78, dispatch_x as *const ()),             // 0x270
     (98, state::dispatch_mesh_x as *const ()), // 0x310
@@ -2431,8 +2571,8 @@ const fn newer_slot(slot: usize) -> usize {
 
 /// Methods only newer titles' lists have. 0x490: the enhanced barrier
 /// `(group count, groups)`, with 16-byte groups `(type, count, barriers)`
-/// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470 `(u64)`,
-/// called from the title's state flush with its result unused.
+/// and 40-byte buffer barriers. 0x470 `(u64)`, called from a title's state
+/// flush with its result unused.
 /// shortcut: 0x470's purpose is unknown; ignored until a title shows it
 /// matters.
 const NEWER_METHODS: [(usize, *const ()); 3] = [

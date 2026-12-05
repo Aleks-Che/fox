@@ -12,7 +12,7 @@
 //! the CPU last wrote them, and the start-of-frame contents of the 3D RGBA16F
 //! textures shown (along x and z through the middle). Resource ids after the
 //! text: their contents too (R32_FLOAT rows, RGBA32F texels; `STEP=<n>`).
-//! Written to find why PS_CompositeNMB's colour tables posterized.
+//! Written to find why the final composite's colour tables posterized.
 #![allow(dead_code)]
 #[path = "../src/replay/wire.rs"]
 mod wire;

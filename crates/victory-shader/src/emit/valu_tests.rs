@@ -2058,6 +2058,81 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
     }
 }
 
+/// On a card of another kind (NVIDIA), each of [`super::host_float`]'s forms
+/// gives, to the bit, what the ones spelled out for every host give (NaNs:
+/// any NaN). A form that does not is named, with the bit to leave out.
+#[test]
+fn host_forms_give_what_the_spelled_out_ones_give() {
+    if rdna_card() {
+        eprintln!("an RDNA card; skipped");
+        return;
+    }
+    use super::rdna::{LEGACY, MAX_MIN, MED3, ZERO_SIGN};
+    const ONE: u16 = 242;
+    const MINUS_ONE: u16 = 243;
+    let (a, b, c) = (vgpr(1), vgpr(2), vgpr(3));
+    let saturated = vop3_mod(0x110, 5, vgpr(1), vgpr(1), 0, 0, 0, 0, true);
+    let two = |x: [u32; 2], y: [u32; 2]| [x, y].concat();
+    let legacy = LEGACY | ZERO_SIGN;
+    let bodies: [(&str, Vec<u32>, u32); 13] = [
+        ("max", vop3(0x110, 0, a, b, 0).to_vec(), MAX_MIN),
+        ("min", vop3(0x10F, 0, a, b, 0).to_vec(), MAX_MIN),
+        ("max3", vop3(0x154, 0, a, b, c).to_vec(), MAX_MIN),
+        ("min3", vop3(0x151, 0, a, b, c).to_vec(), MAX_MIN),
+        ("med3 0 1", vop3(0x157, 0, a, 128, ONE).to_vec(), MED3),
+        ("med3 1 0", vop3(0x157, 0, ONE, a, 128).to_vec(), MED3),
+        ("med3 1 -1", vop3(0x157, 0, ONE, MINUS_ONE, a).to_vec(), MED3),
+        ("mul_legacy", vop3(0x107, 0, a, b, 0).to_vec(), legacy),
+        ("mul_legacy by itself", vop3(0x107, 0, a, a, 0).to_vec(), legacy),
+        ("mul_legacy by a constant", vop3(0x107, 0, a, MINUS_ONE, 0).to_vec(), legacy),
+        ("mul_legacy of a saturated", two(saturated, vop3(0x107, 0, vgpr(5), b, 0)), legacy),
+        ("mad_legacy", vop3(0x140, 0, a, b, c).to_vec(), legacy),
+        ("max of a mul_legacy", two(vop3(0x107, 5, a, b, 0), vop3(0x110, 0, vgpr(5), c, 0)), legacy | MAX_MIN),
+    ];
+    // With products that round to -0 or +0 from factors that are not 0, and
+    // a value below the normal range.
+    let numbers = [
+        0.0f32, -0.0, 1.0, -1.0, 0.3, -2.5e-7, 3e38, 1e-30, -1e-30, 1e-40,
+        f32::INFINITY, f32::NEG_INFINITY, f32::NAN,
+    ];
+    let mut cases = Vec::new();
+    for (i, x) in numbers.iter().enumerate() {
+        for (j, y) in numbers.iter().enumerate() {
+            let z = numbers[(3 * i + j) % numbers.len()];
+            cases.push([x.to_bits(), y.to_bits(), z.to_bits(), 0]);
+        }
+    }
+    let mut wrong = Vec::new();
+    for (name, body, bits) in bodies {
+        let mut got: Vec<Vec<u32>> = Vec::new();
+        let mut written = Vec::new();
+        for bits in [0, bits] {
+            lower::TEST_RDNA.set(Some(bits));
+            let shader = build_valu_cs(&body);
+            lower::TEST_RDNA.set(None);
+            written.push(shader.dxil.clone());
+            let mut all = Vec::new();
+            run_cases_on(&shader, &cases, &[("hardware", false)], |_, _, _, r| all.push(r));
+            got.push(all);
+        }
+        if got[0].is_empty() {
+            eprintln!("no hardware device; skipped");
+            return;
+        }
+        // (A form may be the spelled-out one, as `mul_legacy by a constant`.)
+        for (case, (&was, &is)) in cases.iter().zip(got[0].iter().zip(&got[1])) {
+            let (x, y) = (f32::from_bits(was), f32::from_bits(is));
+            if !(was == is || x.is_nan() && y.is_nan()) {
+                wrong.push(format!(
+                    "{name} (bits {bits}) of {:?}: {x} ({was:#x}), now {y} ({is:#x})",
+                    case.map(f32::from_bits)
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} cases differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
 /// MUBUF `op vdata, vaddr, s[srsrc:srsrc+3], 0 idxen`.
 const fn mubuf_idxen(op: u8, vdata: u8, vaddr: u8, srsrc: u8) -> [u32; 2] {
     [
@@ -2075,7 +2150,7 @@ const fn s_load_dwordx4_off(dst: u8, base: u8, byte_offset: u32) -> [u32; 2] {
 }
 
 /// Builds a compute shader whose descriptors live in a `RootType::Table` at
-/// `s4` (like `compute_graph_ops` and `ped_standard_head_cs`).
+/// `s4` (as some compute programs of titles have them).
 fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
     let mut words = Vec::new();
     words.push(s_mov_b32(5, 0x80)); // s5 = 0
@@ -2277,8 +2352,8 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
 }
 
 /// Non-`d16` typed loads (`buffer_load_format_x`) are used by
-/// `CS_BlendshapeTranslationsHSSGraphOutputExtract` (reading `HSSGraphOut`
-/// `R16_UINT`) and `CS_PedStandardSkinning_*` (reading bone indices). Verify
+/// a blend-shape program (reading an `R16_UINT` graph output) and a skinning
+/// program (reading bone indices). Verify
 /// exact integer bits for `R16_UINT`, `R16_SINT`, and `R32_UINT`.
 #[test]
 fn typed_non_d16_table_load_preserves_integer_bits() {
@@ -2388,6 +2463,58 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
                 )
                 .unwrap_or_else(|e| panic!("{backend} {label}: dispatch failed: {e}"));
             assert_eq!(out[0], want, "{backend} {label}: buffer_load_format_x mismatch");
+        }
+    }
+}
+
+#[test]
+fn vop3_accumulators_take_their_abs_and_neg_bits() {
+    // v0 = v3 (the accumulator), then VOP3 `op v0, v1, v2, v0` with source
+    // 2's abs and neg bits: 2 * 3 + |-1| or -(-1) is 7, plain or both is 5.
+    // (VOP3 opcode, f16, name): v_fmac_f32, v_mac_f32, v_mac_legacy_f32, v_fmac_f16.
+    let ops = [
+        (0x12B, false, "v_fmac_f32"),
+        (0x11F, false, "v_mac_f32"),
+        (0x106, false, "v_mac_legacy_f32"),
+        (0x136, true, "v_fmac_f16"),
+    ];
+    for (op, f16, name) in ops {
+        let [two, three, minus_one, five, seven] = if f16 {
+            [0x4000, 0x4200, 0xBC00, 0x4500, 0x4700]
+        } else {
+            [
+                0x4000_0000,
+                0x4040_0000,
+                0xBF80_0000,
+                0x40A0_0000,
+                0x40E0_0000,
+            ]
+        };
+        for (abs, neg, want) in [(0, 0, five), (4, 0, seven), (0, 4, seven), (4, 4, five)] {
+            let mut body = vec![vop1(1, 0, vgpr(3))]; // v_mov_b32 v0, v3
+            body.extend_from_slice(&vop3_mod(
+                op,
+                0,
+                vgpr(1),
+                vgpr(2),
+                vgpr(0),
+                abs,
+                neg,
+                0,
+                false,
+            ));
+            let shader = build_valu_cs(&body);
+            run_cases(
+                &shader,
+                &[[two, three, minus_one, 0]],
+                |backend, _, _, got| {
+                    let got = if f16 { got & 0xFFFF } else { got };
+                    assert_eq!(
+                        got, want,
+                        "{backend}: {name} abs={abs} neg={neg}: {got:#x}, want {want:#x}"
+                    );
+                },
+            );
         }
     }
 }

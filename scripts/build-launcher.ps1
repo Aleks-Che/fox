@@ -18,12 +18,16 @@ if ($LASTEXITCODE -ne 0) { throw 'the launcher did not compile' }
 if ($Package) {
     # The layer, built here so that no path of this PC is left in the program (the compiler writes source paths
     # into it for its error messages): into a target folder of its own, so the usual one keeps its build.
-    $env:RUSTFLAGS = "--remap-path-prefix=$($env:USERPROFILE)=~ --remap-path-prefix=$repo=. -C target-cpu=x86-64-v3"
+    # CARGO_ENCODED_RUSTFLAGS and not RUSTFLAGS: cargo splits RUSTFLAGS at spaces, so a user name or a checkout
+    # path with a space in it reaches the compiler in pieces ("--remap-path-prefix must contain '=' between FROM
+    # and TO"). The encoded form is split at U+001F instead, which no path can hold, so the paths arrive whole.
+    $sep = [char]0x1f
+    $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$($env:USERPROFILE)=~${sep}--remap-path-prefix=$repo=.${sep}-C${sep}target-cpu=x86-64-v3"
     Push-Location $repo
     # (cargo writes its progress to the error stream: that must not end this script)
     $ErrorActionPreference = 'Continue'
     try { & cargo build --profile dist --locked -p victory --target-dir (Join-Path $repo 'target\dist'); $built = $LASTEXITCODE }
-    finally { Pop-Location; Remove-Item Env:RUSTFLAGS; $ErrorActionPreference = 'Stop' }
+    finally { Pop-Location; Remove-Item Env:CARGO_ENCODED_RUSTFLAGS; $ErrorActionPreference = 'Stop' }
     if ($built -ne 0) { throw 'the layer did not build' }
     $victory = Join-Path $repo 'target\dist\dist\victory.exe'
     $dir = Join-Path $repo 'target\foxhound-windows-x64'
@@ -32,6 +36,10 @@ if ($Package) {
     Copy-Item $exe, $victory $dir
     Copy-Item (Join-Path $repo 'launcher\README.txt') $dir
     Copy-Item (Join-Path $repo 'LICENSE') $dir
+    Copy-Item (Join-Path $repo 'THIRD_PARTY_NOTICES.md') $dir
+    # Windows-10-Patch: the Agility SDK runtime beside victory.exe (see apps\victory\src\agility.rs)
+    $agility = Join-Path $repo 'agility\D3D12'
+    if (Test-Path $agility) { Copy-Item -Recurse $agility $dir }
     $zip = "$dir.zip"
     Remove-Item $zip -ErrorAction SilentlyContinue
     Compress-Archive -Path (Join-Path $dir '*') -DestinationPath $zip

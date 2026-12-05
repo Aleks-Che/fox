@@ -17,13 +17,28 @@ use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
-use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
+use crate::resource::{Address, BvhNodes, CODE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
 
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+/// Loops whose trip count the program fixes (VIctory-NVIDIA #3844), a child module.
+#[path = "trips.rs"]
+mod trips;
+
+/// Whether a loop whose trip count the program fixes runs that count, past
+/// the stage's iteration cap (`Lower::count_iteration`, [`trips`];
+/// `VICTORY_LOOP_TRIPS=0`: off, as before). Part of the translation: the
+/// shader cache keys on it.
+fn loop_trips() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOP_TRIPS").is_none_or(|v| v != "0"))
+}
+mod buffer_store;
+#[cfg(test)]
+mod buffer_store_tests;
 
 type Why = &'static str;
 
@@ -68,6 +83,18 @@ pub(crate) struct Lowered {
     /// Whether the program declares D3D12's early depth-stencil test.
     #[cfg(test)]
     pub early_depth: bool,
+    /// Whether the program counts the lanes the loop limit stops ([`Lower::count_cut_lanes`]).
+    #[cfg(test)]
+    pub counts_cut_lanes: bool,
+    /// Group barriers emitted (a wait for every thread of the group).
+    #[cfg(test)]
+    pub group_barriers: u32,
+    /// Per-wave meets emitted ([`with_half_meets`]), one wait block each.
+    #[cfg(test)]
+    pub half_meets: u32,
+    /// IR blocks where a group barrier was emitted in place of a meet.
+    #[cfg(test)]
+    pub group_sync_blocks: Vec<usize>,
 }
 
 pub(crate) struct Parts<'a> {
@@ -87,6 +114,35 @@ enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
     Retry(Value, Why),
     Fail(ShaderError),
+}
+
+/// Semantic key `(UPPERCASE_NAME, index)` -> 4-bit absolute channel mask of
+/// arbitrary (`kind == 0`) inputs read by the paired pixel shader.
+pub(crate) type KeptOutputs = HashMap<(String, u32), u8>;
+
+/// Keeps only arbitrary (`kind == 0`) signature elements whose semantic has at
+/// least one channel read in `keep`, trimming unread leading and trailing
+/// channels. System values (`kind != 0`) stay untouched.
+fn prune_signature(elements: &mut Vec<SigElement>, keep: &KeptOutputs) {
+    elements.retain_mut(|e| {
+        if e.kind != 0 {
+            return true;
+        }
+        if e.row.is_none() {
+            return false;
+        }
+        let key = (e.name.to_ascii_uppercase(), e.index);
+        let used = keep.get(&key).copied().unwrap_or(0);
+        let rel = (used >> e.col) & ((1u8 << e.cols) - 1);
+        if rel == 0 {
+            return false;
+        }
+        let first = rel.trailing_zeros() as u8;
+        let last = 7 - rel.leading_zeros() as u8;
+        e.col += first;
+        e.cols = last - first + 1;
+        true
+    });
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
@@ -114,9 +170,24 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+    lower_with(parts, counted, None)
+}
+
+pub(crate) fn lower_pruned(
+    parts: &Parts,
+    keep: Option<&KeptOutputs>,
+) -> Result<Lowered, ShaderError> {
+    lower_with(parts, counted_in_threads(parts), keep)
+}
+
+fn lower_with(
+    parts: &Parts,
+    counted: bool,
+    keep: Option<&KeptOutputs>,
+) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
-        match Lower::new(parts, &bad).run(counted) {
+        match Lower::new(parts, &bad, keep).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -291,6 +362,12 @@ struct Lower<'a> {
     root_copy: Option<V>,
     /// Whether the page [`Lower::memory`] last looked for has a copy.
     page_there: Option<V>,
+    /// The looks in the directory of title memory that loads of a program
+    /// that walks have made so far ([`Lower::memory_near`]), in the order
+    /// they were lowered.
+    looks: Vec<Look>,
+    /// The IR blocks' immediate dominators, once a load asked for them.
+    idom: Option<Vec<usize>>,
     mask_phis: HashMap<Value, V>,
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
@@ -403,8 +480,68 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Loop headers whose trip count the program fixes, with that count
+    /// ([`trips::constant_trip`]): above the stage's cap, it is theirs.
+    trips: HashMap<usize, u32>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// [`with_half_meets`]: this program meets the two halves of each console wave on their
+    /// own where not every thread of the group arrives.
+    half_meet: bool,
+    /// First LDS dword of the per-wave meet table, how many sites fit, the console waves of a
+    /// group, and the sites placed so far.
+    meet_base: u32,
+    meet_cap: u32,
+    meet_waves: u32,
+    meets: u32,
+    /// Half-meet sites that order a shader LDS read, and those that order a write.
+    lds_reads: u32,
+    lds_writes: u32,
+    /// The last LDS access in this block since a meet: `false` a read, `true` a write.
+    lds_run: Option<bool>,
+    /// Set when a meet cannot be placed: the program is then refused.
+    meet_refuse: Option<&'static str>,
+    /// IR blocks both halves of a console wave run ([`all_lane_blocks`]).
+    wave_all: Vec<bool>,
+    /// IR blocks every thread of the group runs ([`every_thread_blocks`]).
+    group_all: Vec<bool>,
+    /// The block after the last meet, where one split the current block.
+    sync_block: usize,
+    #[cfg(test)]
+    group_barriers: u32,
+    #[cfg(test)]
+    half_meet_count: u32,
+    #[cfg(test)]
+    group_sync_blocks: Vec<usize>,
+    /// The last iteration count made ([`Lower::count_iteration`]): its value and the limit.
+    last_count: Option<(V, V)>,
+    /// Blocks run by a lane that left a loop of a walk over title memory at [`LOOP_LIMIT`]
+    /// ([`Lower::count_cut_lanes`] fills them).
+    cut_exits: Vec<usize>,
+}
+
+/// One look in the directory of title memory ([`Lower::memory_near`]): what
+/// a later load of the same 64 KiB page needs in place of a look of its own.
+#[derive(Clone, Copy)]
+struct Look {
+    /// The IR block whose code made it. (Its values are made at the top of
+    /// that block's code, in no branch of an instruction's own: they hold in
+    /// every block that one dominates.)
+    ir: usize,
+    /// The address registers' values the load named, before its offset.
+    base: (V, V),
+    /// The page's number (clamped: its entry in the directory).
+    page: V,
+    /// The heap slot of the copy's view and the page's first byte in it.
+    slot: V,
+    start: V,
+    /// Whether the page has a copy.
+    there: V,
+    /// The host block `slot` and `start` are made in (not in a branch of an
+    /// instruction's own), and the handle of the view at `slot` if that
+    /// block has one.
+    home: usize,
+    view: Option<V>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -460,6 +597,19 @@ fn all_lane_blocks_of(st: &Structured, group: bool) -> Option<Vec<bool>> {
     let n = st.exits.len();
     let mut all = vec![true; n];
     for (_, region) in lane_regions_of(st, group)? {
+        for b in (0..n).filter(|&b| region[b]) {
+            all[b] = false;
+        }
+    }
+    Some(all)
+}
+
+/// Blocks every thread of the group reaches: inside no branch, wave-wide ones included (a branch
+/// one console wave takes together the other wave of the group may not take).
+fn every_thread_blocks(st: &Structured) -> Option<Vec<bool>> {
+    let n = st.exits.len();
+    let mut all = vec![true; n];
+    for (_, region) in lane_regions_of(st, true)? {
         for b in (0..n).filter(|&b| region[b]) {
             all[b] = false;
         }
@@ -604,7 +754,39 @@ pub(super) fn loop_branches(p: &Program, st: &Structured) -> HashSet<usize> {
 /// Whether accesses outside a program's own shared memory are done as the console does them
 /// (reads give 0, writes are dropped; `VICTORY_LDS_BOUNDS=0`: taken as inside, as before).
 fn lds_bounds() -> bool {
-    !std::env::var("VICTORY_LDS_BOUNDS").is_ok_and(|v| v.trim() == "0")
+    !LDS_UNBOUNDED.get() && !std::env::var("VICTORY_LDS_BOUNDS").is_ok_and(|v| v.trim() == "0")
+}
+
+thread_local! {
+    /// Set for one translation ([`with_lds_unbounded`]).
+    static LDS_UNBOUNDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Translates with `f` taking shared-memory accesses past the program's own size as inside it
+/// (as `VICTORY_LDS_BOUNDS=0` does for every program), for this translation and its retries on
+/// this thread only: for programs that address shared memory past the size their header gives
+/// (the caller picks them, from the run's title profile). Other workers and later programs keep
+/// their bounds.
+pub fn with_lds_unbounded<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LDS_UNBOUNDED.set(self.0);
+        }
+    }
+    let _restore = Restore(LDS_UNBOUNDED.replace(true));
+    f()
+}
+
+#[test]
+fn lds_unbounded_is_one_translation_on_one_worker() {
+    assert!(!LDS_UNBOUNDED.get());
+    with_lds_unbounded(|| {
+        with_lds_unbounded(|| assert!(!lds_bounds()));
+        assert!(LDS_UNBOUNDED.get());
+        assert!(!std::thread::spawn(|| LDS_UNBOUNDED.get()).join().unwrap());
+    });
+    assert!(!LDS_UNBOUNDED.get());
 }
 
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
@@ -1055,8 +1237,8 @@ pub(super) struct LdsOrder {
     /// (`crate::structure::structure_wide_host`, or lane by lane): one that makes fewer rounds
     /// stands at the barrier behind the loop while the others stand at the one inside it, the
     /// host lets them all go on, and the first reads what the others have not written yet.
-    /// Seen in `CS_SortRayTiles` (the cloud pass, 256 threads, the game, build 1.0.2.1; captures
-    /// cloud3 and cloud4, RTX 4070 SUPER): its counting and its scattering loop take 15
+    /// Seen in the cloud pass's tile sort (256 threads; two
+    /// captures): its counting and its scattering loop take 15
     /// entries a thread, the last threads none; the host waves of those read the bins' counts
     /// while the others still counted, the places they worked out overlapped, and of the 1,068
     /// tiles of the sorted class 971 were left (644: 605), the others written over or never
@@ -1299,6 +1481,36 @@ thread_local! {
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_pair_meetings`].
     static PAIR_MEETINGS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_half_meets`].
+    static HALF_MEETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with a group of two console waves (128 threads, on a host of 32-lane waves) ordering
+/// the two halves of each console wave with a meet of their own, where not every thread of the
+/// group arrives, instead of a group barrier that would wait for the other console wave too
+/// (it may never come: it walks its own way). A half publishes its count in an LDS dword with one
+/// lane, and the other half's first lane polls that dword (a volatile load) until it has reached
+/// this visit. It relies on the other host wave making progress while one spins, as current
+/// hardware schedules them. After yujqitm's per-wave meets (d4d71935, the cool_fox line, GPL-3.0).
+pub(super) fn with_half_meets<R>(f: impl FnOnce() -> R) -> R {
+    let was = HALF_MEETS.replace(true);
+    let r = f();
+    HALF_MEETS.set(was);
+    r
+}
+
+/// Whether [`with_half_meets`] is on for this thread.
+pub(super) fn half_meets() -> bool {
+    HALF_MEETS.get()
+}
+
+/// Half-meet sites the last program translated with [`with_half_meets`] got, and of them those
+/// that order an LDS read and a write (0 before one is translated): one counter for the process.
+static MEET_SITES: [std::sync::atomic::AtomicU32; 3] = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+
+/// [`MEET_SITES`]: sites, LDS reads, LDS writes.
+pub fn meet_sites() -> [u32; 3] {
+    MEET_SITES.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// LDS dwords a host thread group has (D3D12: 32 KiB).
@@ -1388,7 +1600,7 @@ thread_local! {
 
 /// `VICTORY_FILTER_3D=1`: a level-0 sample of a 3D texture with an immediate
 /// sampler that filters linearly and clamps (`image_sample_lz`: the colour
-/// grading's 33^3 and 64^3 tables in PS_CompositeNMB) is done in the shader:
+/// grading's 33^3 and 64^3 tables in the final composite) is done in the shader:
 /// the eight texels around the point are read as they are (`textureLoad`)
 /// and weighted by distance, instead of the card's filtered sample.
 /// Off by default: an experiment. In some runs the composite's first table
@@ -1418,6 +1630,15 @@ fn linear_clamp_sampler(words: &[u32]) -> bool {
     s.filter & !1 == 0x14 && s.address == [3, 3, 3]
 }
 
+/// Whether the words synthesized for an image's descriptor tell a null view (all 0) from a bound
+/// one (a format mark in dword 1), as the title's own test of dword 1 expects (on;
+/// `VICTORY_NULL_VIEW=0`: dword 1 holds the width's two lowest bits alone, as before). Part of
+/// the translation: the shader cache keys on it.
+fn null_view() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NULL_VIEW").is_none_or(|v| v != "0"))
+}
+
 /// Whether LDS atomics in loops go without a meeting of the host waves ([`LdsOrder::looped`];
 /// `VICTORY_LDS_LOOP_ATOMICS=0`: they meet, as before 2026-11-27).
 fn loop_atomics_on() -> bool {
@@ -1433,10 +1654,18 @@ fn own_bits_on() -> bool {
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// wave, the view heap's limit, where the raw twins of its views start, what
+/// it writes for the console's own hardware, and whether atomic subtractions
+/// are loops ([`super::atomic_sub_loops`]: the host's vendor decides it,
+/// `VICTORY_ATOMIC_SUB_LOOP` overrides it).
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        u32::from(super::atomic_sub_loops()),
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1447,6 +1676,14 @@ pub fn set_host_rdna(on: bool) {
     HOST_RDNA.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host's shaders run on NVIDIA hardware
+/// ([`super::host_float`]: its forms were checked on such a card only).
+pub fn set_host_nvidia(on: bool) {
+    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`host_rdna`], for its thread only.
@@ -1454,12 +1691,31 @@ thread_local! {
 }
 
 /// The bits of [`super::rdna`] that count on this host.
+/// Whether the host's shaders run on AMD hardware ([`HOST_RDNA`]): the optimizer keeps
+/// size queries apart there (`bitcode::opt`). Part of the cache key through [`host_settings`].
+pub(in crate::emit) fn host_is_amd() -> bool {
+    HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the host's shaders run on NVIDIA hardware ([`set_host_nvidia`]): atomic subtractions
+/// are loops there unless asked otherwise ([`super::atomic_sub_loops`]). Part of the cache key
+/// through [`host_settings`].
+pub(in crate::emit) fn host_is_nvidia() -> bool {
+    HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::rdna_float()
+    } else if HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed) {
+        super::host_float()
+    } else {
+        0
+    }
 }
 
 /// The refusal of a first half of an interpolation whose result is read
@@ -1494,6 +1750,51 @@ pub(super) fn host_max_wave() -> u32 {
 thread_local! {
     /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// What in a program takes the console's wave size (32 or 64 lanes), each named once, in order:
+/// code reading other lanes, lane numbers, lane masks read as numbers or held as constant lane
+/// sets, and branches the whole wave takes together. Outside compute the host's driver picks the
+/// wave size (D3D12 binds `WaveSize` for compute only), so a vertex or pixel program with any of
+/// these gives other results where the host's waves are not the console's size: a console
+/// wave32 program on a host running 64 lanes takes its masks' low 32 bits for all of them.
+/// Translation only: `victory translate --list` names them (`lanes` lines).
+pub fn lane_width_reasons(program: &crate::ir::Program, st: &Structured) -> Vec<&'static str> {
+    let mut why: Vec<&'static str> = Vec::new();
+    for i in program.blocks.iter().flat_map(|b| &b.insts) {
+        let n = i.name();
+        let r = if n.starts_with("v_mbcnt") {
+            "v_mbcnt"
+        } else if n == "v_readlane_b32" {
+            "v_readlane"
+        } else if n == "v_writelane_b32" {
+            "v_writelane"
+        } else if n == "v_readfirstlane_b32" {
+            "v_readfirstlane"
+        } else if n.starts_with("ds_permute") || n.starts_with("ds_bpermute") {
+            "ds_(b)permute"
+        } else if n.starts_with("ds_swizzle") {
+            "ds_swizzle"
+        } else if n.starts_with("v_permlane") {
+            "v_permlane"
+        } else if matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some()) {
+            "dpp"
+        } else if reads_mask_as_data(st, i) {
+            "mask as data"
+        } else {
+            continue;
+        };
+        if !why.contains(&r) {
+            why.push(r);
+        }
+    }
+    if lane_constant_masks(st) {
+        why.push("lane-constant mask");
+    }
+    if !st.wide.is_empty() {
+        why.push("wave-wide branch");
+    }
+    why
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -1537,7 +1838,7 @@ pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
 /// signature packs a short element into the free columns of an earlier
 /// register) is NOT in that row's halves: it follows in the first
 /// parameter, in row order, that has whole dwords left.
-/// The title's packed pedestrian shaders show both cases: TEXCOORD7 (register 1,
+/// Packed vertex layouts show both cases: TEXCOORD7 (register 1,
 /// columns 2-3, behind the two columns of TEXCOORD0) is exported in dword 3
 /// of parameter 0, after TEXCOORD1's two dwords; TEXCOORD6 (register 4,
 /// column 3, behind the three columns of TEXCOORD4) in dword 3 of
@@ -1698,8 +1999,20 @@ fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
 
+/// Whether integer bit-field extracts and min/max/med3 lower to DXIL's native operations (on by
+/// default; `VICTORY_INT_NATIVE=0`: a compare and a select, and the bit-field extract by shifts, as
+/// before). Part of the translation: the shader cache keys on it.
+fn int_native() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INT_NATIVE").is_none_or(|v| v != "0"))
+}
+
 impl<'a> Lower<'a> {
-    fn new(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>) -> Self {
+    fn new(
+        x: &'a Parts<'a>,
+        bad: &'a HashMap<Value, Why>,
+        keep: Option<&KeptOutputs>,
+    ) -> Self {
         let p = x.p;
         let mut phi_at = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
@@ -1717,6 +2030,13 @@ impl<'a> Lower<'a> {
                 == super::EarlyDepth::Given
         {
             s.flags |= flags::EARLY_DEPTH_STENCIL;
+        }
+        if let Some(keep) = keep {
+            if x.native.stage == HwStage::Ps {
+                prune_signature(&mut s.inputs, keep);
+            } else if x.native.stage == HwStage::Ms {
+                prune_signature(&mut s.outputs, keep);
+            }
         }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
@@ -1890,6 +2210,21 @@ impl<'a> Lower<'a> {
                 s.wave_size = Some(wave);
             }
         }
+        // With half meets: a pair of dwords per console wave per meet, behind the program's
+        // LDS. A site that does not fit is refused, never declared past the host's 32 KiB.
+        let half_meet = HALF_MEETS.get() && s.wave_size == Some(32);
+        let (meet_base, meet_cap, meet_waves, wave_all, group_all) = if half_meet {
+            let group = s.threads.map(|t| t.into_iter().product::<u32>()).unwrap_or(0);
+            let waves = group.div_ceil(64).max(1);
+            let spare = HOST_LDS_DWORDS.saturating_sub(s.lds_dwords);
+            let per = 2 * waves;
+            let cap = spare / per;
+            let base = s.lds_dwords;
+            s.lds_dwords += cap * per;
+            (base, cap, waves, all_lane_blocks(x.st).unwrap_or_default(), every_thread_blocks(x.st).unwrap_or_default())
+        } else {
+            (0, 0, 0, Vec::new(), Vec::new())
+        };
         // The title's barriers a thread of the group may never reach, which
         // leaves the others waiting on the host: those in blocks some lanes
         // do not run, and all of them in a program with a loop closed by a
@@ -1929,12 +2264,31 @@ impl<'a> Lower<'a> {
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
+            if let Some(keep) = keep {
+                prune_signature(&mut s.prims, keep);
+            }
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
             s.title_lds_dwords = s.lds_dwords;
+            let mut max_vertices = ms.max_vertices;
+            let mut max_primitives = ms.max_primitives;
+            // Each lane writes only its own vertex/primitive (`mesh_thread()`),
+            // so when the declared counts exceed DXIL's 32 KiB output budget we
+            // can safely tighten them down to the group's thread count.
+            // Use the original signatures so linking cannot restore counts.
+            if super::container::mesh_output_bytes(
+                &x.outputs,
+                &x.prims,
+                max_vertices,
+                max_primitives,
+            ) > super::container::MESH_OUTPUT_LIMIT
+            {
+                max_vertices = max_vertices.min(ms.threads);
+                max_primitives = max_primitives.min(ms.threads);
+            }
             s.mesh = Some(super::shader::Mesh {
-                max_vertices: ms.max_vertices,
-                max_primitives: ms.max_primitives,
+                max_vertices,
+                max_primitives,
                 topology: ms.topology,
             });
             // Barriers order the lanes' LDS accesses; the console's
@@ -1992,6 +2346,8 @@ impl<'a> Lower<'a> {
             coherent: HashSet::new(),
             root_copy: None,
             page_there: None,
+            looks: Vec::new(),
+            idom: None,
             ordered: if x.native.stage == HwStage::Ps {
                 ordered_section(p)
             } else {
@@ -2012,7 +2368,7 @@ impl<'a> Lower<'a> {
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
                 // A first half whose result is also read as data (an f16 second half keeps
-                // the other half of its dst, PS_DeferredTextured): evaluated as the pair it
+                // the other half of its dst, a deferred pixel program): evaluated as the pair it
                 // starts. Approximate for those other bits (P0 + i P10 on the console); a
                 // first half only the second half reads is gone before lowering.
                 // Only in the second translation of a program the first
@@ -2094,7 +2450,28 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            trips: HashMap::new(),
             abort: None,
+            half_meet,
+            meet_base,
+            meet_cap,
+            meet_waves,
+            meets: 0,
+            lds_reads: 0,
+            lds_writes: 0,
+            lds_run: None,
+            meet_refuse: None,
+            wave_all,
+            group_all,
+            sync_block: 0,
+            #[cfg(test)]
+            group_barriers: 0,
+            #[cfg(test)]
+            half_meet_count: 0,
+            #[cfg(test)]
+            group_sync_blocks: Vec::new(),
+            last_count: None,
+            cut_exits: Vec::new(),
         }
     }
 
@@ -2686,7 +3063,12 @@ impl<'a> Lower<'a> {
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
         // A host group has 32 KiB of LDS (D3D12): the program's LDS with the meetings' and
-        // exchanges' dwords past it must fit (`CS_CollectTriangles_Meshlets` uses all 32 KiB).
+        // exchanges' dwords past it must fit (the triangle clip's collection program uses all 32 KiB).
+        if self.half_meet {
+            // The meet table starts at zero, then the wave counter, before any thread leaves.
+            self.zero_meet_slots();
+            let _ = self.wave_base();
+        }
         if self.pairs.is_some() && self.s.lds_dwords > HOST_LDS_DWORDS {
             return Err(unsupported(0, "LDS for the console waves' meetings past the host's 32 KiB"));
         }
@@ -2738,6 +3120,9 @@ impl<'a> Lower<'a> {
                 self.counters.insert(b, (phi, Vec::new()));
             }
         }
+        if loop_trips() {
+            self.find_trips(p);
+        }
         self.cur = self.s.entry;
         self.find_sections();
         self.inputs()?;
@@ -2748,6 +3133,7 @@ impl<'a> Lower<'a> {
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
+            self.lds_run = None;
             let preds: Vec<usize> = p.blocks[b]
                 .preds
                 .iter()
@@ -2791,17 +3177,38 @@ impl<'a> Lower<'a> {
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
             }
-            self.tail[b] = Some(self.cur);
+            if !self.half_meet {
+                // (before the exit, as always; with half meets after it, below: kept apart so
+                // that every other program is lowered exactly as before)
+                self.tail[b] = Some(self.cur);
+            }
             self.exit(b)?;
+            if self.half_meet {
+                // (after the exit: a meet while the branch is emitted moves the terminator into
+                // the block after it, and the joins name that one)
+                self.tail[b] = Some(self.cur);
+            }
         }
         self.fill_phis()?;
+        let counts_cut_lanes = self.count_cut_lanes();
+        #[cfg(not(test))]
+        let _ = counts_cut_lanes;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
+        // (A lifted query's top level is a root SRV too, at its reserved slot.)
+        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).chain(self.s.rt_structure.map(|r| r.0)).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        if let Some(what) = self.meet_refuse {
+            return Err(Stop::Fail(ShaderError::Unsupported { offset: 0, what }));
+        }
+        if self.half_meet {
+            for (n, v) in MEET_SITES.iter().zip([self.meets, self.lds_reads, self.lds_writes]) {
+                n.store(v, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -2814,6 +3221,14 @@ impl<'a> Lower<'a> {
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            #[cfg(test)]
+            counts_cut_lanes,
+            #[cfg(test)]
+            group_barriers: self.group_barriers,
+            #[cfg(test)]
+            half_meets: self.half_meet_count,
+            #[cfg(test)]
+            group_sync_blocks: self.group_sync_blocks,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -3444,6 +3859,64 @@ impl<'a> Lower<'a> {
         Some((lo, hi))
     }
 
+    /// A buffer descriptor selected from the view heap and decoded to a pointer in
+    /// 256-byte units. Masking the high dword and shifting the pair identifies the address
+    /// fields, even when no resource instruction names the view.
+    fn heap_view_address(&mut self, inst: &Inst, site: Site) -> Option<(V, V)> {
+        use super::shader::{SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_ADDRESSES_OFFSET};
+        let a = self.scalar.get(&site)?;
+        if self.x.native.layout.get(a.param)?.root != RootType::ResourceHeap {
+            return None;
+        }
+        let [(_, lo), (_, hi), ..] = inst.writes.as_slice() else {
+            return None;
+        };
+        let instructions = || self.x.p.blocks.iter().flat_map(|b| &b.insts);
+        let masked_high = instructions().filter_map(|i| match &i.fields {
+            Fields::Sop { src, .. }
+                if i.name() == "s_and_b32"
+                    && i.reads.iter().any(|r| r.1 == *hi)
+                    && src.iter().any(|s| matches!(s, Operand::Literal(0xffff))) =>
+            {
+                i.writes.first().map(|w| w.1)
+            }
+            _ => None,
+        });
+        let address = |high| {
+            instructions().any(|i| match &i.fields {
+                Fields::Sop { src, .. } if i.name() == "s_lshr_b64" => matches!(src.as_slice(),
+                    [Operand::Scalar { code, .. }, Operand::Const(136) | Operand::Literal(8)]
+                        if i.read(Reg::S(*code)) == Some(*lo)
+                            && i.read(Reg::S(*code + 1)) == Some(high)),
+                _ => false,
+            })
+        };
+        if !masked_high.into_iter().any(address) {
+            return None;
+        }
+
+        let slot = self.heap_index(site, 0, false).ok()?;
+        let limit = super::shader::view_heap_limit();
+        let limit = if limit == 0 {
+            SLOT_STRIDES_COUNT
+        } else {
+            limit.min(SLOT_STRIDES_COUNT)
+        };
+        let c = self.cur;
+        let (limit, zero) = (self.s.m.i32(limit), self.s.m.i32(0));
+        let valid = self.s.m.cmp(c, pred::IULT, slot, limit);
+        let safe = self.s.m.select(c, valid, slot, zero);
+        let shift = self.s.m.i32(3);
+        let byte = self.s.m.bin(c, Bin::Shl, safe, shift);
+        let base = self.s.m.i32(SLOT_VIEW_ADDRESSES_OFFSET);
+        let byte = self.s.m.bin(c, Bin::Add, byte, base);
+        let h = self.s.root_srv_handle(SLOT_STRIDES);
+        let words = self.raw_dwords(h, byte, 2);
+        let lo = self.s.m.select(c, valid, words[0], zero);
+        let hi = self.s.m.select(c, valid, words[1], zero);
+        Some((lo, hi))
+    }
+
     /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
     fn address_plus(&mut self, lo: V, hi: V, off: i32) -> (V, V) {
         if off == 0 {
@@ -3473,9 +3946,18 @@ impl<'a> Lower<'a> {
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        let page = self.memory_page(lo, hi);
+        let (slot, start, there) = self.memory_entry(page, guard, store);
+        self.page_there = Some(there);
+        self.memory_view(slot, start, lo)
+    }
+
+    /// The number of the 64 KiB page of the address `lo`, `hi`: its entry in
+    /// the directory.
+    fn memory_page(&mut self, lo: V, hi: V) -> V {
+        use super::shader::MEMORY_PAGES;
         let c = self.cur;
-        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let i32t = self.s.t.i32;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k16, k8) = (k(self, 16), k(self, 0xFF));
         let low = self.s.m.bin(c, Bin::LShr, lo, k16);
@@ -3489,6 +3971,20 @@ impl<'a> Lower<'a> {
             .s
             .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[page, last]);
         self.s.m.tag(page, Tag::Clamp);
+        page
+    }
+
+    /// The look in the directory for `page` ([`Lower::memory_page`]): the heap
+    /// slot of the view of the copy that holds it (the null view's without a
+    /// copy, and with `store` for a page that is not to be written), the
+    /// page's first byte in that view, and whether there is a copy. Leaves
+    /// the number of a page without one for the host, for lanes that run
+    /// (`guard`). Goes on in another block.
+    fn memory_entry(&mut self, page: V, guard: Option<V>, store: bool) -> (V, V, V) {
+        use super::shader::{MEMORY_FAULTS, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        let c = self.cur;
+        let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let k3 = k(self, 3);
         let at = self.s.m.bin(c, Bin::Shl, page, k3);
         let directory = self.s.root_srv_handle(SLOT_MEMORY);
@@ -3516,6 +4012,24 @@ impl<'a> Lower<'a> {
         let places = k(self, MEMORY_FAULTS - 1);
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let noting = self.begin_guarded(Some(missing));
+        // One note per page a host wave finds without a copy, not one per lane: the lanes of a
+        // wave walking one structure mostly miss the same page, and every note is a write over
+        // the bus. The pages noted are the same; a lane whose page is the first noting lane's
+        // leaves its note to it. After bigsplash 9d1cf611 (SloppyBro).
+        // `VICTORY_FAULT_NOTES_WAVE=0`: a note per lane.
+        let once = super::fault_notes_wave().then(|| {
+            // (The program now uses wave operations: its flags say so.)
+            self.s.flags |= flags::WAVE_OPS;
+            let c = self.cur;
+            let i32t = self.s.t.i32;
+            let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+            let first_lane = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[lane]);
+            let first_page = self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[page]);
+            let is_first = self.s.m.cmp(c, pred::EQ, lane, first_lane);
+            let other = self.s.m.cmp(c, pred::NE, page, first_page);
+            let note = self.s.m.bin(c, Bin::Or, is_first, other);
+            self.begin_guarded(Some(note))
+        });
         let c = self.cur;
         let place = self.s.m.bin(c, Bin::URem, page, places);
         let one = k(self, 1);
@@ -3532,9 +4046,12 @@ impl<'a> Lower<'a> {
             140,
             &[faults, place, iu, page, iu, iu, iu, mask, align],
         );
+        if let Some(once) = once {
+            self.end_guarded(once, &[]);
+        }
         self.end_guarded(noting, &[]);
         let c = self.cur;
-        self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
+        let there = self.s.m.cmp(c, pred::NE, copy, zero);
         let copy = if store {
             let closed = self.s.m.cmp(c, pred::SLT, number, zero);
             self.s.m.select(c, closed, zero, copy)
@@ -3543,14 +4060,226 @@ impl<'a> Lower<'a> {
         };
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
+        (slot, start, there)
+    }
+
+    /// The raw view at heap slot `slot` and the byte in it of the address
+    /// whose low dword is `lo`, for a page that begins at byte `start` there
+    /// ([`Lower::memory_entry`]).
+    fn memory_view(&mut self, slot: V, start: V, lo: V) -> (V, V) {
+        let c = self.cur;
         // The builder's threads read what others of the dispatch wrote (a
         // refit climbs from children to parents): globally coherent.
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
-        let k64k = k(self, 0xFFFF);
+        let k64k = self.s.m.i32(0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
         (h, byte)
+    }
+
+    /// Whether this program's loads by address share their looks in the
+    /// directory ([`Lower::memory_near`]): the programs that walk the
+    /// title's structures. Not the structure builder's (they also store, and
+    /// are not what a frame's time goes to), and not with
+    /// `VICTORY_MEMORY_NEAR=0`.
+    fn memory_shares(&self) -> bool {
+        super::memory_near() && !crate::spill::is_spilled(self.x.native)
+    }
+
+    /// [`Lower::memory`] for a read of a program that walks the title's
+    /// structures; `base` is what names the address before the
+    /// instruction's offset (its address registers' values).
+    ///
+    /// A read of the page an earlier read looked up takes that look's copy
+    /// and start: no load from the directory, no test for a missing page.
+    ///
+    /// This form gives a view's handle, for the node test's own loads; it
+    /// saves the look but picks the view anew (a handle cannot be joined).
+    /// [`Lower::memory_near_words`] reads through the earlier look's view.
+    pub(super) fn memory_near(&mut self, lo: V, hi: V, base: (V, V), guard: Option<V>) -> (V, V) {
+        if !self.memory_shares() {
+            return self.memory(lo, hi, guard, false);
+        }
+        let page = self.memory_page(lo, hi);
+        let (slot, start, there) = match self.look_before(base) {
+            None => self.memory_entry(page, guard, false),
+            Some(earlier) => {
+                let look = self.looks[earlier];
+                let head = self.cur;
+                let same = self.s.m.cmp(head, pred::EQ, page, look.page);
+                let near = self.s.m.bin(head, Bin::And, same, look.there);
+                let (far, join) = (self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(head, Term::CondBr(near, join, far));
+                self.cur = far;
+                let (slot, start, there) = self.memory_entry(page, guard, false);
+                let far_end = self.cur;
+                self.s.m.terminate(far_end, Term::Br(join));
+                self.cur = join;
+                self.memory_joined(join, (head, look.slot, look.start, look.there), (far_end, slot, start, there))
+            }
+        };
+        self.page_there = Some(there);
+        let (view, byte) = self.memory_view(slot, start, lo);
+        self.looks.push(Look {
+            ir: self.cur_ir,
+            base,
+            page,
+            slot,
+            start,
+            there,
+            home: self.cur,
+            view: Some(view),
+        });
+        (view, byte)
+    }
+
+    /// The slot, the start and "there is a copy" of a look at `join`, from
+    /// the earlier look's (coming from block `near.0`) and this read's own
+    /// (from `far.0`).
+    fn memory_joined(&mut self, join: usize, near: (usize, V, V, V), far: (usize, V, V, V)) -> (V, V, V) {
+        let (i32t, i1t) = (self.s.t.i32, self.s.t.i1);
+        let mut joined = |ty, a: V, b: V| {
+            let phi = self.s.m.phi(join, ty);
+            self.s.m.set_phi(phi, vec![(a, near.0), (b, far.0)]);
+            phi
+        };
+        (joined(i32t, near.1, far.1), joined(i32t, near.2, far.2), joined(i1t, near.3, far.3))
+    }
+
+    /// `n` dwords at `byte` of the raw view `h`, read by one call.
+    fn memory_words(&mut self, h: V, byte: V, n: u8) -> Vec<V> {
+        let c = self.cur;
+        let (iu, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mask = self.s.m.i8((1u8 << n) - 1);
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        (0..n)
+            .map(|k| {
+                let x = self.s.m.extract(c, r, u32::from(k));
+                self.as_int(x)
+            })
+            .collect()
+    }
+
+    /// The `n` dwords at the address `lo`, `hi` of title memory, for a
+    /// program that walks ([`Lower::memory_shares`]); see
+    /// [`Lower::memory_near`].
+    fn memory_near_words(&mut self, lo: V, hi: V, base: (V, V), guard: Option<V>, n: u8) -> Vec<V> {
+        let page = self.memory_page(lo, hi);
+        let Some(earlier) = self.look_before(base) else {
+            let (slot, start, there) = self.memory_entry(page, guard, false);
+            self.page_there = Some(there);
+            let (view, byte) = self.memory_view(slot, start, lo);
+            self.looks.push(Look {
+                ir: self.cur_ir,
+                base,
+                page,
+                slot,
+                start,
+                there,
+                home: self.cur,
+                view: Some(view),
+            });
+            return self.memory_words(view, byte, n);
+        };
+        let look = self.looks[earlier];
+        let head = self.cur;
+        let same = self.s.m.cmp(head, pred::EQ, page, look.page);
+        let near = self.s.m.bin(head, Bin::And, same, look.there);
+        let (short, far, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(near, short, far));
+        // The earlier look's page: its view, the same start.
+        self.cur = short;
+        let view = match look.view {
+            Some(view) => view,
+            None if look.base == base => {
+                let view = self.memory_handle(look.home, look.slot);
+                self.looks[earlier].view = Some(view);
+                view
+            }
+            None => self.memory_handle(short, look.slot),
+        };
+        let k64k = self.s.m.i32(0xFFFF);
+        let within = self.s.m.bin(short, Bin::And, lo, k64k);
+        let byte = self.s.m.bin(short, Bin::Add, look.start, within);
+        let near_words = self.memory_words(view, byte, n);
+        self.s.m.terminate(short, Term::Br(join));
+        // Another page: a look of its own.
+        self.cur = far;
+        let (slot, start, there) = self.memory_entry(page, guard, false);
+        let (view, byte) = self.memory_view(slot, start, lo);
+        let far_words = self.memory_words(view, byte, n);
+        let far_end = self.cur;
+        self.s.m.terminate(far_end, Term::Br(join));
+        self.cur = join;
+        let i32t = self.s.t.i32;
+        let words = near_words
+            .iter()
+            .zip(&far_words)
+            .map(|(&a, &b)| {
+                let phi = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(phi, vec![(a, short), (b, far_end)]);
+                phi
+            })
+            .collect();
+        let (slot, start, there) =
+            self.memory_joined(join, (short, look.slot, look.start, look.there), (far_end, slot, start, there));
+        self.page_there = Some(there);
+        self.looks.push(Look {
+            ir: self.cur_ir,
+            base,
+            page,
+            slot,
+            start,
+            there,
+            home: join,
+            view: None,
+        });
+        words
+    }
+
+    /// The handle of the raw view of title memory at heap slot `slot`, made
+    /// in `block`.
+    fn memory_handle(&mut self, block: usize, slot: V) -> V {
+        let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
+        self.s.heap_handle(block, slot, false, true, (11 | 0x1000 | coherent, 0))
+    }
+
+    /// The earlier look (its place in `looks`) a read from `base` in the
+    /// block being lowered may take its page from ([`Lower::memory_near`]):
+    /// the first one from the same address registers (a record's dwords: its
+    /// view serves them all), else the latest.
+    fn look_before(&mut self, base: (V, V)) -> Option<usize> {
+        if self.looks.is_empty() {
+            return None;
+        }
+        if self.idom.is_none() {
+            let p = self.x.p;
+            let order = crate::ir::reverse_postorder(&p.blocks);
+            self.idom = Some(crate::ir::idoms(&p.blocks, &order, &self.rpo));
+        }
+        let idom = self.idom.as_ref().expect("made above");
+        // This block and those that dominate it, up to the header of the
+        // innermost loop around it: a look from before the loop is of
+        // another node.
+        let mut above = vec![self.cur_ir];
+        let mut d = self.cur_ir;
+        while !self.counters.contains_key(&d) && idom[d] != d && idom[d] != usize::MAX {
+            d = idom[d];
+            above.push(d);
+        }
+        let known = |l: &Look| above.contains(&l.ir);
+        self.looks
+            .iter()
+            .position(|l| known(l) && l.base == base)
+            .or_else(|| self.looks.iter().rposition(known))
     }
 
     /// The title address in the root view `src` is built around, in a program
@@ -3634,8 +4363,8 @@ impl<'a> Lower<'a> {
             let v = inst.read(Reg::V(areg + k)).ok_or("a global address")?;
             l.i32_of(v)
         };
-        let (lo, hi) = (word(self, 0)?, word(self, 1)?);
-        let (lo, hi) = self.address_plus(lo, hi, i32::from(*offset));
+        let base = (word(self, 0)?, word(self, 1)?);
+        let (lo, hi) = self.address_plus(base.0, base.1, i32::from(*offset));
         let guard = self.guard(b, i)?;
         let (i32t, res, void) = (self.s.t.i32, self.s.t.res_ret, self.s.t.void);
         let iu = self.s.m.undef(i32t);
@@ -3653,6 +4382,13 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
+            if self.memory_shares() {
+                let words = self.memory_near_words(lo, hi, base, guard, n);
+                for (k, x) in words.into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
             let (h, byte) = self.memory(lo, hi, guard, false);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
@@ -3857,6 +4593,39 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// A scalar bitwise mask can be read as data without balloting the result:
+    /// its operands already give the complete dwords, including lanes elsewhere.
+    fn scalar_mask_dword(&mut self, block: usize, lo: Value, word: Value) -> Option<V> {
+        let inst = self.x.p.blocks[block]
+            .insts
+            .iter()
+            .find(|i| i.writes.iter().any(|w| w.1 == lo))?;
+        let name = inst.name().strip_prefix("s_")?;
+        let op = name
+            .strip_suffix("_b32")
+            .or_else(|| name.strip_suffix("_b64"))?;
+        if !matches!(
+            op,
+            "mov" | "not" | "and" | "or" | "xor" | "andn2" | "orn2" | "nand" | "nor" | "xnor"
+        ) {
+            return None;
+        }
+        let at = if block == self.cur_ir {
+            self.cur
+        } else {
+            self.tail[block]?
+        };
+        let (saved_block, saved_ir) = (self.cur, self.cur_ir);
+        self.cur = at;
+        self.cur_ir = block;
+        let lowered = self.sop(inst, true).is_ok();
+        (self.cur, self.cur_ir) = (saved_block, saved_ir);
+        match self.vals.get(&word) {
+            Some(&Val::I32(x)) if lowered => Some(x),
+            _ => None,
+        }
+    }
+
     /// A dword of a lane mask as a number: the ballot of the lanes' bits,
     /// taken in the block that writes the mask (see [`MaskData`]).
     fn mask_dword(&mut self, v: Value) -> Result<V, Why> {
@@ -3871,6 +4640,12 @@ impl<'a> Lower<'a> {
         let made = self.def_block.get(&lo).copied();
         let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
         if !self.x.st.active.contains(&lo) && !whole {
+            if self.mask_data == MaskData::Console
+                && !self.local
+                && let Some(x) = made.and_then(|b| self.scalar_mask_dword(b, lo, v))
+            {
+                return Ok(x);
+            }
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
             }
@@ -3957,6 +4732,61 @@ impl<'a> Lower<'a> {
             Operand::Const(c @ 240..=248) => Ok(self.s.m.i32(inline_f16(c))),
             _ => self.operand(inst, op),
         }
+    }
+
+    /// A float a pixel program exports to a colour target, or a store writes to a typed
+    /// image, with NaN made 0 and an infinity made +-65504, so that one bad pixel does not
+    /// stay in a history the title blends into every frame (`VICTORY_NAN_GUARD=1`; off until
+    /// an A/B on one view shows it helps; part of the translation). `strict` (float targets):
+    /// every NaN, so a title that packs an integer into such a target (a -1 sentinel) has it
+    /// changed: one reason it is off. Otherwise only the NaNs GPUs make (0x7FC00000 and
+    /// 0x7FFFFFFF, either sign) and the infinities: a typed store may
+    /// carry an integer's bits, and other NaN patterns are common integers. After
+    /// VIctory-xmem 109cdb56 (lobomfz).
+    fn nan_guard(&mut self, f: V, strict: bool) -> V {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_NAN_GUARD").is_some_and(|v| v == "1")) {
+            return f;
+        }
+        let c = self.cur;
+        let bits = self.as_int(f);
+        let mag = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mag);
+        let inf_bits = self.s.m.i32(0x7F80_0000);
+        let nan = if strict {
+            self.s.m.cmp(c, pred::IUGT, abs, inf_bits)
+        } else {
+            // (0x7FC00000 is the NaN of AMD's hardware and of the standard; NVIDIA's makes
+            // 0x7FFFFFFF.)
+            let quiet = self.s.m.i32(0x7FC0_0000);
+            let all = self.s.m.i32(0x7FFF_FFFF);
+            let a = self.s.m.cmp(c, pred::EQ, abs, quiet);
+            let b = self.s.m.cmp(c, pred::EQ, abs, all);
+            self.s.m.bin(c, Bin::Or, a, b)
+        };
+        let inf = self.s.m.cmp(c, pred::EQ, abs, inf_bits);
+        let sign_bit = self.s.m.i32(0x8000_0000);
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_bit);
+        let big = self.s.m.i32(65504f32.to_bits());
+        let big = self.s.m.bin(c, Bin::Or, sign, big);
+        let zero = self.s.m.i32(0);
+        let r = self.s.m.select(c, inf, big, bits);
+        let r = self.s.m.select(c, nan, zero, r);
+        self.as_float(r)
+    }
+
+    /// A bit reversal (`code` 30) or a bit count (31) of the 32-bit `a`. On an AMD host one of a
+    /// constant is folded here: AMD's compiler (RDNA4) folds a reversal of a constant's bit count
+    /// wrongly (`Bfrev(Countbits(K))` as `Bfrev(n) | n`), so it never sees that pattern. Other
+    /// hosts emit it as before, so their translations stay. After xcl e5aa419b3 (Diskuss;
+    /// GPL-3.0-or-later).
+    fn bits(&mut self, c: usize, code: u32, a: V) -> V {
+        if host_is_amd() && let Some(x) = self.s.m.int_value(a) {
+            let x = x as u32;
+            return self.s.m.i32(if code == 30 { x.reverse_bits() } else { x.count_ones() });
+        }
+        let (name, i32t) = (if code == 30 { "unary.i32" } else { "unaryBits.i32" }, self.s.t.i32);
+        self.s.op(c, name, Attr::ReadNone, i32t, code, &[a])
     }
 
     fn as_float(&mut self, x: V) -> V {
@@ -4321,20 +5151,31 @@ impl<'a> Lower<'a> {
     /// `0 × anything = 0`, as in D3D9.
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if host_rdna() & super::rdna::LEGACY != 0 {
-            let m = self.s.m.bin(c, Bin::Mul, a, b);
+        let bits = host_rdna();
+        if bits & super::rdna::LEGACY != 0 {
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an
             // infinity or no number: never of a value with itself, nor of two
             // finite ones, and only where the finite one of two is 0.
             let (fa, fb) = (self.s.m.bounded(a, 12).is_some(), self.s.m.bounded(b, 12).is_some());
             let not_zero = |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
-                return m;
+            if a == b {
+                // Never -0.
+                return self.s.m.bin(c, Bin::Mul, a, b);
             }
+            // With the hardware's zero kept, +0 exactly where a factor is 0:
+            // asked of the factors, not of the product (a product of two
+            // numbers that are not 0 may round to -0, and stays -0).
+            let exact = bits & super::rdna::ZERO_SIGN != 0;
+            if !exact && (fa && fb || not_zero(self, a) || not_zero(self, b)) {
+                return self.s.m.bin(c, Bin::Mul, a, b);
+            }
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
             let asked = match (fa, fb) {
-                (true, _) => a,
-                (_, true) => b,
+                _ if exact && not_zero(self, a) => b,
+                _ if exact && not_zero(self, b) => a,
+                (true, _) if !exact => a,
+                (_, true) if !exact => b,
                 _ => {
                     let (a, b) = (self.unary(6, a), self.unary(6, b));
                     self.binary(36, a, b)
@@ -4570,7 +5411,7 @@ impl<'a> Lower<'a> {
     /// the counter (one load every lane shares, behind a fence so that it is read again)
     /// until it reaches the next even number, at most [`MEETING_POLLS`] times. (The first
     /// form counted each of the 64 lanes in with an atomic and polled with an atomic per lane:
-    /// 11.9 ms a frame for `CS_DefragHeap_ComputeRelocations` alone, run 184458.) The code
+    /// 11.9 ms a frame for one such compute pass alone.) The code
     /// after it is in a new block ([`Self::cur`]).
     fn meet(&mut self) {
         if self.pairs.is_none() {
@@ -4707,9 +5548,152 @@ impl<'a> Lower<'a> {
 
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
+        #[cfg(test)]
+        {
+            self.group_barriers += 1;
+        }
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// Every thread of the group runs the IR block being lowered.
+    fn reached_by_group(&self) -> bool {
+        self.group_all.get(self.cur_ir).copied().unwrap_or(false)
+    }
+
+    /// Both halves of each console wave run IR block `block` (a wave-wide branch counts; the
+    /// other console wave of the group need not).
+    fn both_halves(&self, block: usize) -> bool {
+        self.wave_all.get(block).copied().unwrap_or(false)
+    }
+
+    /// A group barrier where every thread arrives (`everyone`), else a meet of this console
+    /// wave's two halves ([`with_half_meets`]). A meet where a half does not run is refused: its
+    /// wait would not end. The block the code goes on in.
+    fn order_waves(&mut self, block: usize, everyone: bool) -> usize {
+        // (a meet or a barrier ends a run of reads: the next access orders again)
+        self.lds_run = None;
+        let done = if !self.half_meet || everyone {
+            #[cfg(test)]
+            self.group_sync_blocks.push(self.cur_ir);
+            self.group_sync(block);
+            block
+        } else if !self.both_halves(self.cur_ir) {
+            if self.meet_refuse.is_none() {
+                need(self.cur_ir);
+                self.meet_refuse = Some("a half-meet where not every lane runs");
+            }
+            block
+        } else {
+            self.half_meet_at(block)
+        };
+        if block == self.cur {
+            self.cur = done;
+        }
+        self.sync_block = done;
+        done
+    }
+
+    /// One visit of this console wave's two halves to a meet: each half's first lane adds one to
+    /// its own LDS dword of the site's pair, the other lanes take that lane's count, and the
+    /// half waits until the other half's dword has reached the same count (a volatile load
+    /// polled by its first lane). A later visit of a loop counts on. The block after the wait.
+    fn half_meet_at(&mut self, block: usize) -> usize {
+        if self.meets >= self.meet_cap {
+            if self.meet_refuse.is_none() {
+                self.meet_refuse = Some("more half-meets than the group's memory holds");
+            }
+            return block;
+        }
+        let site = self.meets;
+        self.meets += 1;
+        #[cfg(test)]
+        {
+            self.half_meet_count += 1;
+        }
+        let thread = self.console_thread();
+        let k63 = self.s.m.i32(63);
+        let in_wave = self.s.m.bin(block, Bin::And, thread, k63);
+        let k5 = self.s.m.i32(5);
+        let half = self.s.m.bin(block, Bin::LShr, in_wave, k5);
+        let k6 = self.s.m.i32(6);
+        let wave = self.s.m.bin(block, Bin::LShr, thread, k6);
+        let per = self.s.m.i32(2 * self.meet_waves);
+        let site_v = self.s.m.i32(site);
+        let site_at = self.s.m.bin(block, Bin::Mul, site_v, per);
+        let two = self.s.m.i32(2);
+        let base = self.s.m.i32(self.meet_base);
+        let at_wave = self.s.m.bin(block, Bin::Add, base, site_at);
+        let wave_off = self.s.m.bin(block, Bin::Mul, wave, two);
+        let at_wave = self.s.m.bin(block, Bin::Add, at_wave, wave_off);
+        let index = self.s.m.bin(block, Bin::Add, at_wave, half);
+        let one = self.s.m.i32(1);
+        let flipped = self.s.m.bin(block, Bin::Xor, half, one);
+        let other = self.s.m.bin(block, Bin::Add, at_wave, flipped);
+        let k31 = self.s.m.i32(31);
+        let lane_in_half = self.s.m.bin(block, Bin::And, in_wave, k31);
+        let zero = self.s.m.i32(0);
+        let first = self.s.m.cmp(block, pred::EQ, lane_in_half, zero);
+        // This half's count, by its first lane (the only writer of its dword).
+        let (yes, no, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(block, Term::CondBr(first, yes, no));
+        let lds = self.s.lds();
+        let mine = self.s.m.element(yes, lds, index);
+        let old_yes = self.s.m.atomic(yes, Rmw::Add, mine, one);
+        self.s.m.terminate(yes, Term::Br(join));
+        self.s.m.terminate(no, Term::Br(join));
+        let i32t = self.s.t.i32;
+        let old = self.s.m.phi(join, i32t);
+        self.s.m.set_phi(old, vec![(old_yes, yes), (zero, no)]);
+        let shared = self.s.op(join, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+        self.s.flags |= flags::WAVE_OPS;
+        let generation = self.s.m.bin(join, Bin::Add, shared, one);
+        // The wait for the other half's.
+        let (wait, done) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(join, Term::Br(wait));
+        let (lyes, lno, ljoin) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(wait, Term::CondBr(first, lyes, lno));
+        let theirs = self.s.m.element(lyes, lds, other);
+        let seen_yes = self.s.m.load_volatile(lyes, theirs);
+        self.s.m.terminate(lyes, Term::Br(ljoin));
+        self.s.m.terminate(lno, Term::Br(ljoin));
+        let seen_lane = self.s.m.phi(ljoin, i32t);
+        self.s.m.set_phi(seen_lane, vec![(seen_yes, lyes), (zero, lno)]);
+        let seen = self.s.op(ljoin, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[seen_lane]);
+        let ready = self.s.m.cmp(ljoin, pred::IUGE, seen, generation);
+        self.s.m.terminate(ljoin, Term::CondBr(ready, done, wait));
+        self.cur = done;
+        // (the rest of this instruction was aimed at the block the meet closed)
+        self.s.m.continues(block, done);
+        done
+    }
+
+    /// Zeroes the meet table: every thread runs it, then one group barrier, before any meet.
+    fn zero_meet_slots(&mut self) {
+        if self.meet_cap == 0 {
+            return;
+        }
+        let n = self.meet_cap * 2 * self.meet_waves.max(1);
+        let entry = self.s.entry;
+        let (head, done) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(entry, Term::Br(head));
+        let i = self.s.m.phi(head, self.s.t.i32);
+        let base = self.s.m.i32(self.meet_base);
+        let idx = self.s.m.bin(head, Bin::Add, base, i);
+        let lds = self.s.lds();
+        let ptr = self.s.m.element(head, lds, idx);
+        let zero = self.s.m.i32(0);
+        self.s.m.store(head, ptr, zero);
+        let one = self.s.m.i32(1);
+        let next = self.s.m.bin(head, Bin::Add, i, one);
+        let last = self.s.m.i32(n);
+        let more = self.s.m.cmp(head, pred::IULT, next, last);
+        self.s.m.terminate(head, Term::CondBr(more, head, done));
+        let start = self.s.m.i32(0);
+        self.s.m.set_phi(i, vec![(start, entry), (next, head)]);
+        self.group_sync(done);
+        self.s.entry = done;
     }
 
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
@@ -4718,6 +5702,7 @@ impl<'a> Lower<'a> {
     /// with console waves meeting on their own, only where the code is being lowered
     /// (`at` is [`Self::cur`]).
     fn exchange_halves(&mut self, at: usize, mine: V) -> Result<(V, V), Why> {
+        self.sync_block = at;
         let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
             let z = self.s.m.i32(0);
             return Ok((mine, z));
@@ -4751,7 +5736,12 @@ impl<'a> Lower<'a> {
         let lds = self.s.lds();
         let ptr = self.s.m.element(at, lds, index);
         self.s.m.store(at, ptr, mine);
-        self.group_sync(at);
+        let at = if self.half_meet {
+            self.order_waves(at, self.reached_by_group())
+        } else {
+            self.group_sync(at);
+            at
+        };
         let one = self.s.m.i32(1);
         let k1 = self.s.m.bin(at, Bin::Add, pair, one);
         let p0 = self.s.m.element(at, lds, pair);
@@ -4759,7 +5749,11 @@ impl<'a> Lower<'a> {
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
         // the slots are written again only after every thread read them
-        self.group_sync(at);
+        if self.half_meet {
+            let _ = self.order_waves(at, self.reached_by_group());
+        } else {
+            self.group_sync(at);
+        }
         Ok((lo, hi))
     }
 
@@ -4818,7 +5812,13 @@ impl<'a> Lower<'a> {
         let some = self.s.m.cast(at, Cast::ZExt, some, i32t);
         let (lo, hi) = self.exchange_halves(at, some)?;
         // (the halves met: on in a new block)
-        let at = if self.pairs.is_some() { self.cur } else { at };
+        let at = if self.half_meet {
+            self.sync_block
+        } else if self.pairs.is_some() {
+            self.cur
+        } else {
+            at
+        };
         let both = self.s.m.bin(at, Bin::Or, lo, hi);
         let z = self.s.m.i32(0);
         Ok(self.s.m.cmp(at, pred::NE, both, z))
@@ -5477,8 +6477,8 @@ impl<'a> Lower<'a> {
     /// The console runs it only if the first thread's lane still runs there: a group whose
     /// first thread has left (its pixel is not water, say) starts from what the group before
     /// it left in LDS, which on the console is the neighbouring tile's sane values and on a
-    /// PC card is anything. Seen in `water_shading:CS_TransmissionVolumetrics_Tiled`
-    /// (the game, build 1.0.2.1, capture water3, RTX 4070 SUPER): it keeps the tile's least and
+    /// PC card is anything. Seen in the water's tiled light program
+    /// (one capture): it keeps the tile's least and
     /// greatest depth in LDS, set to "none yet" by thread (0,0) after the lanes off the water
     /// have left; of 124 tiles whose first pixel was not water 71 wrote nothing (dark slabs
     /// on the water along the horizon and beside rocks, plants and hulls), of 3,250 others
@@ -5696,16 +6696,16 @@ impl<'a> Lower<'a> {
         // So: the dword's place, and whether it is inside (`None`: not asked; the place is then
         // taken as inside, as before 2026-11-27, `VICTORY_LDS_BOUNDS=0`). A place outside is
         // given as the last dword inside: reads of it are replaced by 0, writes left out.
-        // Seen in `CS_SortRayTiles` (the cloud pass's sort of its ray tiles, 256 threads a group):
+        // Seen in the cloud pass's tile sort (the cloud pass's sort of its ray tiles, 256 threads a group):
         // a counting sort over 256 bins in LDS, the bin a thread clears and reads addressed by
         // its number in the whole dispatch. Of the 32 groups dispatched only the first has
         // entries of its own to sort; the 31 others clear and read at up to 32 KiB behind their
         // 2.5 KiB.
         // (The squares of clear sky that show in clouds for a second or two after a cut are not
-        // this: they were there with and without the bounds, captures cloud3 and cloud4 of
+        // this: they were there with and without the bounds, two captures of
         // 2026-11-27. The list those captures hold, 7,200 dwords, is two lists of 3,600 one
         // behind the other, the tiles with cloud in them and those without; all 3,680 tiles of
-        // the frame were in it once each in cloud4.)
+        // the frame were in it once each in one of them.)
         let limit = if lds_bounds() { self.s.title_lds_dwords } else { 0 };
         let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let c = l.cur;
@@ -6096,7 +7096,25 @@ impl<'a> Lower<'a> {
             } else {
                 // the two host waves of a console wave meet before each LDS access: what the
                 // other half wrote is visible, and what it still reads is not overwritten
-                self.meet();
+                if self.half_meet {
+                    // Only the halves of the console wave that reached this block. Reads one
+                    // after another in a block saw those writes at the first; a write still
+                    // meets (two writes may name the same dword).
+                    let write = !name.starts_with("ds_read");
+                    if write || self.lds_run != Some(false) {
+                        if !self.reached_by_group() && self.both_halves(self.cur_ir) {
+                            if write {
+                                self.lds_writes += 1;
+                            } else {
+                                self.lds_reads += 1;
+                            }
+                        }
+                        self.cur = self.order_waves(self.cur, self.reached_by_group());
+                    }
+                    self.lds_run = Some(write);
+                } else {
+                    self.meet();
+                }
             }
         }
         // The structure builder's threads take turns through atomics (a tree
@@ -6111,7 +7129,7 @@ impl<'a> Lower<'a> {
             self.memory_fence();
         }
         let r = match &inst.fields {
-            Fields::Sop { .. } => self.sop(inst),
+            Fields::Sop { .. } => self.sop(inst, false),
             Fields::Sopp { .. } if name == "s_barrier" && self.no_barrier.contains(&b) => Ok(()),
             Fields::Sopp { .. } if name == "s_barrier" => {
                 // Thread-group sync with a shared-memory fence, and a UAV
@@ -6128,10 +7146,23 @@ impl<'a> Lower<'a> {
                 if !waits {
                     mode &= !1;
                 }
-                let mode = self.s.m.i32(mode);
-                let void = self.s.t.void;
-                self.s
-                    .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                if waits && self.half_meet && !self.reached_by_group() {
+                    // (where the other console wave of the group may not come: the halves of
+                    // this one meet)
+                    if self.writes_uavs {
+                        self.memory_fence();
+                    }
+                    self.cur = self.order_waves(self.cur, false);
+                } else {
+                    let mode = self.s.m.i32(mode);
+                    let void = self.s.t.void;
+                    self.s
+                        .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                    #[cfg(test)]
+                    if waits {
+                        self.group_barriers += 1;
+                    }
+                }
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
@@ -6179,7 +7210,11 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
-        self.meet();
+        if self.half_meet {
+            self.cur = self.order_waves(self.cur, self.reached_by_group());
+        } else {
+            self.meet();
+        }
     }
 
     /// Whether `v` is a register no program reads as a number: a descriptor dword without
@@ -6275,7 +7310,7 @@ impl<'a> Lower<'a> {
         v.is_some_and(|v| self.x.st.masks.contains_key(&v))
     }
 
-    fn sop(&mut self, inst: &Inst) -> Result<(), Why> {
+    fn sop(&mut self, inst: &Inst, scalar_mask: bool) -> Result<(), Why> {
         let Fields::Sop { dst, src, imm } = &inst.fields else {
             unreachable!()
         };
@@ -6286,7 +7321,7 @@ impl<'a> Lower<'a> {
             _ => None,
         };
         let lo = dst_code.and_then(|c| inst.write(Reg::S(c)));
-        if inst.write(Reg::S(EXEC)).is_some() || self.is_mask(lo) {
+        if inst.write(Reg::S(EXEC)).is_some() || !scalar_mask && self.is_mask(lo) {
             return Err(LANE_MASK);
         }
         if matches!(
@@ -6440,13 +7475,8 @@ impl<'a> Lower<'a> {
                 }
                 "s_bcnt1_i32_b64" => {
                     let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
-                    let i32t = self.s.t.i32;
-                    let na = self
-                        .s
-                        .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[a]);
-                    let nb = self
-                        .s
-                        .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[b]);
+                    let na = self.bits(c, 31, a);
+                    let nb = self.bits(c, 31, b);
                     let r = self.s.m.bin(c, Bin::Add, na, nb);
                     self.set(lo, Val::I32(r));
                     let z = self.s.m.i32(0);
@@ -6574,9 +7604,7 @@ impl<'a> Lower<'a> {
             }
             "s_brev_b32" => {
                 let a = src32(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "unary.i32", Attr::ReadNone, self.s.t.i32, 30, &[a]);
+                let r = self.bits(c, 30, a);
                 (r, None)
             }
             "s_not_b32" => {
@@ -7212,9 +8240,22 @@ impl<'a> Lower<'a> {
             // A buffer view the code only takes the address of, to walk
             // the memory behind it (a ray-tracing structure): the address
             // from the host, the other dwords have no value.
-            if count <= 4
-                && let Some((lo, hi)) = self.view_address(site)
-            {
+            if let Some((lo, hi)) = match count {
+                1 | 2 => self.view_address(site),
+                4 => self.view_address(site).or_else(|| {
+                    // A program that traces rays takes it only while the structure builder is on:
+                    // the ones that pick a buffer this way (shadow-mask trace programs) would
+                    // otherwise walk structures nothing built, at the card's cost; refused then,
+                    // as before.
+                    let traces = || self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name().starts_with("image_bvh"));
+                    if super::shader::heap_view_addresses() && (intersect::structures_built() || !traces()) {
+                        self.heap_view_address(inst, site)
+                    } else {
+                        None
+                    }
+                }),
+                _ => None,
+            } {
                 for k in 0..count {
                     let reg = Reg::S(code + k as u8);
                     match k {
@@ -7325,6 +8366,7 @@ impl<'a> Lower<'a> {
             Some(kind) => {
                 let one = self.s.m.i32(1);
                 let w = field(self, 0);
+                let raw_w = w;
                 let (height, depth) = match kind {
                     1 => (one, one),
                     2 => (field(self, 1), one),
@@ -7356,6 +8398,30 @@ impl<'a> Lower<'a> {
                 let base = k(self, 0xFAC | ty << 28);
                 let last = self.s.m.bin(c, Bin::Shl, levels, k16);
                 let d3 = self.s.m.bin(c, Bin::Or, base, last);
+                // Bound or null. On the console a null view's dword 1 is 0 and a bound
+                // view's is not: the console compiler's size query gives 0 exactly when
+                // dword 1 is 0, and a valid image's dword 1 holds its format code, which is
+                // not 0. Dword 1 as made above is only the width's lowest two bits less
+                // one: 0 for a bound texture 1, 5, 9... wide, which the title's test then
+                // took for no texture, and 0xC000_0000 for a null view (the host's width
+                // 0), which it took for one 65,536 wide. So a bound view gets a format
+                // mark (bit 20, the format field's lowest) beside its width bits, and a
+                // null view gets 0 in all four. After VIctory-xmem 109cdb56 (lobomfz).
+                // `VICTORY_NULL_VIEW=0`: as before. Part of the translation.
+                let (d1, d2, d3, depth) = if null_view() {
+                    let zero = k(self, 0);
+                    let bound = self.s.m.cmp(c, pred::NE, raw_w, zero);
+                    let mark = k(self, 1 << 20);
+                    let d1 = self.s.m.bin(c, Bin::Or, d1, mark);
+                    (
+                        self.s.m.select(c, bound, d1, zero),
+                        self.s.m.select(c, bound, d2, zero),
+                        self.s.m.select(c, bound, d3, zero),
+                        self.s.m.select(c, bound, depth, zero),
+                    )
+                } else {
+                    (d1, d2, d3, depth)
+                };
                 vec![(1, d1), (2, d2), (3, d3), (4, depth)]
             }
             None => {
@@ -7408,6 +8474,18 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+        }
+        // AMD's DXIL compiler can fault (an access violation inside the driver while it
+        // makes the pipeline) when a raw buffer's size query and the indexed load after it
+        // share a block: the load starts a block of its own. (From DoubleGhosty/cool_fox
+        // PR 174, by saifzetoney-ui; foxhound#129.)
+        if props.0 & 0xff == 11
+            && use_at.is_some()
+            && inst.write(Reg::S(code + first + 2)).is_some_and(|v| self.read_as_number(v))
+        {
+            let next = self.s.m.new_block();
+            self.s.m.terminate(self.cur, Term::Br(next));
+            self.cur = next;
         }
         Ok(())
     }
@@ -8063,9 +9141,8 @@ impl<'a> Lower<'a> {
     /// the host's heap).
     ///
     /// Tables too: a view that does not begin on 16 bytes cannot be raw, and
-    /// a pixel program of the main pass (3711fdad456538a1, stopped at in the
-    /// device losses of runs n03 and n04) reads a structured one of 8 byte
-    /// elements at 8 as raw bytes per lane.
+    /// a pixel program may read a structured view of 8-byte elements, placed
+    /// at 8, as raw bytes per lane (a device loss otherwise).
     fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
         // Raw and constant buffers (DXIL resource kinds 11 and 13).
         const RAW: u32 = 11;
@@ -9103,13 +10180,23 @@ impl<'a> Lower<'a> {
                     return Err("an accumulator");
                 };
                 let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
-                let acc = match self.floats.get(&acc) {
+                let mut acc = match self.floats.get(&acc) {
                     Some(&x) => x,
                     None => {
                         let x = self.i32_of(acc)?;
                         self.as_float(x)
                     }
                 };
+                // In the VOP3 form the accumulator is source 2: its abs and
+                // neg bits apply to it. After VIctory-NVIDIA#2387 and
+                // SmokinDoinkV1 (GPL-3.0).
+                if v.abs >> 2 & 1 != 0 {
+                    acc = self.unary(6, acc);
+                }
+                if v.neg >> 2 & 1 != 0 {
+                    let z = self.s.m.f32(0x8000_0000);
+                    acc = self.s.m.bin(c, Bin::Sub, z, acc);
+                }
                 let r = match name {
                     "v_fmac_f32" => self.fmad(a, bb, acc),
                     "v_mac_f32" => {
@@ -9537,11 +10624,17 @@ impl<'a> Lower<'a> {
                     let ptr = self.s.m.element(self.cur, lds, k);
                     self.s.m.store(self.cur, ptr, a);
                     self.end_guarded(at, &[]);
-                    self.meet();
-                    let c2 = self.cur;
+                    let c2 = if self.half_meet {
+                        self.order_waves(self.cur, self.reached_by_group())
+                    } else {
+                        self.meet();
+                        self.cur
+                    };
                     let ptr = self.s.m.element(c2, lds, k);
                     let r = self.s.m.load(c2, ptr);
-                    if self.pairs.is_none() {
+                    if self.half_meet {
+                        let _ = self.order_waves(c2, self.reached_by_group());
+                    } else if self.pairs.is_none() {
                         self.meet();
                     }
                     return int(self, r);
@@ -10161,8 +11254,15 @@ impl<'a> Lower<'a> {
                 } else {
                     x
                 };
-                let m = self.s.m.i32(0xFFFF);
-                let x = self.s.m.bin(c, Bin::And, x, m);
+                // VOP3: source 2's abs and neg bits apply to it, as to
+                // v_fmac_f32's; on the bits, where they only touch the sign.
+                let keep = if v.abs >> 2 & 1 != 0 { 0x7FFF } else { 0xFFFF };
+                let m = self.s.m.i32(keep);
+                let mut x = self.s.m.bin(c, Bin::And, x, m);
+                if v.neg >> 2 & 1 != 0 {
+                    let sign = self.s.m.i32(0x8000);
+                    x = self.s.m.bin(c, Bin::Xor, x, sign);
+                }
                 self.s
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
             } else {
@@ -10653,8 +11753,13 @@ impl<'a> Lower<'a> {
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let w = m31(self, w);
-                self.bfe(a, off, w, name == "v_bfe_i32")
+                if int_native() {
+                    let op = if name == "v_bfe_i32" { 51 } else { 52 };
+                    self.s.op(c, "tertiary.i32", Attr::ReadNone, self.s.t.i32, op, &[w, off, a])
+                } else {
+                    let w = m31(self, w);
+                    self.bfe(a, off, w, name == "v_bfe_i32")
+                }
             }
             "v_bfi_b32" => {
                 let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
@@ -10666,14 +11771,25 @@ impl<'a> Lower<'a> {
             }
             "v_max_i32" | "v_min_i32" | "v_max_u32" | "v_min_u32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let p = match name {
-                    "v_max_i32" => pred::SGT,
-                    "v_min_i32" => pred::SLT,
-                    "v_max_u32" => pred::IUGT,
-                    _ => pred::IULT,
-                };
-                let t = self.s.m.cmp(c, p, a, b);
-                self.s.m.select(c, t, a, b)
+                if int_native() {
+                    let op = match name {
+                        "v_max_i32" => 37,
+                        "v_min_i32" => 38,
+                        "v_max_u32" => 39,
+                        _ => 40,
+                    };
+                    self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, op, &[a, b])
+                } else {
+                    // As before: a compare and a select (`VICTORY_INT_NATIVE=0`).
+                    let p = match name {
+                        "v_max_i32" => pred::SGT,
+                        "v_min_i32" => pred::SLT,
+                        "v_max_u32" => pred::IUGT,
+                        _ => pred::IULT,
+                    };
+                    let t = self.s.m.cmp(c, p, a, b);
+                    self.s.m.select(c, t, a, b)
+                }
             }
             "v_mul_hi_u32" | "v_mul_hi_i32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
@@ -10702,14 +11818,11 @@ impl<'a> Lower<'a> {
             }
             "v_bfrev_b32" => {
                 let a = s(self, 0)?;
-                self.s
-                    .op(c, "unary.i32", Attr::ReadNone, self.s.t.i32, 30, &[a])
+                self.bits(c, 30, a)
             }
             "v_bcnt_u32_b32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let n = self
-                    .s
-                    .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 31, &[a]);
+                let n = self.bits(c, 31, a);
                 self.s.m.bin(c, Bin::Add, n, b)
             }
             "v_mad_u32_u24" | "v_mad_i32_i24" => {
@@ -10771,29 +11884,36 @@ impl<'a> Lower<'a> {
             | "v_med3_u32" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let signed = name.ends_with("i32");
-                let (lt, gt) = if signed {
-                    (pred::SLT, pred::SGT)
-                } else {
-                    (pred::IULT, pred::IUGT)
-                };
-                let pick = |l: &mut Self, p, x, y| {
-                    let t = l.s.m.cmp(c, p, x, y);
-                    l.s.m.select(c, t, x, y)
+                let (min_op, max_op) = if signed { (38, 37) } else { (40, 39) };
+                let native = int_native();
+                let pick = |l: &mut Self, op, x, y| {
+                    if !native {
+                        // As before: a compare and a select (`VICTORY_INT_NATIVE=0`).
+                        let p = match op {
+                            38 => pred::SLT,
+                            37 => pred::SGT,
+                            40 => pred::IULT,
+                            _ => pred::IUGT,
+                        };
+                        let t = l.s.m.cmp(c, p, x, y);
+                        return l.s.m.select(c, t, x, y);
+                    }
+                    l.s.op(c, "binary.i32", Attr::ReadNone, l.s.t.i32, op, &[x, y])
                 };
                 match &name[2..6] {
                     "min3" => {
-                        let t = pick(self, lt, a, b);
-                        pick(self, lt, t, d)
+                        let t = pick(self, min_op, a, b);
+                        pick(self, min_op, t, d)
                     }
                     "max3" => {
-                        let t = pick(self, gt, a, b);
-                        pick(self, gt, t, d)
+                        let t = pick(self, max_op, a, b);
+                        pick(self, max_op, t, d)
                     }
                     _ => {
-                        let lo = pick(self, lt, a, b);
-                        let hi = pick(self, gt, a, b);
-                        let t = pick(self, lt, hi, d);
-                        pick(self, gt, lo, t)
+                        let lo = pick(self, min_op, a, b);
+                        let hi = pick(self, max_op, a, b);
+                        let t = pick(self, min_op, hi, d);
+                        pick(self, max_op, lo, t)
                     }
                 }
             }
@@ -11322,7 +12442,7 @@ impl<'a> Lower<'a> {
                 // per dword (`packed_half`); the host's are 32-bit floats.
                 let half = |l: &mut Self, h: u8| -> Result<Option<V>, Why> {
                     let src = if pack2 {
-                        packed_half(&l.s.inputs, &packs, attribute.row, h)
+                        packed_half(&l.x.inputs, &packs, attribute.row, h)
                     } else {
                         h.is_multiple_of(2).then_some((attribute.row, h / 2))
                     };
@@ -11746,6 +12866,7 @@ impl<'a> Lower<'a> {
                     self.float_of(v)?
                 });
             }
+            let vals: Vec<V> = vals.into_iter().map(|v| self.nan_guard(v, false)).collect();
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);
             let mut args = vec![h];
@@ -12464,16 +13585,26 @@ impl<'a> Lower<'a> {
         };
         // Byte and 16-bit accesses: bits, and whether a load sign-extends.
         let narrow = match name {
-            "buffer_load_ubyte" | "buffer_store_byte" => Some((8, false)),
+            "buffer_load_ubyte" | "buffer_store_byte" | "buffer_store_byte_d16_hi" => {
+                Some((8, false))
+            }
             "buffer_load_sbyte" => Some((8, true)),
-            "buffer_load_ushort" | "buffer_store_short" => Some((16, false)),
+            "buffer_load_ushort" | "buffer_store_short" | "buffer_store_short_d16_hi" => {
+                Some((16, false))
+            }
             "buffer_load_sshort" => Some((16, true)),
             _ => None,
         };
         // d16: two 16-bit channels per VGPR, low half first (buffer and
-        // tbuffer formats alike).
+        // tbuffer formats alike); `_d16_hi` takes the high 16-bit half.
+        let hi16 = store && (name.ends_with("_d16_hi") || name == "buffer_store_format_d16_hi_x");
         let d16 = name.contains("_format_d16_");
-        let plain = name.replace("_format_d16_", "_format_");
+        let plain = if hi16 {
+            name.replace("_format_d16_hi_", "_format_")
+                .replace("_d16_hi", "")
+        } else {
+            name.replace("_format_d16_", "_format_")
+        };
         let (typed, count) = match plain
             .strip_prefix("buffer_load_")
             .or(plain.strip_prefix("buffer_store_"))
@@ -12503,10 +13634,11 @@ impl<'a> Lower<'a> {
             let o = vaddr(self, u8::from(*idxen))?;
             off = self.s.m.bin(c, Bin::Add, off, o);
         }
-        if !matches!(
+        let has_soffset = !matches!(
             soffset,
             Operand::Scalar { code: NULL, .. } | Operand::Const(128)
-        ) {
+        );
+        if has_soffset {
             let so = self.operand(inst, soffset)?;
             off = self.s.m.bin(c, Bin::Add, off, so);
         }
@@ -12517,6 +13649,7 @@ impl<'a> Lower<'a> {
             .ok_or("an untracked buffer")?;
         let used = self.used_kind(src);
         let (base, extra) = self.built_offset(src)?;
+        let has_base_off = has_soffset || base != 0 || extra.is_some();
         if base != 0 {
             let b = self.s.m.i32(base);
             off = self.s.m.bin(c, Bin::Add, off, b);
@@ -12659,7 +13792,11 @@ impl<'a> Lower<'a> {
                 return Ok(());
             }
             let d = data.as_ref().ok_or("buffer store data")?;
-            let v = self.vgprs(inst, d, 1)?[0];
+            let mut v = self.vgprs(inst, d, 1)?[0];
+            if hi16 {
+                let k16 = self.s.m.i32(16);
+                v = self.s.m.bin(c, Bin::LShr, v, k16);
+            }
             let v = self.s.m.bin(c, Bin::And, v, ones);
             let all = self.s.m.i32(u32::MAX);
             let clear = self.s.m.bin(c, Bin::Shl, ones, shift);
@@ -12760,7 +13897,7 @@ impl<'a> Lower<'a> {
                 let mut wide = Vec::new();
                 for k in 0..count {
                     let mut x = vals[(k / 2) as usize];
-                    if k % 2 == 1 {
+                    if k % 2 == 1 || hi16 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(c, Bin::LShr, x, k16);
                     }
@@ -12781,12 +13918,19 @@ impl<'a> Lower<'a> {
                 }
                 vals = wide;
             }
+            if typed && count < 4 {
+                if *offen || *offset != 0 || has_base_off {
+                    return Err("a typed buffer store at an offset");
+                }
+                let h = self.handle(site, src, false, (10 | u, 0x409))?;
+                let element = index.unwrap_or(self.s.m.i32(0));
+                return self
+                    .partial_typed_buffer_store(site, src, u, h, element, &vals, count, guard);
+            }
             let mut args = Vec::new();
             let (op, name) = if typed {
-                // shortcut: typed stores are taken to write all four channels
-                // of a float format.
-                if count != 4 || *offen || *offset != 0 {
-                    return Err("a typed buffer store of some channels or at an offset");
+                if *offen || *offset != 0 || has_base_off {
+                    return Err("a typed buffer store at an offset");
                 }
                 args.push(self.handle(site, src, false, (10 | u, 0x409))?);
                 args.extend([index.unwrap_or(self.s.m.i32(0)), iu]);
@@ -13013,7 +14157,7 @@ impl<'a> Lower<'a> {
                 for high in [false, true] {
                     let h = 2 * ch + u8::from(high);
                     let src = if pack2 {
-                        packed_half(outputs, &packs, row, h)
+                        packed_half(&self.x.outputs, &packs, row, h)
                     } else {
                         (!high).then_some((row, ch))
                     };
@@ -13150,8 +14294,11 @@ impl<'a> Lower<'a> {
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                 x = self.as_int(f);
             }
+            let pixel = self.s.pixel;
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            // (A float colour target of a pixel program: semantic kind 16, component 9.)
+            let target = !mesh && pixel && el.kind == 16 && el.comp == 9;
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -13163,6 +14310,7 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            let x = if target { self.nan_guard(x, true) } else { x };
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),
@@ -13256,7 +14404,7 @@ impl<'a> Lower<'a> {
                 .any(|o| o.param & 0x80 == 0 && o.usage != Usage::Other(0) && u32::from(o.row) == r)
         };
         let free: std::collections::BTreeSet<u32> = self
-            .s
+            .x
             .outputs
             .iter()
             .filter(|o| o.kind == 0)
@@ -13324,14 +14472,42 @@ impl<'a> Lower<'a> {
                 };
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
-                let (t, f) = (self.edge(b, taken), self.edge(b, not_taken));
+                let (mut t, mut f) = (self.edge(b, taken), self.edge(b, not_taken));
+                // In a walk over title memory, a lane leaving a loop because of the limit (not
+                // its own exit) passes a block of its own on the way out, where it is counted:
+                // e (stopped?) -> cut -> j, or e -> j; j -> the exit as before. Nothing else
+                // changes: the lane goes on after the loop as it did.
+                let mut exit_from = None;
+                let counted = back(self, taken) != back(self, not_taken);
+                if counted && self.walks_title_memory() {
+                    let (next, limit) = self.last_count.expect("a back edge was counted");
+                    let (e, cut, j) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+                    let stopped = self.s.m.cmp(e, pred::IUGE, next, limit);
+                    self.s.m.tag(stopped, Tag::Counter);
+                    self.s.m.terminate(e, Term::CondBr(stopped, cut, j));
+                    self.s.m.terminate(cut, Term::Br(j));
+                    let (to, via) = if back(self, taken) { (not_taken, f) } else { (taken, t) };
+                    self.s.m.terminate(j, Term::Br(via));
+                    // The exit's phis take what comes from `j` (an edge block of the exit's own
+                    // stays its last block before it, now after `j`).
+                    if Some(via) == self.block[to] {
+                        self.edges.insert((b, to), j);
+                    }
+                    if back(self, taken) {
+                        f = e;
+                    } else {
+                        t = e;
+                    }
+                    exit_from = Some((to, if Some(via) == self.block[to] { j } else { via }));
+                    self.cut_exits.push(cut);
+                }
                 for (to, via) in [(taken, t), (not_taken, f)] {
                     if !back(self, to) {
                         // From an edge block, or from here.
-                        let from = if Some(via) == self.block[to] {
-                            self.cur
-                        } else {
-                            via
+                        let from = match exit_from {
+                            Some((exit, from)) if exit == to => from,
+                            _ if Some(via) == self.block[to] => self.cur,
+                            _ => via,
                         };
                         self.enter_loop(b, to, from);
                     }
@@ -13366,6 +14542,30 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Loop headers' constant trip counts ([`Lower::trips`]): loops of one
+    /// back edge only.
+    fn find_trips(&mut self, p: &Program) {
+        if self.counters.is_empty() {
+            return;
+        }
+        let defs = trips::defs(p);
+        let mut headers: Vec<usize> = self.counters.keys().copied().collect();
+        headers.sort_unstable();
+        for h in headers {
+            let (back, entries): (Vec<usize>, Vec<usize>) = p.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| self.block[q].is_some())
+                .partition(|&q| self.rpo[h] <= self.rpo[q]);
+            if let [latch] = back[..]
+                && let Some(n) = trips::constant_trip(p, &defs, h, latch, &entries)
+            {
+                self.trips.insert(h, n);
+            }
+        }
+    }
+
     /// A back edge to header `to` (a back edge keeps its block, no
     /// critical-edge block): the count goes up; the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
@@ -13380,17 +14580,22 @@ impl<'a> Lower<'a> {
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
         // hung the GPU for seconds a draw until Windows reset it
-        // (PS_Textured_Eight, 2026-11-24, run 12).
+        // (a textured pixel program, 2026-11-24, run 12).
         // shortcut: a pixel loop past 128 iterations, a vertex or mesh loop
         // past 256 or a compute loop past 4,096 is cut short. (They were
-        // 1,024, 4,096 and 65,536: the opening cutscene then lost the card
+        // 1,024, 4,096 and 65,536: a heavy scene then lost the card
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
+        // A loop whose count the program fixes cannot run away on missing
+        // data, so it runs that count (at most `trips::TRIP_CEILING`): a
+        // pixel program's loops of 256 and 512 samples were cut to 128
+        // (VIctory-NVIDIA #3844). A limit the switch names still wins.
+        let own = self.trips.get(&to).copied().unwrap_or(0);
         let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
+            LOOP_LIMIT if self.s.pixel => own.max(1 << 7),
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => own.max(1 << 8),
+            LOOP_LIMIT => own.max(1 << 12),
             named => named,
         };
         let limit = self.s.m.i32(limit);
@@ -13401,7 +14606,38 @@ impl<'a> Lower<'a> {
             .push((next, c));
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
+        self.last_count = Some((next, limit));
         over
+    }
+
+    /// Whether the program walks title memory with the node test (a structure read by address):
+    /// its loops' exits at [`LOOP_LIMIT`] are counted ([`Lower::count_cut_lanes`]).
+    fn walks_title_memory(&self) -> bool {
+        self.x.res.bvh.iter().any(|n| matches!(n.1, BvhNodes::Memory { .. }))
+    }
+
+    /// A program with the faults buffer (one that reads title memory by address: the structure
+    /// builder and the walks of its structures) counts the lanes the loop limit stops, in the
+    /// buffer's dword [`super::shader::FAULTS_CUT_LANES`], for the log: a lane leaving the program
+    /// at a loop's unconditional back edge ([`Lower::abort_block`]), and in a walk over title
+    /// memory a lane leaving a loop through its exit because of the limit (`exit`). Other
+    /// programs are left as they are (no buffer is added for it). Not in pixel programs, whose
+    /// stopped lanes discard.
+    fn count_cut_lanes(&mut self) -> bool {
+        use super::shader::{FAULTS_CUT_LANES, SLOT_FAULTS};
+        let blocks: Vec<usize> = self.abort.into_iter().chain(self.cut_exits.iter().copied()).collect();
+        if blocks.is_empty() || self.s.pixel || !self.s.root_uavs.iter().any(|r| r.0 == SLOT_FAULTS) {
+            return false;
+        }
+        let faults = self.s.root_uav_handle(SLOT_FAULTS);
+        let i32t = self.s.t.i32;
+        let (iu, add, one) = (self.s.m.undef(i32t), self.s.m.i32(0), self.s.m.i32(1));
+        let byte = self.s.m.i32(FAULTS_CUT_LANES * 4);
+        // (Each block holds nothing but its branch or return: this goes before it.)
+        for a in blocks {
+            self.s.op(a, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[faults, add, byte, iu, iu, one]);
+        }
+        true
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -13607,7 +14843,90 @@ mod tests {
     };
     use crate::{io, ir, resource, structure};
 
-    const S_ENDPGM: u32 = 0xBF81_0000;
+    pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// A group of 128 threads (two console waves) whose divergent region both writes and reads
+    /// LDS. With that branch taken by both halves of a console wave, the program lowers to waves
+    /// of 32 and the LDS accesses meet per console wave, with no group barrier inside the
+    /// divergent block; the entry keeps its one group barrier (the meet table zeroed). Without
+    /// the branch taken so, no meet is placed in it: refused, or no meet. After yujqitm's test
+    /// (d4d71935).
+    #[test]
+    fn half_meets_order_a_128_thread_lds_region() {
+        let words = [
+            0x7E02_0281, // v_mov_b32 v1, 1
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0004, // s_cbranch_execz past the LDS pair
+            0x36 << 26 | 0x0D << 18, // ds_write_b32
+            1 << 8 | 1,
+            0x36 << 26 | 0x36 << 18, // ds_read_b32
+            2 << 24 | 1,
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 16,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15 | 2 << 1, threads: [128, 1, 1] }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let p = ir::build(&native.code, true, 16).unwrap();
+        let lds_blocks: Vec<usize> = p
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.insts.iter().any(|i| i.name() == "ds_write_b32" || i.name() == "ds_read_b32"))
+            .map(|(i, _)| i)
+            .collect();
+        assert!(!lds_blocks.is_empty(), "the LDS pair decodes");
+        let branch = p.blocks.iter().position(|b| b.insts.iter().any(|i| i.name() == "s_cbranch_execz")).unwrap();
+        let lowered = |wide: &std::collections::HashSet<usize>| {
+            let st = structure::structure_wide(&p, wide).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let was = super::TEST_HOST_WAVE.replace(Some(32));
+            let l = super::with_half_meets(|| {
+                lower(&Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    io: &io,
+                    res: &res,
+                    inputs: vec![],
+                    outputs: vec![],
+                    prims: vec![],
+                    mesh_stride: 0,
+                })
+            });
+            super::TEST_HOST_WAVE.set(was);
+            l
+        };
+        let l = lowered(&std::collections::HashSet::from([branch])).expect("waves of 32 with per-wave meets");
+        assert_eq!(l.wave_size, Some(32));
+        assert!(l.half_meets >= 1, "the LDS region meets per console wave");
+        assert!(l.group_barriers >= 1, "the entry keeps its group barrier");
+        for b in &lds_blocks {
+            assert!(!l.group_sync_blocks.contains(b), "no group barrier inside the divergent LDS block {b}");
+        }
+        match lowered(&std::collections::HashSet::new()) {
+            Ok(l) => assert_eq!(l.half_meets, 0, "no meet where a half may not arrive"),
+            Err(crate::ShaderError::Unsupported { what, .. }) => {
+                assert!(what.ends_with("where not every lane runs") || what == "no wave32 lowering for this wave64 program", "{what}")
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
 
     #[test]
     fn packed_pixel_inputs_find_their_second_row() {
@@ -13651,7 +14970,7 @@ mod tests {
         assert_eq!(p.get(&5), None);
     }
 
-    /// The packed pedestrian layouts of the title: an element
+    /// Packed vertex layouts: an element
     /// behind another one in its register follows in the first parameter
     /// with a dword left, and is not a half of its register's row.
     #[test]
@@ -13670,9 +14989,8 @@ mod tests {
             usage: 0,
             half: true,
         };
-        // MS_VS_PedTransformPreSkinD_Packed 005fe88ec1bdc0c7 and its pixel
-        // shader 93667197d3d05e1c: TEXCOORD6 is one value at register 4
-        // column 3; parameter 3 (rows 6 and 7) carries it in dword 3.
+        // A mesh program and pixel shader pair where TEXCOORD6 is one value at
+        // register 4 column 3; parameter 3 (rows 6 and 7) carries it in dword 3.
         let sig = vec![
             element(1, 2, 0, 4),
             element(2, 3, 0, 4),
@@ -13708,7 +15026,7 @@ mod tests {
         assert_eq!(at(9, 4), Some((10, 0)));
         assert_eq!(at(12, 3), Some((12, 3)));
         assert_eq!(at(12, 4), None);
-        // The common layout (29805d23a495cdf8): TEXCOORD7 is two values at
+        // A common layout: TEXCOORD7 is two values at
         // register 1 columns 2-3; parameter 0 is TEXCOORD0, TEXCOORD1,
         // TEXCOORD7.
         let sig = vec![
@@ -13766,7 +15084,7 @@ mod tests {
 
     /// Lowers a compute program with the root parameters `layout` (in user
     /// SGPRs from s0 on) and the used resources `used`.
-    fn lower_with(
+    pub(super) fn lower_with(
         words: &[u32],
         layout: Vec<RootParam>,
         used: Vec<UsedResource>,

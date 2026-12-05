@@ -648,25 +648,27 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "victory"
-version = "0.1.0"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "blake3",
  "clap",
  "memchr",
+ "tempfile",
  "victory-core",
  "victory-formats",
  "victory-game",
  "victory-hle",
  "victory-loader",
  "victory-pe",
+ "victory-profile",
  "victory-shader",
  "walkdir",
 ]
 
 [[package]]
 name = "victory-core"
-version = "0.1.0"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "serde",
@@ -678,11 +680,11 @@ dependencies = [
 
 [[package]]
 name = "victory-formats"
-version = "0.1.0"
+version = "0.8.3"
 
 [[package]]
 name = "victory-game"
-version = "0.1.0"
+version = "0.8.3"
 dependencies = [
  "memchr",
  "zlib-rs",
@@ -690,15 +692,17 @@ dependencies = [
 
 [[package]]
 name = "victory-gpu"
-version = "0.1.0"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "blake3",
+ "memchr",
  "mimalloc",
  "tempfile",
  "tracing",
  "victory-formats",
  "victory-pipeline",
+ "victory-profile",
  "victory-shader",
  "windows",
  "windows-sys",
@@ -707,11 +711,13 @@ dependencies = [
 
 [[package]]
 name = "victory-hle"
-version = "0.1.0"
+version = "0.8.3"
 dependencies = [
+ "blake3",
  "opus-pure",
  "tempfile",
  "tracing",
+ "victory-core",
  "victory-formats",
  "victory-gpu",
  "victory-loader",
@@ -724,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "victory-loader"
-version = "0.1.0"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -733,12 +739,13 @@ dependencies = [
  "tracing",
  "victory-core",
  "victory-pe",
+ "victory-profile",
  "windows-sys",
 ]
 
 [[package]]
 name = "victory-pe"
-version = "0.1.0"
+version = "0.8.3"
 dependencies = [
  "object",
  "thiserror",
@@ -746,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "victory-pipeline"
-version = "0.1.0"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -756,10 +763,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "victory-profile"
+version = "0.8.3"
+dependencies = [
+ "blake3",
+ "serde",
+ "tempfile",
+ "toml",
+ "tracing",
+]
+
+[[package]]
 name = "victory-shader"
-version = "0.1.0"
+version = "0.8.3"
 dependencies = [
  "thiserror",
+ "victory-profile",
  "windows",
  "windows-sys",
  "zlib-rs",
@@ -911,7 +930,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "clap",

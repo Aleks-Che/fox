@@ -147,16 +147,41 @@ fn map_dll(
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
     let name = name.to_ascii_lowercase();
-    let path = dirs.0.join(&name);
-    if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() {
+    if !seen.insert(name.clone()) || !wanted(&name) {
         return Ok(());
     }
+    let Some(path) = file_in(dirs.0, &name) else {
+        return Ok(());
+    };
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
     map_imports(&image.info, dirs, wanted, seen, loaded)?;
     loaded.push((name, image));
     Ok(())
+}
+
+/// The file in `dir` named `name` in any case, by the name the folder gives it: imports and
+/// manifests name a file in their own case (`map_dll` lower-cases every import), the package
+/// in another (`XboxBvhBuilder.dll`, `MicrosoftGame.Config`). A share that opens files by
+/// exact name only refuses another case as missing, and Windows then takes the name, in
+/// every case, as missing for a while, for every process (a NAS share, 2026-11-29: each
+/// start lost the next DLL, `xboxbvhbuilder.dll`, then `libhttpclient.gdk.dll`, then a
+/// third, while `is_file` still said yes). The exact name is taken first; a
+/// folder that cannot be listed leaves `dir.join(name)` if that is a file.
+pub fn file_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    let listed = std::fs::read_dir(dir).ok().map(|entries| {
+        entries
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(name)))
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .collect::<Vec<_>>()
+    });
+    match listed {
+        Some(found) => found.iter().find(|p| p.file_name().is_some_and(|n| n == name)).or(found.first()).cloned(),
+        None => Some(dir.join(name)).filter(|p| p.is_file()),
+    }
 }
 
 /// Resolves through `inner`, then through the exports of the title's DLLs.
@@ -423,5 +448,28 @@ impl LoadedImage {
         crate::threads::unmapped(self.base());
         // SAFETY: guaranteed by the caller.
         unsafe { FreeLibrary(self.module) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_in;
+
+    #[test]
+    fn a_title_file_is_found_by_the_name_its_folder_gives_it() {
+        let dir = std::env::temp_dir().join(format!("victory-file-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Sub.dll")).unwrap();
+        std::fs::write(dir.join("XboxBvhBuilder.dll"), b"MZ").unwrap();
+        std::fs::write(dir.join("MicrosoftGame.Config"), b"<Game/>").unwrap();
+        let named = |name: &str| file_in(&dir, name).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+        assert_eq!(named("xboxbvhbuilder.dll").as_deref(), Some("XboxBvhBuilder.dll"));
+        assert_eq!(named("XboxBvhBuilder.dll").as_deref(), Some("XboxBvhBuilder.dll"));
+        assert_eq!(named("MicrosoftGame.config").as_deref(), Some("MicrosoftGame.Config"));
+        // A folder of that name is not the file; an absent name is nothing.
+        assert_eq!(named("sub.dll"), None);
+        assert_eq!(named("another.dll"), None);
+        assert_eq!(file_in(&dir.join("absent"), "x.dll"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

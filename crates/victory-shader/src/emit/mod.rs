@@ -119,14 +119,42 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
+pub use container::MESH_OUTPUT_LIMIT;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{host_settings, lane_width_reasons, set_host_max_wave, set_host_nvidia, set_host_rdna, with_lds_unbounded};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    FAULTS_CUT_LANES, FAULTS_DWORDS, kind_site, KIND_SITES, KIND_SITES_BASE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS,
+    SLOT_MEMORY, SLOT_RT_STRUCTURE, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES_OFFSET, heap_view_addresses,
+    USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_RT_TOP, USER_ROOT_ADDRESS,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, raw_views,
+    set_raw_views, set_view_heap_limit, view_heap_limit,
 };
+
+/// Whether atomic subtractions are written as compare-exchange loops
+/// (`bitcode::Module::atomic_subtracts`, in `Shader::finish`, which every
+/// translation ends in): `atomicrmw sub`, and `atomicrmw add` of a value
+/// written as a negation (the console's `ds_sub_u32`, and `ds_add_u32` of a
+/// value the program negated; DXIL has `atomicrmw` on group-shared memory
+/// only). NVIDIA's compiler refuses the pipeline of a program with either as
+/// out of memory (`E_OUTOFMEMORY`), and its dispatch is then left out for the
+/// rest of the run.
+///
+/// On an NVIDIA host ([`set_host_nvidia`]: the runtime says so when it makes
+/// its device, which every translation of the runtime waits for, and the
+/// tools as they are told), unless `VICTORY_ATOMIC_SUB_LOOP=0`; on no other
+/// host unless `VICTORY_ATOMIC_SUB_LOOP=1`. So it reaches every way a program
+/// is translated as the host's vendor does, with or without a shader cache.
+/// Part of the translation: the shader cache keys on it ([`host_settings`]).
+pub fn atomic_sub_loops() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("VICTORY_ATOMIC_SUB_LOOP").as_deref() {
+        Ok("1") => Some(true),
+        Ok("0") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(lower::host_is_nvidia)
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -178,13 +206,12 @@ thread_local! {
 /// depth-stencil test too (DXIL shader flag ForceEarlyDepthStencil). Without
 /// it the host tests after the program wherever the program writes to
 /// unordered views or discards, and its writes to unordered views land for
-/// pixels the depth test then rejects. The title's transparent pass (glass)
-/// keeps its nearest depth and motion with 64-bit atomics into a texture that
-/// a later full-screen draw writes into the scene depth and motion vectors
-/// with the depth test off: glass behind a character's hair took the hair's
-/// place there, and the heat-haze and in-scattering pass
-/// (731a39171b568298), which picks its effect by each pixel's distance, read
-/// those pixels at the glass's (or the world's beyond it) distance. Off by
+/// pixels the depth test then rejects. A transparent pass keeps its nearest
+/// depth and motion with 64-bit atomics into a texture that a later
+/// full-screen draw writes into the scene depth and motion vectors with the
+/// depth test off: pixels behind it took the wrong depth there, and a later
+/// full-screen pass that picks its effect by each pixel's distance read them
+/// at that wrong distance. Off by
 /// default. Part of the translation: the shader cache keys on it
 /// (`victory-gpu`'s does, while it is on).
 pub fn early_depth() -> bool {
@@ -266,12 +293,54 @@ pub fn group_sync() -> u8 {
     })
 }
 
+/// Whether the programs of the title profile's `wave_wide_refused` role take the wave-wide form on a
+/// 32-lane host
+/// (`VICTORY_WAVE_WIDE_REFUSED=0`: they are refused, as before, and their dispatches dropped). Part
+/// of the translation: the shader cache keys on it.
+/// Whether a program the profile names for per-wave meets (`meet_lowering`) is translated with
+/// them (`VICTORY_MEET_LOWERING=1`; off by default: as before). Part of the translation: the
+/// shader cache keys on it.
+fn meet_lowering() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEET_LOWERING").is_some_and(|v| v == "1"))
+}
+
+/// Half-meet sites of the last program translated with per-wave meets: sites, of them those
+/// ordering an LDS read and an LDS write (0 before one is translated).
+pub fn meet_sites() -> [u32; 3] {
+    lower::meet_sites()
+}
+
+fn widened_from_refused() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_WIDE_REFUSED").is_none_or(|v| v != "0"))
+}
+
+/// Whether a host wave notes each page without a copy once (`VICTORY_FAULT_NOTES_WAVE`, on;
+/// `=0`: each lane its own; `Lower::memory_entry`). Part of the translation: the shader cache
+/// keys on it.
+pub fn fault_notes_wave() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FAULT_NOTES_WAVE").is_none_or(|v| v != "0"))
+}
+
 /// Whether buffer atomics of the ray-tracing structure builder stand between
 /// two fences (`VICTORY_BVH_FENCES=0`: they do not). Part of the
 /// translation: the shader cache keys on it.
 pub fn builder_fences() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
+}
+
+/// Whether a load by address in a program that walks the title's structures
+/// takes the copy an earlier load of the same 64 KiB page found, without a
+/// look in the directory of its own (`lower.rs` `memory_near`;
+/// `VICTORY_MEMORY_NEAR=0`: every load looks). The same bytes are read
+/// either way: the switch is for measuring what the looks cost. Part of the
+/// translation: the shader cache keys on it.
+pub fn memory_near() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_NEAR").is_none_or(|v| v != "0"))
 }
 
 /// Whether the structure builder's accesses through its root views stay near
@@ -327,6 +396,46 @@ pub fn rdna_float() -> u32 {
     })
 }
 
+/// On an NVIDIA host ([`set_host_nvidia`]): which of [`rdna`]'s forms are written all the
+/// same, each kept only where it gives the console's result to the bit on the
+/// card (`valu_tests::host_forms_give_what_the_spelled_out_ones_give`); the
+/// legacy product then asks its factors whether one is 0 even where they are
+/// bounded ([`rdna::ZERO_SIGN`]), so its zeros are the hardware's. Never
+/// [`rdna::FRACT`] (hosts that give 1.0). `VICTORY_HOST_FLOAT`: a set of those
+/// bits; unset: [`HOST_FLOAT_DEFAULT`], `0` none (as before).
+///
+/// Measured on a 12 GB RTX card (one recorded drive, replayed turn by
+/// turn with the CPU's writes as recorded, `--no-merge`; the replay is 2 GB
+/// over the card's budget, as the game runs near it). In two of four replays
+/// the title's pipelines took 50.7 -> 40.3 and 44.4 -> 36.5 ms with all four
+/// bits: a volumetric light gather
+/// 5.0 -> 1.2 and 3.3 -> 0.9 ms (MAX_MIN and MED3 alone: 4.6 -> 0.8), the
+/// tiled lighting pass 4.1 -> 0.2 and 2.6 ->
+/// 0.2 ms (LEGACY with ZERO_SIGN, its own code alone); in the other two the
+/// old forms ran fast too (30.8 -> 31.5 and 32.1 -> 30.7 ms, no pipeline off
+/// by more than its noise): the cost of the old forms depends on where the
+/// system put memory, as a spilling program's would. The outputs of both
+/// differ between translations no more than between two runs of one with a
+/// full wait after every command (`--wait-all`); without it the faster
+/// lighting read unfinished inputs in two of five replays (a band without
+/// light), the capture lacking the frame's 80 enhanced barriers. (An
+/// earlier ZERO_SIGN that turned a -0 product to +0 also turned an underflow
+/// of two numbers to +0; one replay of the lighting had 18 texels of 2,300.)
+///
+/// Part of the translation: the shader cache keys on it ([`host_settings`]).
+pub fn host_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = std::env::var("VICTORY_HOST_FLOAT").ok();
+        parse_set(value.as_deref(), HOST_FLOAT_DEFAULT, HOST_FLOAT_ALL)
+    })
+}
+
+/// What [`host_float`] may hold.
+pub const HOST_FLOAT_ALL: u32 = rdna::MAX_MIN | rdna::LEGACY | rdna::MED3 | rdna::ZERO_SIGN;
+/// [`host_float`] when unset.
+pub const HOST_FLOAT_DEFAULT: u32 = HOST_FLOAT_ALL;
+
 /// The bits of [`rdna_float`].
 pub mod rdna {
     /// `v_max_f32` and the like: the host's FMax and FMin, without the code
@@ -342,6 +451,10 @@ pub mod rdna {
     /// `v_fract_f32`: the host's Frc as it is.
     pub const FRACT: u32 = 8;
     pub const ALL: u32 = 15;
+    /// With [`LEGACY`], +0 where a factor is 0 (as the hardware's zero), and
+    /// the product as it rounds elsewhere: no plain product of bounded
+    /// factors (only [`super::host_float`]).
+    pub const ZERO_SIGN: u32 = 16;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
@@ -475,6 +588,8 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    // (whether its rays are shadow rays: occluded while the structures are not built)
+    let _noted = noted(container);
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
@@ -483,13 +598,76 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+/// Combined vertex + primitive output byte size of an emitted mesh shader
+/// container (`None` for non-mesh containers or malformed headers).
+pub fn mesh_output_bytes(dxil: &[u8]) -> Option<u32> {
+    let c = Container::parse(dxil).ok()?;
+    let psv = c.part(FourCC::PSV0)?.data;
+    // RuntimeInfo v2 header: 4-byte size prefix (>= 48), then 48-byte info
+    // block with stage at +24 (13 = mesh), max_vertices at +12,
+    // max_primitives at +14.
+    if crate::dxbc::u32_at(psv, 0).ok()? < 48 || *psv.get(4 + 24)? != 13 {
+        return None;
+    }
+    let u16_at = |off: usize| -> Option<u32> {
+        let b: [u8; 2] = psv.get(off..off + 2)?.try_into().ok()?;
+        Some(u32::from(u16::from_le_bytes(b)))
+    };
+    let max_vertices = u16_at(4 + 12)?;
+    let max_primitives = u16_at(4 + 14)?;
+    let outputs = c
+        .part(FourCC::OSG1)
+        .and_then(|p| signature(p.data).ok())
+        .unwrap_or_default();
+    let prims = c
+        .part(FourCC::PSG1)
+        .and_then(|p| signature(p.data).ok())
+        .unwrap_or_default();
+    Some(container::mesh_output_bytes(
+        &outputs,
+        &prims,
+        max_vertices,
+        max_primitives,
+    ))
+}
+
+mod lift;
+#[allow(dead_code)] // (called by nothing yet: the lifting stage of hardware ray tracing)
+mod rayquery;
+mod rayquery_candidates;
+mod trace_census;
+mod profile_roles;
+mod water_light_writers;
+mod water_tile_append;
+
+struct Prepared<'a> {
+    c: Container<'a>,
+    native: NativeProgram,
+    p: ir::Program,
+    st: structure::Structured,
+    io: io::Io,
+    res: resource::Resources,
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let prep = prepare(container)?;
+    emit(
+        &prep.c,
+        &prep.native,
+        &prep.p,
+        &prep.st,
+        &prep.io,
+        &prep.res,
+    )
+}
+
+fn prepare(container: &[u8]) -> Result<Prepared<'_>, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
         .part(FourCC::DXIL)
         .or(c.part(FourCC::ACCC))
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
+    let mut native = crate::native_programs(dxil.data)?
         .into_iter()
         .find(|p| {
             matches!(
@@ -501,14 +679,169 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
+    // Patches of a program's code the run's title profile gives (`profile_roles`): on hosts of
+    // 32-lane waves, for wave64 compute programs, each role behind its switch.
+    if lower::host_max_wave() == 32 && native.stage == HwStage::Cs && native.wave64 {
+        for (role, on) in [
+            (profile_roles::TILE_LIST_APPEND, water_tile_append::on()),
+            (profile_roles::TILE_LIST_LOCAL_PLAIN, water_tile_append::local_plain()),
+            (profile_roles::TILED_LIGHT_WRITERS, water_light_writers::on()),
+        ] {
+            if on {
+                profile_roles::patch(&c.digest, role, &mut native.code);
+            }
+        }
+    }
     let p = crate::spill::build(&native)?;
+    // Step P0 of hardware ray tracing: what the programs that trace rays hold (logging only).
+    trace_census::note(&p, &c.digest);
+    lift::note(&p, &c.digest);
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
     let io = io::raise(&p, &native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    Ok(Prepared {
+        c,
+        native,
+        p,
+        st,
+        io,
+        res,
+    })
+}
+
+/// Arbitrary (`kind == 0`) input channels read by an emitted pixel shader,
+/// keyed by `(UPPERCASE_NAME, semantic_index)` -> 4-bit absolute channel mask.
+fn pixel_input_reads(dxil: &[u8]) -> Result<lower::KeptOutputs, ShaderError> {
+    let c = Container::parse(dxil)?;
+    let Some(part) = c.part(FourCC::ISG1) else {
+        return Ok(lower::KeptOutputs::new());
+    };
+    let mut reads = lower::KeptOutputs::new();
+    let count = crate::dxbc::u32_at(part.data, 0)? as usize;
+    let base = crate::dxbc::u32_at(part.data, 4)? as usize;
+    for i in 0..count {
+        let at = base + 32 * i;
+        // System value at +12: 0 is arbitrary (non-SV).
+        if crate::dxbc::u32_at(part.data, at + 12)? != 0 {
+            continue;
+        }
+        let name_at = crate::dxbc::u32_at(part.data, at + 4)? as usize;
+        let name = part
+            .data
+            .get(name_at..)
+            .and_then(|s| s.split(|&b| b == 0).next())
+            .ok_or(ShaderError::Malformed("signature name out of bounds"))?;
+        let index = crate::dxbc::u32_at(part.data, at + 8)?;
+        let rw = *part
+            .data
+            .get(at + 25)
+            .ok_or(ShaderError::Malformed("truncated"))?;
+        if rw != 0 {
+            let key = (String::from_utf8_lossy(name).to_ascii_uppercase(), index);
+            *reads.entry(key).or_insert(0) |= rw;
+        }
+    }
+    Ok(reads)
+}
+
+/// Re-translates a mesh shader together with its paired pixel shader (or
+/// `None` for depth-only draws), pruning arbitrary mesh outputs the pixel
+/// shader never reads so the mesh shader fits within [`MESH_OUTPUT_LIMIT`]
+/// (32 KiB) while keeping both stages' signatures linked for D3D12.
+/// Returns an error if the retained outputs still exceed the limit.
+pub fn translate_linked(
+    mesh: &[u8],
+    pixel: Option<&[u8]>,
+) -> Result<(HostShader, Option<HostShader>), ShaderError> {
+    let mp = prepare(mesh)?;
+    let ms_in = EmitInput {
+        c: &mp.c,
+        native: &mp.native,
+        p: &mp.p,
+        st: &mp.st,
+        io: &mp.io,
+        res: &mp.res,
+    };
+    let Some(ps_bytes) = pixel else {
+        let empty = lower::KeptOutputs::new();
+        let linked_ms = emit_linked_mesh(&ms_in, &empty)?;
+        return Ok((linked_ms, None));
+    };
+    let emit_ps = |keep: Option<&lower::KeptOutputs>| -> Result<HostShader, ShaderError> {
+        let run = || {
+            let pp = prepare(ps_bytes)?;
+            let ps_in = EmitInput {
+                c: &pp.c,
+                native: &pp.native,
+                p: &pp.p,
+                st: &pp.st,
+                io: &pp.io,
+                res: &pp.res,
+            };
+            emit_pruned(&ps_in, keep)
+        };
+        match run() {
+            Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
+                lower::with_first_half_pairs(run)
+            }
+            other => other,
+        }
+    };
+    let full_ps = emit_ps(None)?;
+    let reads = pixel_input_reads(&full_ps.dxil)?;
+    let linked_ms = emit_linked_mesh(&ms_in, &reads)?;
+    let linked_ps = emit_ps(Some(&reads))?;
+    Ok((linked_ms, Some(linked_ps)))
+}
+
+fn emit_linked_mesh(
+    input: &EmitInput<'_>,
+    reads: &lower::KeptOutputs,
+) -> Result<HostShader, ShaderError> {
+    let linked = emit_pruned(input, Some(reads))?;
+    let bytes = mesh_output_bytes(&linked.dxil).ok_or(ShaderError::Malformed(
+        "linked shader has no mesh output declaration",
+    ))?;
+    if bytes > MESH_OUTPUT_LIMIT {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "a linked mesh shader exceeding the 32 KiB output budget",
+        });
+    }
+    Ok(linked)
+}
+
+struct EmitInput<'a> {
+    c: &'a Container<'a>,
+    native: &'a NativeProgram,
+    p: &'a ir::Program,
+    st: &'a structure::Structured,
+    io: &'a io::Io,
+    res: &'a resource::Resources,
+}
+
+
+/// What is known of a container by its bytes alone, for as long as this is held: whether its
+/// rays are shadow rays (`lower::intersect`). [`translate`] holds one; a caller of [`emit`]
+/// that has the container's bytes holds one around it, so that what it emits is what a run
+/// makes. Without one a program is lowered as any other: a linked pair (`translate_linked`) is
+/// a mesh and a pixel program, which trace no shadow rays.
+pub struct Noted(());
+
+impl Drop for Noted {
+    fn drop(&mut self) {
+        lower::intersect::forget_program();
+    }
+}
+
+/// [`Noted`] of `container`.
+#[must_use = "the note lasts while this is held"]
+pub fn noted(container: &[u8]) -> Noted {
+    lower::intersect::note_program(container);
+    Noted(())
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -620,38 +953,41 @@ pub fn emit(
             }
         }
         // Off unless asked for (`VICTORY_WAVE_WIDE=1`), for a console wave run as two host
-        // waves: this form puts group barriers inside branches and loops, and runs 121-124
-        // lost the card in a submission of two programs that had just moved to it
-        // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
+        // waves: this form puts group barriers inside branches and loops, and in tests the card
+        // was lost in a submission of two programs that had just moved to it. The 32-lane
+        // programs' form below, which
         // has no barrier, stays on.
         let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
         // Both archived kernels use one logical wave per group and have
         // validated wave32 PSOs on RTX. Explicit policy wins.
-        // The four transmission volumetrics kernels in build 1.0.2.1 also
+        // Four volumetric kernels of the title also
         // have LDS reads and writes in a single lane-branch region. Keep
         // this digest-scoped: independent half-waves can't exchange there.
-        // The triangle clip's heap defragmentation (`vfx_triangleClip:CS_DefragHeap_
-        // ComputeRelocations`, groups of 128) holds two console waves, which walk the heap
-        // each its own way: their host waves meet per console wave ([`widen`]). (Its
-        // `CS_CollectTriangles_Meshlets`, groups of 1024, does not fit that way: its own LDS
+        // A heap defragmentation program (groups of 128) holds two console waves, which walk the heap
+        // each its own way: their host waves meet per console wave ([`widen`]). (A
+        // collection program of groups of 1024 does not fit that way: its own LDS
         // is the host group's whole 32 KiB.)
+        // Programs the run's title profile names (`profile_roles`): groups of 64 that take the
+        // wave-wide form (`scene_kernel_64`), groups of 128 whose host waves meet per console wave
+        // (`wave_wide`), and programs refused otherwise ("no wave32 lowering for this wave64
+        // program", their dispatches dropped every frame) that translate widened
+        // (`wave_wide_refused`, behind `VICTORY_WAVE_WIDE_REFUSED`). Without a profile none: the
+        // generic path. (`VICTORY_WAVE_WIDE=1` for every program also changes programs that
+        // translate as they are.)
         let scene_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
-            && matches!(
-                c.digest,
-                [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
-                    | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
-                    // Tiled (5dc3b25986622949), Tiled_LocalLights (6f225b641c5b0708).
-                    | [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90]
-                    | [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6]
-                    // Submerged (926c46bab3b86bd6), VolumePortalsOnly (a10179ab7eda0dc3),
-                    // as named in the 1.0.2.1 archive. The latter digest is from
-                    // trustno1-coder/VIctory-NVIDIA#101.
-                    | [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6]
-                    | [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
-            )
+            && profile_roles::plays(&c.digest, profile_roles::SCENE_KERNEL_64)
             || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
-                && c.digest == [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6];
+                && profile_roles::plays(&c.digest, profile_roles::WAVE_WIDE)
+            || (widened_from_refused() && profile_roles::plays(&c.digest, profile_roles::WAVE_WIDE_REFUSED));
         let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
+        // A program of groups of two console waves the profile names for per-wave meets
+        // (`meet_lowering`, with `VICTORY_MEET_LOWERING=1`; off by default): its divergent LDS is
+        // read and written in one region, so it lowers once that region is taken by both halves
+        // of a console wave, which then meet on their own ([`lower::with_half_meets`]) instead
+        // of with the whole group.
+        let half_meets = meet_lowering()
+            && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
+            && profile_roles::plays(&c.digest, profile_roles::MEET_LOWERING);
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
@@ -681,7 +1017,7 @@ pub fn emit(
                 // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
-                if wide_on || driver_loop {
+                if wide_on || driver_loop || half_meets {
                     let bases = [
                         deep.as_ref().map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
@@ -689,7 +1025,11 @@ pub fn emit(
                         Some(p),
                     ];
                     if let Some(base) = bases.into_iter().flatten().next() {
-                        let again = widen(c, native, base, why, driver_loop, wide_on);
+                        let again = if half_meets {
+                            lower::with_half_meets(|| widen(c, native, base, why, driver_loop, wide_on))
+                        } else {
+                            widen(c, native, base, why, driver_loop, wide_on)
+                        };
                         report("wave-wide branches", &again);
                         if done(&again) {
                             return again.map(|(shader, _)| shader);
@@ -811,6 +1151,8 @@ fn widen(
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
         crate::native::StageIo::Cs(cs) if groups && cs.threads.iter().product::<u32>() % 64 == 0 => {}
+        // (with half meets ([`lower::with_half_meets`]): a group of two console waves)
+        crate::native::StageIo::Cs(cs) if lower::half_meets() && cs.threads.iter().product::<u32>() == 128 => {}
         crate::native::StageIo::Cs(cs) => {
             if why {
                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
@@ -822,6 +1164,7 @@ fn widen(
     // (several console waves to a group, each two host waves)
     let pairs = native.wave64
         && lower::host_max_wave() == 32
+        && !lower::half_meets()
         && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64);
     let mut wide = std::collections::HashSet::new();
     loop {
@@ -927,8 +1270,8 @@ fn loops_wave(native: &NativeProgram) -> bool {
 /// and takes the code behind a loop as code the whole wave runs together. On NVIDIA the lanes
 /// that left a loop early run on as a wave of their own, so a ballot, a first-lane read or an
 /// exchange between the halves of a console wave behind the loop saw a part of the wave.
-/// Seen in `water_shading:CS_TransmissionVolumetrics_GenerateTiles` (the game, build 1.0.2.1, capture
-/// water2): the tiles with local lights never counted themselves in (the lanes without one
+/// Seen in the water's tile-list program (one
+/// capture): the tiles with local lights never counted themselves in (the lanes without one
 /// arrived later and wrote "no lane" over their ballot), their list stayed empty and those
 /// tiles of the water kept no light: dark rectangles beside lit objects.
 fn emit_program(
@@ -982,6 +1325,13 @@ fn emit_program(
     }
 }
 
+fn emit_pruned(
+    input: &EmitInput<'_>,
+    keep: Option<&lower::KeptOutputs>,
+) -> Result<HostShader, ShaderError> {
+    emit_program_plain_pruned(input, keep).map(|(shader, _)| shader)
+}
+
 fn emit_program_plain(
     c: &Container,
     native: &NativeProgram,
@@ -990,6 +1340,31 @@ fn emit_program_plain(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    emit_program_plain_pruned(
+        &EmitInput {
+            c,
+            native,
+            p,
+            st,
+            io,
+            res,
+        },
+        None,
+    )
+}
+
+fn emit_program_plain_pruned(
+    input: &EmitInput<'_>,
+    keep: Option<&lower::KeptOutputs>,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let EmitInput {
+        c,
+        native,
+        p,
+        st,
+        io,
+        res,
+    } = *input;
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -1060,7 +1435,7 @@ fn emit_program_plain(
         }
         _ => EarlyDepth::NotAsked,
     };
-    let l = lower::lower(&lower::Parts {
+    let parts = lower::Parts {
         native,
         p,
         st,
@@ -1070,7 +1445,11 @@ fn emit_program_plain(
         outputs,
         prims,
         mesh_stride,
-    })?;
+    };
+    let l = match keep {
+        Some(keep) => lower::lower_pruned(&parts, Some(keep))?,
+        None => lower::lower(&parts)?,
+    };
     let counted = match early {
         EarlyDepth::NotAsked => None,
         EarlyDepth::Given => Some(0),
@@ -1400,6 +1779,18 @@ mod tests {
     }
 
     #[test]
+    fn a_node_tests_census_slot_is_the_same_in_every_process_and_in_the_table() {
+        let d = [7u8; 16];
+        let s = super::kind_site(&d, 3, 9);
+        assert_eq!(s, super::kind_site(&d, 3, 9));
+        assert!(s < super::KIND_SITES);
+        assert_ne!(super::kind_site(&d, 3, 9), super::kind_site(&d, 9, 3), "the place counts, not only its parts");
+        // The table lies past the notes and the count, inside the buffer the host makes.
+        assert_eq!(super::KIND_SITES_BASE, super::FAULTS_CUT_LANES + 1);
+        assert_eq!(super::FAULTS_DWORDS, super::KIND_SITES_BASE + super::KIND_SITES * 4);
+    }
+
+    #[test]
     fn the_loop_limit_switch_parses_or_falls_back() {
         assert_eq!(parse_loop_limit(None), LOOP_LIMIT);
         assert_eq!(parse_loop_limit(Some("4096")), 4096);
@@ -1594,8 +1985,7 @@ mod tests {
     }
 
     /// A pixel program with an ordered section, as the console compiler
-    /// makes one of rasterizer ordered views (the title's hair cards keep
-    /// their nearest layers that way): the wait for overlapped waves is
+    /// makes one of rasterizer ordered views: the wait for overlapped waves is
     /// skipped, the views inside the section are the host's ordered ones,
     /// the one after it is not.
     #[test]
@@ -3376,5 +3766,383 @@ mod barycentric_tests {
         let [e0, e1] = exp_mrt0(4);
         let words = [0xC812_0000, e0, e1, S_ENDPGM];
         assert!(pixel(&words, PERSP_CENTER).is_err());
+    }
+}
+
+#[cfg(test)]
+mod mesh_link_tests {
+    use super::*;
+    use crate::emit::container::SigElement;
+    use crate::native::StageIo;
+
+    const TRIANGLE: u32 = 1 << 10 | 2 << 20;
+
+    /// Builds a synthetic mesh shader declaring `SV_Position` plus 16 `float4`
+    /// `TEXCOORD` outputs (68 components total). At 128 vertices that is
+    /// 34,816 bytes (> 32 KiB DXIL budget).
+    fn wide_mesh_parts(
+        threads: u32,
+        max_vertices: u32,
+        max_primitives: u32,
+    ) -> (Vec<u8>, NativeProgram) {
+        let mut words = vec![
+            0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
+            0x0001_00C1,
+            0x3604_0281, // v_and_b32 v2, 1, v1
+            0x3606_0282, // v_and_b32 v3, 2, v1
+            0x7E04_0D02, // v_cvt_f32_u32 v2, v2
+            0x7E06_0D03, // v_cvt_f32_u32 v3, v3
+            0x1008_04F6, // v_mul_f32 v4, 4.0, v2
+            0x0608_08F3, // v_add_f32 v4, -1.0, v4
+            0x100A_06F4, // v_mul_f32 v5, 2.0, v3
+            0x060A_0AF3, // v_add_f32 v5, -1.0, v5
+            0x7E0C_02F0, // v_mov_b32 v6, 0.5
+            0x7E0E_02F2, // v_mov_b32 v7, 1.0
+            0x7E10_02FF, // v_mov_b32 v8, 0.25
+            0.25f32.to_bits(),
+            0x7E12_02FF, // v_mov_b32 v9, TRIANGLE
+            TRIANGLE,
+            0x7E14_0280, // v_mov_b32 v10, 0.0
+        ];
+        // param0 = (1.0, 0.5, 0.0, 0.0)
+        words.extend([0xF800_000F | (32 << 4), 0x0A0A_0607]);
+        // param1..14 = (0.0, 0.0, 0.0, 0.0)
+        for k in 1..15u32 {
+            words.extend([0xF800_000F | ((32 + k) << 4), 0x0A0A_0A0A]);
+        }
+        // param15 = (0.0, 0.0, 0.25, 1.0)
+        words.extend([0xF800_000F | ((32 + 15) << 4), 0x0708_0A0A]);
+        words.extend([
+            0xF800_0941, // exp prim v9, off, off, off done
+            0x0000_0009,
+            0xF800_08CF, // exp pos0 v4, v5, v6, v7 done
+            0x0706_0504,
+            0xBF81_0000, // s_endpgm
+        ]);
+        let outputs: Vec<crate::native::VsOutput> = (0..16u8)
+            .map(|k| crate::native::VsOutput {
+                usage: crate::native::Usage::Generic,
+                row: k + 1,
+                param: k,
+                fp16: false,
+                pack2: false,
+            })
+            .collect();
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 12,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs,
+                clip_cntl: 0,
+                threads,
+                max_vertices,
+                max_primitives,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let mut sig = vec![SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        }];
+        for k in 0..16u32 {
+            sig.push(SigElement {
+                name: "TEXCOORD".into(),
+                index: k,
+                kind: 0,
+                comp: 9,
+                interp: 0,
+                row: Some(k + 1),
+                col: 0,
+                cols: 4,
+                usage: 0xF,
+                half: false,
+            });
+        }
+        let osg1 = container::signature(&sig, false);
+        let bytes = crate::dxbc::build(&[(FourCC::OSG1, &osg1)]);
+        (bytes, native)
+    }
+
+    /// A 64-lane mesh shader whose declared `max_vertices`/`max_primitives`
+    /// (128) would push its 68 output components past 32 KiB tightens those
+    /// maxima down to its thread count (64), fitting in 17,408 bytes and
+    /// passing DXIL validation standalone.
+    #[test]
+    fn mesh_exceeding_32k_tightens_counts_to_group_threads() {
+        let (bytes, native) = wide_mesh_parts(64, 128, 128);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let ms = emit(&c, &native, &p, &st, &io, &res).unwrap();
+        assert_eq!(mesh_output_bytes(&ms.dxil), Some(68 * 4 * 64));
+        #[cfg(windows)]
+        if let Ok(mut v) = super::validator::Validator::load(
+            super::validator::Validator::default_path().as_deref(),
+        ) {
+            v.validate(&mut ms.dxil.clone()).unwrap();
+        }
+    }
+
+    /// A 128-lane mesh shader with 68 output components (34,816 B > 32 KiB
+    /// even at one vertex per lane) linked with its pixel shader: pruning
+    /// unread attributes (`TEXCOORD1..14`) and unread leading/trailing channels
+    /// (`TEXCOORD0.zw`, `TEXCOORD15.xy`) brings both stages into matching
+    /// signatures under 32 KiB, passes DXIL validation, and draws the exact
+    /// pixel output on hardware and WARP.
+    #[test]
+    fn linked_mesh_and_pixel_prune_unused_outputs_under_32k_and_draw() {
+        let (ms_bytes, ms_native) = wide_mesh_parts(128, 128, 256);
+        let mc = Container::parse(&ms_bytes).unwrap();
+        let mp = ir::build(&ms_native.patched_code(), ms_native.wave64, ms_native.vgprs).unwrap();
+        let mst = structure::structure(&mp).unwrap();
+        let mres = resource::track(&mp, &ms_native.layout, ms_native.stage, Some(&mst)).unwrap();
+        let mio = io::raise(&mp, &ms_native).unwrap();
+        let ms_in = EmitInput {
+            c: &mc,
+            native: &ms_native,
+            p: &mp,
+            st: &mst,
+            io: &mio,
+            res: &mres,
+        };
+        // Standalone emission stays over 32 KiB (68 * 4 * 128 = 34,816 B).
+        let standalone = emit_pruned(&ms_in, None).unwrap();
+        assert_eq!(mesh_output_bytes(&standalone.dxil), Some(34_816));
+        assert!(mesh_output_bytes(&standalone.dxil).unwrap() > MESH_OUTPUT_LIMIT);
+
+        // Keeping all four position components plus 60 arbitrary ones fits
+        // exactly. Keeping one more must fail after linking.
+        let mut wide_reads: lower::KeptOutputs = (0..15)
+            .map(|index| (("TEXCOORD".into(), index), 0xF))
+            .collect();
+        let at_limit = emit_linked_mesh(&ms_in, &wide_reads).unwrap();
+        assert_eq!(mesh_output_bytes(&at_limit.dxil), Some(MESH_OUTPUT_LIMIT));
+        wide_reads.insert(("TEXCOORD".into(), 15), 1);
+        assert_eq!(
+            emit_linked_mesh(&ms_in, &wide_reads).err(),
+            Some(ShaderError::Unsupported {
+                offset: 0,
+                what: "a linked mesh shader exceeding the 32 KiB output budget",
+            }),
+        );
+
+        // Depth-only linking (no pixel shader) drops all arbitrary outputs.
+        let empty = lower::KeptOutputs::new();
+        let depth_ms = emit_linked_mesh(&ms_in, &empty).unwrap();
+        assert_eq!(mesh_output_bytes(&depth_ms.dxil), Some(4 * 4 * 128));
+
+        // Paired pixel shader declaring the same 17 rows, reading only
+        // TEXCOORD0.xy and TEXCOORD15.zw.
+        let p1 = |vdst: u32, attr: u32, ch: u32| {
+            0xC800_0000u32 | (vdst << 18) | (attr << 10) | (ch << 8)
+        };
+        let p2 = |vdst: u32, attr: u32, ch: u32| {
+            0xC801_0001u32 | (vdst << 18) | (attr << 10) | (ch << 8)
+        };
+        let ps_words = [
+            p1(2, 0, 0),
+            p2(2, 0, 0), // v2 = TEXCOORD0.x (1.0)
+            p1(3, 0, 1),
+            p2(3, 0, 1), // v3 = TEXCOORD0.y (0.5)
+            p1(4, 15, 2),
+            p2(4, 15, 2), // v4 = TEXCOORD15.z (0.25)
+            p1(5, 15, 3),
+            p2(5, 15, 3), // v5 = TEXCOORD15.w (1.0)
+            0xF800_180F,
+            0x0504_0302, // exp mrt0, v2, v3, v4, v5 done vm
+            0xBF81_0000, // s_endpgm
+        ];
+        let ps_inputs: Vec<crate::native::PsInput> = (0..16u8)
+            .map(|k| crate::native::PsInput {
+                usage: crate::native::Usage::Generic,
+                row: k + 1,
+                mask: 0xF,
+                attr: k,
+                flat: false,
+                fp16: false,
+                pack2: false,
+                row2: 0,
+            })
+            .collect();
+        let ps_native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps {
+                inputs: ps_inputs,
+                input_addr: 1 << 1,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: ps_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let mut ps_sig = vec![SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        }];
+        for k in 0..16u32 {
+            ps_sig.push(SigElement {
+                name: "TEXCOORD".into(),
+                index: k,
+                kind: 0,
+                comp: 9,
+                interp: 0,
+                row: Some(k + 1),
+                col: 0,
+                cols: 4,
+                usage: 0,
+                half: false,
+            });
+        }
+        let isg1 = container::signature(&ps_sig, true);
+        let osg1 = container::signature(
+            &[SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0,
+                half: false,
+            }],
+            false,
+        );
+        let ps_bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let pc = Container::parse(&ps_bytes).unwrap();
+        let pp = ir::build(&ps_native.patched_code(), ps_native.wave64, ps_native.vgprs).unwrap();
+        let pst = structure::structure(&pp).unwrap();
+        let pres = resource::track(&pp, &ps_native.layout, ps_native.stage, Some(&pst)).unwrap();
+        let pio = io::raise(&pp, &ps_native).unwrap();
+        let ps_in = EmitInput {
+            c: &pc,
+            native: &ps_native,
+            p: &pp,
+            st: &pst,
+            io: &pio,
+            res: &pres,
+        };
+        let full_ps = emit_pruned(&ps_in, None).unwrap();
+        let reads = pixel_input_reads(&full_ps.dxil).unwrap();
+        assert_eq!(reads.len(), 2);
+        assert_eq!(reads.get(&("TEXCOORD".into(), 0)), Some(&0b0011));
+        assert_eq!(reads.get(&("TEXCOORD".into(), 15)), Some(&0b1100));
+
+        let linked_ms = emit_linked_mesh(&ms_in, &reads).unwrap();
+        let linked_ps = emit_pruned(&ps_in, Some(&reads)).unwrap();
+        // The sparse signatures fit even at the original declared count, but
+        // 128 lanes cannot emit indices for 256 primitives.
+        for mesh in [&standalone, &depth_ms, &linked_ms] {
+            let c = Container::parse(&mesh.dxil).unwrap();
+            let psv = c.part(FourCC::PSV0).unwrap().data;
+            assert_eq!(
+                u16::from_le_bytes(psv[4 + 14..4 + 16].try_into().unwrap()),
+                128
+            );
+        }
+        // SV_Position (4) + TEXCOORD0.xy (2) + TEXCOORD15.zw (2) = 8 components.
+        assert_eq!(mesh_output_bytes(&linked_ms.dxil), Some(8 * 4 * 128));
+        assert!(!linked_ps.dxil.is_empty());
+
+        #[cfg(windows)]
+        {
+            if let Ok(mut v) = super::validator::Validator::load(
+                super::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut at_limit.dxil.clone()).unwrap();
+                v.validate(&mut depth_ms.dxil.clone()).unwrap();
+                v.validate(&mut linked_ms.dxil.clone()).unwrap();
+                v.validate(&mut linked_ps.dxil.clone()).unwrap();
+            }
+            use super::host::{Draw, Host, Root};
+            use windows::Win32::Graphics::Direct3D12::{
+                D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
+                D3D12_MESH_SHADER_TIER_NOT_SUPPORTED, D3D12_SHADER_VISIBILITY_MESH,
+                D3D12_SHADER_VISIBILITY_PIXEL,
+            };
+            let _one = super::valu_tests::ONE_AT_A_TIME
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (label, warp) in [("hardware", false), ("warp", true)] {
+                let Ok(host) = Host::new(warp) else {
+                    eprintln!("no SM 6.6 {label} device; skipped");
+                    continue;
+                };
+                let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+                // SAFETY: the query writes the structure of the given size.
+                let queried = unsafe {
+                    host.device.CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS7,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                };
+                if queried.is_err()
+                    || options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+                {
+                    eprintln!("no mesh shaders on the {label} device; skipped");
+                    continue;
+                }
+                let root = host
+                    .root_signature_for(&[
+                        (&linked_ms, D3D12_SHADER_VISIBILITY_MESH),
+                        (&linked_ps, D3D12_SHADER_VISIBILITY_PIXEL),
+                    ])
+                    .unwrap();
+                let pso = host
+                    .mesh_pipeline_with(&root, &linked_ms.dxil, &linked_ps.dxil)
+                    .unwrap_or_else(|e| panic!("{label}: mesh pipeline: {e}"));
+                let texels = host
+                    .draw(
+                        &root,
+                        &pso,
+                        &Draw {
+                            roots: vec![
+                                (0, Root::Constants(vec![0])),
+                                (1, Root::Constants(vec![0])),
+                            ],
+                            textures: &[],
+                            samplers: &[],
+                            vertices: &[],
+                            stride: 0,
+                            size: (16, 16),
+                            mesh_groups: 1,
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
+                assert!(
+                    texels.iter().all(|t| *t == [1.0, 0.5, 0.25, 1.0]),
+                    "{label}: unexpected pixel {:?}",
+                    texels.first()
+                );
+            }
+        }
     }
 }

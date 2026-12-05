@@ -7,9 +7,8 @@
 //! index out of a buffer, per lane, names any of the heap's. What was
 //! written through one stayed on the card: title memory, and the title's own
 //! copies and textures made from it, never saw it, and a refresh of its 64
-//! KiB put title memory's older bytes over it. (Captures replay1 and
-//! replay2: `[compute 82a2ad6d07417d36]` writes 4.6 MB a frame of a 24 MB
-//! buffer so.) To declare all such a shader could write would be 987 MB of
+//! KiB put title memory's older bytes over it. (In two captures one
+//! compute program wrote 4.6 MB a frame of a 24 MB buffer so.) To declare all such a shader could write would be 987 MB of
 //! 573 buffers for every list that runs one.
 //!
 //! Two things make it small. The compare on the card says what changed since
@@ -299,6 +298,9 @@ pub(crate) fn declare(runs: &[&HostList]) -> Ranges {
 pub(crate) fn found(copy: &Arc<Shadow>, at: usize) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if state.get_or_insert_with(State::default).found.insert(copy.id()) {
+        // (What was written so is on the card alone until it is landed, if
+        // it ever is: `VICTORY_CARD_WORDS_KEPT`.)
+        copy.keep_card_words();
         let (start, len) = copy.span();
         tracing::info!(
             "a buffer is written through views picked from the heap: {start:#x}+{len:#x} (first seen at +{at:#x}; VICTORY_PICKED_WRITES=1): \

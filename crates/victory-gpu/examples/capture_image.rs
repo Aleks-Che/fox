@@ -8,7 +8,7 @@
 //! description, how much of its first level is not zero, and for 8-bit
 //! formats of one to four channels the level as `<id>.ppm` (binary P6; the
 //! alpha channel as `<id>-alpha.ppm`). Written to see what the title's
-//! phone-screen targets held (512x1024 and 736x1280, both black on screen).
+//! small screen targets held (512x1024 and 736x1280, both black on screen).
 #![allow(dead_code)]
 #[path = "../src/replay/wire.rs"]
 mod wire;

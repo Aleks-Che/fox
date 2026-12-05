@@ -69,7 +69,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
+use victory_shader::emit::{FAULTS_CUT_LANES, FAULTS_DWORDS, KIND_SITES, KIND_SITES_BASE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::host::HostHeap;
@@ -82,6 +82,23 @@ const COPIES: u32 = (1 << 12) - 1;
 const PAGE: u64 = 1 << 16;
 /// An arena's bytes.
 const ARENA: u64 = 64 << 20;
+
+/// `VICTORY_BY_ADDRESS_UNWATCHED=1` (off): a page shaders touch by address
+/// that is committed but has no answer from the write watch (title memory
+/// reserved at an address of the title's own, neither write-watched nor a
+/// view) is given an arena page anyway, taken whole at every look
+/// ([`Memory::bring`]), instead of being turned down every frame (its reads
+/// then gave 0: the w5f street drive, a page a frame; the software ray
+/// tracing stash, about 300 a frame). Read once.
+fn by_address_unwatched() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BY_ADDRESS_UNWATCHED").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: pages turned down because they are not committed, or
+/// committed with no answer from the write watch; and pages taken although
+/// unwatched ([`by_address_unwatched`]). For the by-address line.
+pub(crate) static TURNED_DOWN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 /// What is compared at a time.
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB).
@@ -227,10 +244,12 @@ impl Memory {
         let entries = crate::upload::reserve(bytes as usize)?;
         let directory = crate::shadow::by_address(entries as u64, bytes)?;
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
-        let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
+        // The census's node-kind table only with the census (whose translations write it).
+        let dwords = if kind_census_on() { FAULTS_DWORDS } else { KIND_SITES_BASE };
+        let (faults, data) = host.shared_buffer(u64::from(dwords) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
         // SAFETY: a fresh mapping of at least that many bytes.
-        unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
+        unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
@@ -287,11 +306,34 @@ impl Memory {
             return false;
         }
         let at = (page * PAGE) as usize;
-        let ours = crate::texture::committed(at as *const u8, PAGE as usize)
-            && crate::watch::writes(at, at + PAGE as usize, true).is_some();
+        let committed = crate::texture::committed(at as *const u8, PAGE as usize);
+        let watched = committed && crate::watch::writes(at, at + PAGE as usize, true).is_some();
+        // `VICTORY_BY_ADDRESS_UNWATCHED`: committed memory the write watch has
+        // no answer for is taken too ([`Memory::bring`] then takes it whole at
+        // every look, as it does any page without an answer).
+        let ours = watched || (committed && by_address_unwatched());
         if !ours {
             self.refused.insert(page);
             self.stats.unknown += 1;
+            let why = usize::from(committed);
+            TURNED_DOWN[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // The first pages turned down, each with why: once a page.
+            static SAID: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            if said.len() < 32 && !said.contains(&page) {
+                said.push(page);
+                tracing::warn!(
+                    address = format_args!("{:#x}", page * PAGE),
+                    why = if committed {
+                        "committed, but the write watch has no answer for it (neither write-watched nor a view: VICTORY_WATCH_ALL_RESERVES or VICTORY_BY_ADDRESS_UNWATCHED)"
+                    } else {
+                        "not committed"
+                    },
+                    "title memory by address: a page shaders touch is turned down; their accesses there read 0 or are dropped"
+                );
+            }
+        } else if !watched {
+            TURNED_DOWN[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         ours
     }
@@ -389,11 +431,47 @@ impl Memory {
     }
 
     /// Another arena's pages.
+    ///
+    /// After one that could not be made, no other is tried before
+    /// the next frame. `ready` asks for one at every dispatch of the builder
+    /// while the spares are low (thousands a frame); once the reservation
+    /// failed every ask searched the address range again under this lock,
+    /// and frames took 30 s until the title's watchdog ended the run (RTX
+    /// 4090, 11-27: 19 arenas for minutes, the recording threads 70 % in
+    /// the kernel under `upload::reserve`). A reservation whose copy could
+    /// not be made is given back, not left behind. (Port of VIctory-NVIDIA
+    /// 30b979ee, by Yorivel.)
     fn another(&mut self) -> bool {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static FAILED: AtomicU64 = AtomicU64::new(u64::MAX);
+        static WHY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let frame = crate::frame::current();
+        if FAILED.load(Relaxed) == frame {
+            return false;
+        }
+        let arenas = self.arenas.len();
+        let failed = |why: usize| {
+            FAILED.store(frame, Relaxed);
+            let n = WHY[why].fetch_add(1, Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(
+                    arenas,
+                    times = n,
+                    "title memory by address: no other arena ({}); none tried again this frame",
+                    ["the address range has no room for one", "its copy could not be made"][why]
+                );
+            }
+        };
         let Some(at) = crate::upload::reserve(ARENA as usize) else {
+            failed(0);
             return false;
         };
         let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+            failed(1);
+            // SAFETY: the reservation just made, which nothing else knows of.
+            unsafe {
+                windows_sys::Win32::System::Memory::VirtualFree(at as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE)
+            };
             return false;
         };
         self.arenas.push((n, at));
@@ -657,6 +735,19 @@ impl Memory {
 
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
+        // Lanes the loop limit stopped (a walk cut short, say): said every 5 s when there were any.
+        // SAFETY: inside the faults' mapping (FAULTS_DWORDS); the GPU may be adding, and what it
+        // adds between the read and the clearing is lost (a count for the log, not a rule).
+        let cut = unsafe {
+            let at = self.faults.1.add(FAULTS_CUT_LANES as usize);
+            let n = at.read_volatile();
+            if n != 0 {
+                at.write_volatile(0);
+            }
+            n
+        };
+        cut_lanes(cut);
+        kind_census(self.faults.1);
         let mut pages = Vec::new();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing,
@@ -734,7 +825,7 @@ impl Memory {
                 && !self.pages.contains_key(&page)
             {
                 self.copies[k].refresh(list, at, n);
-                self.copies[k].gpu_writes(list, at, n);
+                self.copies[k].shader_writes(list, at, n);
                 self.stats.back += 1;
             }
             at += n;
@@ -765,7 +856,8 @@ impl Memory {
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
+             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; turned down since the start: \
+             {} not committed, {} committed with no write-watch answer; taken unwatched (VICTORY_BY_ADDRESS_UNWATCHED) {}",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
@@ -787,7 +879,10 @@ impl Memory {
             s.came[1],
             s.came[2],
             s.came[3],
-            self.faulted
+            self.faulted,
+            TURNED_DOWN[0].load(std::sync::atomic::Ordering::Relaxed),
+            TURNED_DOWN[1].load(std::sync::atomic::Ordering::Relaxed),
+            TURNED_DOWN[2].load(std::sync::atomic::Ordering::Relaxed),
         );
         self.stats.from = Some((now, self.frame));
     }
@@ -799,9 +894,9 @@ const SIZES: usize = usize::MAX - (9 << 33);
 /// Whether a submission that asks for the sizes of structures is waited for,
 /// and landed, before the title goes on (`VICTORY_BVH_SIZES_WAIT=1`; off).
 ///
-/// Off: it does not help. In run light-15, with it, 33 of 154 copies had the
+/// Off: it does not help. In one run with it, 33 of 154 copies had the
 /// slot's old size still (all of them recorded one frame after the size was
-/// asked for) against 53 of 230 in light-11, 48 of 275 dynamic structures
+/// asked for) against 53 of 230 in one without it; 48 of 275 dynamic structures
 /// were good, and the title asks in every frame, so every frame waits (109 ms
 /// against 90). The title reads the slot before our submission of the asking
 /// list is through, or reads it for another purpose; not known.
@@ -811,7 +906,7 @@ const SIZES: usize = usize::MAX - (9 << 33);
 /// without looking whether it is there, takes memory of that size and copies
 /// the structure into it. With submissions that land up to two frames late it
 /// read what the slot held before, some other structure's size, and the copy
-/// wrote over its neighbours: of 230 such copies of run light-11, 99 were
+/// wrote over its neighbours: of 230 such copies of the run without it, 99 were
 /// asked for two frames earlier and landed in that frame, none of those with
 /// the right size.
 fn sizes_wait() -> bool {
@@ -1270,6 +1365,71 @@ mod dump {
             }
             self.dump.due = Some((self.frame + 12, copies));
         }
+    }
+}
+
+/// Whether the census is on (`VICTORY_HW_RT_CENSUS=1`, the translator's own switch): the faults
+/// buffer then holds the node-kind table its translations add to.
+fn kind_census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_CENSUS").is_some_and(|v| v == "1"))
+}
+
+/// The ray-tracing census's node-kind table in the faults buffer at `faults` (only with
+/// `VICTORY_HW_RT_CENSUS=1`, whose programs add to it): every 5 s, one line with each slot that
+/// changed since the last, as slot:boxes/triangles/other (totals since the start).
+fn kind_census(faults: *mut u32) {
+    if !kind_census_on() {
+        return;
+    }
+    static LAST: Mutex<(Option<std::time::Instant>, Vec<[u32; 3]>)> = Mutex::new((None, Vec::new()));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if last.0.is_some_and(|t| now.duration_since(t).as_secs() < 5) {
+        return;
+    }
+    last.0 = Some(now);
+    if last.1.is_empty() {
+        last.1 = vec![[0; 3]; KIND_SITES as usize];
+    }
+    let mut said = Vec::new();
+    for slot in 0..KIND_SITES as usize {
+        // SAFETY: inside the faults' mapping (FAULTS_DWORDS); the GPU may be adding: a count read
+        // a little early is read whole the next time.
+        let counts: [u32; 3] = std::array::from_fn(|k| unsafe { faults.add(KIND_SITES_BASE as usize + slot * 4 + k).read_volatile() });
+        if counts != last.1[slot] {
+            last.1[slot] = counts;
+            said.push(format!("{slot}:{}/{}/{}", counts[0], counts[1], counts[2]));
+        }
+    }
+    if !said.is_empty() {
+        tracing::info!(slots = said.len(), "ray-tracing census: node kinds by slot (boxes/triangles/other) {}", said.join(" "));
+    }
+}
+
+/// Lanes stopped by the loop limit, `n` more: a line every 5 s when there were any since the last.
+fn cut_lanes(n: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SINCE: AtomicU64 = AtomicU64::new(0);
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if n != 0 {
+        SINCE.fetch_add(u64::from(n), Ordering::Relaxed);
+        ALL.fetch_add(u64::from(n), Ordering::Relaxed);
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if last.is_some_and(|t| now.duration_since(t).as_secs() < 5) {
+        return;
+    }
+    *last = Some(now);
+    let since = SINCE.swap(0, Ordering::Relaxed);
+    if since != 0 {
+        tracing::warn!(
+            lanes = since,
+            run = ALL.load(Ordering::Relaxed),
+            "translated loops cut short at the loop limit, about (loops of programs that read title memory by address)"
+        );
     }
 }
 

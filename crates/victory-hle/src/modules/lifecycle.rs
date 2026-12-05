@@ -231,6 +231,7 @@ fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    keep_awake();
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
     unsafe {
@@ -240,15 +241,33 @@ fn hook(hwnd: HWND) {
     }
 }
 
+/// The console does not sleep while a title runs; Windows does, and a
+/// gamepad alone does not reset its idle timer (the keyboard and mouse do),
+/// so a pad-only session slept mid-game. Keep the system and the display
+/// awake on the title's own thread, which lives as long as the title does;
+/// the process's end clears it (`VICTORY_KEEP_AWAKE=0`: as before).
+fn keep_awake() {
+    use windows_sys::Win32::System::Power::{
+        SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+    };
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_AWAKE").is_none_or(|v| v != "0")) {
+        return;
+    }
+    // SAFETY: a plain power request on the calling thread.
+    unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) };
+}
+
 /// `VICTORY_DISPLAY` (the launcher's "Display"): `fullscreen`, a window
 /// without a frame that fills its monitor; `borderless`, without a frame at
 /// the picture's size (smaller where the monitor is), centred; anything else,
-/// the window as the title made it. Applied to the title's first top-level
-/// window it brings to the front (the first it makes is not that one: run
-/// soak1 kept its title bar), 3 s after that and again at 10 s: the title
-/// gives it its size in its first seconds. (The launcher did this from its own process before,
-/// changing another program's window: one of the things antivirus programs
-/// count against an unsigned program.)
+/// the window as the title made it. Fullscreen presentation fits the picture
+/// inside the monitor when their aspect ratios differ. Applied to the title's
+/// first top-level window it brings to the front (the first it makes is not
+/// that one: run soak1 kept its title bar), 3 s after that and again at 10 s:
+/// the title gives it its size in its first seconds. (The launcher did this
+/// from its own process before, changing another program's window: one of the
+/// things antivirus programs count against an unsigned program.)
 fn display_later(hwnd: HWND) {
     static FIRST: AtomicBool = AtomicBool::new(true);
     let Ok(mode) = std::env::var("VICTORY_DISPLAY") else { return };
@@ -523,6 +542,59 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     match spawned {
         Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunched"),
         Err(e) => tracing::warn!(%e, "relaunch failed; the title just ends"),
+    }
+}
+
+/// With `VICTORY_DPI_AWARE=1` (off by default): this process is made per-monitor
+/// DPI aware (v2) before it makes any window or asks about a monitor.
+///
+/// Without it Windows scales the whole process on a desktop scaled above 100 %:
+/// the title's window, its swap chain and every size the process is told are
+/// in scaled ("logical") pixels, and Windows stretches the finished picture to
+/// the screen, so it is soft (a 3440x1440 screen at 125 % is 2752x1152 to the
+/// process). With it, sizes are the screen's own pixels:
+///
+/// - the fullscreen window fills the monitor in its real pixels, and the
+///   swap chain is made at that size, so the picture is shown 1:1 (sharp)
+///   and black bars are worked out from the real shape;
+/// - a borderless window "at the picture's size" and a window with a title
+///   bar are that many real pixels, so they look smaller on a scaled
+///   desktop than before (a 2560x1440 window at 150 % no longer covers a
+///   3840x2160 screen);
+/// - the title is told nothing of this; the sizes it asks for are kept, only
+///   Windows no longer scales them;
+/// - the mouse's raw counts are not changed (cursor positions are then real
+///   pixels, which only the menus' cursor use).
+///
+/// Asked through `GetProcAddress`: Windows 10 before 1703 has no such call,
+/// and then nothing changes.
+pub fn dpi_aware() {
+    if std::env::var_os("VICTORY_DPI_AWARE").is_none_or(|v| v != "1") {
+        return;
+    }
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR_V2: isize = -4;
+    // SAFETY: user32 is loaded in every GUI process; the function, if it is
+    // there, takes one handle-sized value and returns a BOOL.
+    let done = unsafe {
+        let user32 = LoadLibraryA(c"user32.dll".as_ptr().cast());
+        if user32.is_null() {
+            false
+        } else {
+            match GetProcAddress(user32, c"SetProcessDpiAwarenessContext".as_ptr().cast()) {
+                Some(f) => {
+                    let set: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(f);
+                    set(PER_MONITOR_V2) != 0
+                }
+                None => false,
+            }
+        }
+    };
+    if done {
+        tracing::info!("the process is per-monitor DPI aware (VICTORY_DPI_AWARE=1): sizes are the screen's own pixels");
+    } else {
+        tracing::warn!("VICTORY_DPI_AWARE=1: Windows did not make the process DPI aware (too old, or already set); sizes stay scaled");
     }
 }
 

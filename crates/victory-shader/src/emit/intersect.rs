@@ -10,7 +10,8 @@
 //!
 //! The title's nodes are in title memory, named by address: they are read
 //! through the host's copies of title memory ([`Lower::memory`]), one look
-//! in its directory per node (two for a 128-byte box node).
+//! in its directory per node (a second one only for a 128-byte box node
+//! that ends a 64 KiB page, [`Lower::bvh_second_words`]).
 //!
 //! Shape of the code, under the instruction's lane guard:
 //!
@@ -27,7 +28,54 @@
 
 use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::bvh;
+use crate::native::RootType;
 use crate::resource::BvhNodes;
+
+/// Whether the shadow-ray programs' node tests answer from the hardware query
+/// (`VICTORY_HW_RT=1` with `VICTORY_HW_RT_LIFT=shadows`; off): the virtual
+/// one-node walk ([`Lower::lift_query`]). Part of the translation: the shader
+/// cache keys on both.
+fn lift_shadows() -> bool {
+    #[cfg(test)]
+    if let Some(on) = LIFT_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1")
+            && std::env::var("VICTORY_HW_RT_LIFT").is_ok_and(|v| v.trim() == "shadows")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's [`lift_shadows`], for its thread only.
+    pub(in crate::emit) static LIFT_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// A shadow-ray program's node-test answer ([`Lower::lift_query`]'s rule, for the tests and as
+/// what the emitted code computes): for a box (`is_box`) one child, the synthetic triangle
+/// ([`OCCLUDER`]), or none where the hardware query missed (the walk then ends with no hit); for
+/// the synthetic triangle, reached only where the box's query hit or could not be asked, the
+/// stand-in's hit (`stand_in_t`, just short of the ray's end: any hit is the occlusion answer).
+/// The query runs at boxes only, once a walk. Where it could not be asked (`asked` false: no
+/// structure bound, or not the walk's) the box answers as the stand-in. Instances and procedural
+/// nodes miss.
+#[cfg(test)]
+pub(in crate::emit) fn lift_answer(is_box: bool, is_triangle: bool, asked: bool, hit: bool, stand_in_t: u32) -> [u32; 4] {
+    let miss = bvh::MISS.map(f32::to_bits);
+    let none = bvh::NONE;
+    let found = [1.0f32, 0.25, 0.25].map(f32::to_bits);
+    if is_box {
+        let child = if !asked || hit { OCCLUDER } else { none };
+        return [child, none, none, none];
+    }
+    if !is_triangle {
+        return miss;
+    }
+    let _ = (asked, hit);
+    [stand_in_t, found[0], found[1], found[2]]
+}
 
 #[cfg(test)]
 thread_local! {
@@ -38,6 +86,80 @@ thread_local! {
     pub(in crate::emit) static TEST_MEMORY: std::cell::Cell<Option<(u32, u64)>> =
         const { std::cell::Cell::new(None) };
 }
+
+thread_local! {
+    /// Whether the program being translated traces shadow rays while no structures are built
+    /// ([`occlusion_program`]); set for the length of one container's translation
+    /// ([`crate::emit::noted`]) and clear outside it, so that no program takes what the one
+    /// before it on its thread left.
+    pub(in crate::emit) static OCCLUSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+thread_local! {
+    /// The container digest of the program being translated (for the census's node-kind slots,
+    /// [`crate::emit::kind_site`]); set and cleared with [`OCCLUSION`].
+    static DIGEST: std::cell::Cell<Option<[u8; 16]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Notes whether `container` is a program of the title's shadow rays ([`OCCLUSION`]), before it is
+/// translated.
+pub(in crate::emit) fn note_program(container: &[u8]) {
+    OCCLUSION.set(occlusion_program(container));
+    DIGEST.set(container.get(4..20).and_then(|d| d.try_into().ok()));
+}
+
+/// Takes the note of [`note_program`] back: the next program lowered on this thread is no
+/// shadow-ray program unless it is noted as one.
+pub(in crate::emit) fn forget_program() {
+    OCCLUSION.set(false);
+    DIGEST.set(None);
+}
+
+/// Whether a program's rays are shadow rays that are to answer as occluded: a program of that
+/// name, while the structure builder is off. Such a program marks a ray occluded only when its
+/// walk ends on a triangle (it writes the ray's entry on a hit and leaves it as it was
+/// otherwise), so without structures every ray it traces counts as unshadowed. It traces one
+/// ray in a block of pixels at a jittered place, and in shade each of them came out lit: after
+/// the title's filter, a stipple of white dots on surfaces in the shade (indoors by a window,
+/// 2026-12-01). `VICTORY_SHADOW_RAYS_LIT=1`: as before, its rays are tested against whatever
+/// the structures' memory holds. After VIctory-NVIDIA 8e53c2c5 (Stas Darevskiy,
+/// GPL-3.0-or-later, as this).
+pub(in crate::emit) fn occlusion_program(container: &[u8]) -> bool {
+    // (The programs' name is the title profile's, role `shadow_rays`: none in this tree.)
+    !shadow_rays_lit()
+        && !structures_built()
+        && super::super::profile_roles::named_in(container, super::super::profile_roles::SHADOW_RAYS)
+}
+
+/// `VICTORY_SHADOW_RAYS_LIT=1`: shadow rays are tested as other rays are while the structures
+/// are not built ([`occlusion_program`]). Part of the translation: the shader cache keys on it.
+fn shadow_rays_lit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_RAYS_LIT").is_some_and(|v| v == "1"))
+}
+
+/// Whether the title's ray-tracing structures are built (`VICTORY_BVH_BUILDER=1`): the walk is
+/// the title's then. Part of the translation: the shader cache keys on it.
+pub(in crate::emit) fn structures_built() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+/// The pointer a box of a shadow program gives as its one child while the structures are not
+/// built ([`OCCLUSION`]): a triangle (kind 0) one node past the structure's start, and not 0,
+/// which the title's walk takes for "no hit".
+const OCCLUDER: u32 = 8;
+
+/// [`OCCLUDER`], for the tests.
+#[cfg(test)]
+pub(in crate::emit) const OCCLUDER_FOR_TESTS: u32 = OCCLUDER;
+
+/// `RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH`: a shadow ray needs any hit, not the nearest.
+const RAY_FLAG_ACCEPT_FIRST_HIT: u32 = 0x4;
+
+/// Where along the ray the stand-in triangle is hit: just short of the ray's end, so past its
+/// start, and never at infinity.
+const OCCLUDER_AT: f32 = 0.996;
 
 /// Where the instruction's node is.
 #[derive(Clone, Copy)]
@@ -135,6 +257,47 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
+        if OCCLUSION.get() {
+            // Shadow rays without structures: occluded, as the title's own structures would have
+            // them in shade. A box enters one child, a triangle that every triangle test hits just
+            // short of the ray's end; instances and procedural nodes are missed. Nothing is read.
+            let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
+            let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let is_triangle = self.s.m.cmp(c, pred::IULT, kind, k4);
+            let at = self.s.m.f32(OCCLUDER_AT.to_bits());
+            let t = self.s.m.bin(c, Bin::Mul, ray.extent, at);
+            let far = self.s.m.f32(1e38f32.to_bits());
+            let near = self.s.m.cmp(c, pred::OLT, t, far);
+            let t = self.s.m.select(c, near, t, far);
+            let t = self.as_int(t);
+            let hit = [1.0f32, 0.25, 0.25].map(|f| self.s.m.i32(f.to_bits()));
+            let none = self.s.m.i32(bvh::NONE);
+            let occluder = self.s.m.i32(OCCLUDER);
+            let mut boxes = [occluder, none, none, none];
+            let triangle = [t, hit[0], hit[1], hit[2]];
+            let miss: [V; 4] = std::array::from_fn(|k| self.s.m.i32(bvh::MISS[k].to_bits()));
+            // With the hardware query (`lift_shadows`): its answer where it could be asked, the
+            // stand-in's where not (`lift_answer`).
+            if matches!(nodes, BvhNodes::Memory { .. })
+                && lift_shadows()
+                && let Some((asked, found)) = self.lift_query(inst, rsrc, &ray, is_box, guard)?
+            {
+                // (The synthetic triangle keeps the stand-in's hit: it is reached only where the
+                // box's query hit or could not be asked.)
+                let c = self.cur;
+                let child = self.s.m.select(c, found, occluder, none);
+                boxes[0] = self.s.m.select(c, asked, child, occluder);
+            }
+            let c = self.cur;
+            for k in 0..4 {
+                let leaf = self.s.m.select(c, is_triangle, triangle[k], miss[k]);
+                let r = self.s.m.select(c, is_box, boxes[k], leaf);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let at = match nodes {
             BvhNodes::Resource => {
                 let src = self
@@ -164,7 +327,7 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, guard);
+                let (handle, byte, mapped) = self.bvh_memory(low, high, guard, true);
                 NodeAt::Memory {
                     handle,
                     byte,
@@ -182,6 +345,13 @@ impl<'a> Lower<'a> {
         let pair = self.s.m.bin(head, Bin::And, pointer, k6);
         let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
         let is_triangle = self.s.m.cmp(head, pred::IULT, kind, k4);
+        // The census: which kinds of node this test meets (a sample, the first lane of each host
+        // wave here), so a walk's tests can be told apart (one for boxes, one for triangles, or each
+        // for every kind). Only with the switch; nothing is emitted otherwise.
+        if matches!(at, NodeAt::Memory { .. }) && super::super::trace_census::on() {
+            self.census_kind(site, is_box, is_triangle);
+        }
+        let head = self.cur;
         let (box_block, leaf_block) = (self.s.m.new_block(), self.s.m.new_block());
         let (triangle_block, join) = (self.s.m.new_block(), self.s.m.new_block());
         self.s
@@ -199,9 +369,10 @@ impl<'a> Lower<'a> {
         let triangle_end = self.cur;
         self.s.m.terminate(triangle_end, Term::Br(join));
         self.cur = join;
-        // Kinds 6 and 7 (an instance, a procedural primitive): not known
-        // what the console returns; the title's programs do not read it.
-        let other = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        // Kinds 6 and 7 (an instance, a procedural primitive): all ones, as the
+        // hardware answers, so that the traversal goes into an instance's own
+        // structure; a miss before (`bvh::user_node`).
+        let other = bvh::user_node().map(|v| self.s.m.i32(v));
         let i32t = self.s.t.i32;
         let mut results = Vec::with_capacity(4);
         for k in 0..4 {
@@ -223,11 +394,100 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// The census's count of the kind of node the first lane of this host wave meets at the node
+    /// test at `site`: one atomic add into the faults buffer's node-kind table
+    /// ([`crate::emit::KIND_SITES_BASE`]). Starts in the current block and leaves `self.cur` at
+    /// the block after it. The slot is said once on stderr, with the program and the place.
+    fn census_kind(&mut self, site: (usize, usize), is_box: V, is_triangle: V) {
+        use crate::emit::shader::{KIND_SITES_BASE, SLOT_FAULTS, kind_site};
+        let Some(digest) = DIGEST.get() else { return };
+        let slot = kind_site(&digest, site.0 as u32, site.1 as u32);
+        let id: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        eprintln!("ray-tracing census: node-kind slot {slot}: program {id}, node test at block {} instruction {}", site.0, site.1);
+        let c = self.cur;
+        let i1t = self.s.t.i1;
+        let i32t = self.s.t.i32;
+        self.s.flags |= flags::WAVE_OPS;
+        let first = self.s.op(c, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
+        let at = self.begin_guarded(Some(first));
+        let c = self.cur;
+        let (k0, k1, k2) = (self.s.m.i32(0), self.s.m.i32(1), self.s.m.i32(2));
+        let leaf = self.s.m.select(c, is_triangle, k1, k2);
+        let which = self.s.m.select(c, is_box, k0, leaf);
+        let base = self.s.m.i32((KIND_SITES_BASE + slot * 4) * 4);
+        let k4 = self.s.m.i32(4);
+        let off = self.s.m.bin(c, Bin::Mul, which, k4);
+        let byte = self.s.m.bin(c, Bin::Add, base, off);
+        let faults = self.s.root_uav_handle(SLOT_FAULTS);
+        let (iu, add, one) = (self.s.m.undef(i32t), self.s.m.i32(0), self.s.m.i32(1));
+        self.s.op(c, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &[faults, add, byte, iu, iu, one]);
+        self.end_guarded(at, &[]);
+    }
+
+    /// The hardware query for a shadow-ray program's node test (the virtual one-node walk): the
+    /// ray of the test's own operands, traced against the top level the host bound at
+    /// [`crate::emit::SLOT_RT_STRUCTURE`], but only where that top level is the one the walk names
+    /// (its console address, the host value `USER_RT_TOP`, not 0 and equal to the base address in
+    /// the test's descriptor), for the lanes that run, and at box nodes only (`is_box`: once a
+    /// walk; the synthetic triangle after it needs no query). Its answer: whether it could be
+    /// asked, and whether it hit (an `i1` each). Starts in the current block and leaves
+    /// `self.cur` at the block after it. `None`: the descriptor is not in SGPRs (the stand-in
+    /// answers alone).
+    fn lift_query(&mut self, inst: &Inst, rsrc: &Operand, ray: &Ray, is_box: V, guard: Option<V>) -> Result<Option<(V, V)>, Why> {
+        use crate::emit::rayquery;
+        let Operand::Scalar { code, .. } = *rsrc else {
+            return Ok(None);
+        };
+        let mut words = Vec::with_capacity(2);
+        for k in 0..2u8 {
+            let v = inst.read(Reg::S(code + k)).ok_or("an unread operand")?;
+            words.push(self.i32_of(v)?);
+        }
+        // The walk's structure: (word0 | (word1 & 0xff) << 32) << 8, as two halves.
+        let host_lo = self.host_word(RootType::Other(crate::emit::USER_RT_TOP), 0, 0);
+        let host_hi = self.host_word(RootType::Other(crate::emit::USER_RT_TOP + 1), 0, 0);
+        let c = self.cur;
+        let (k8, k24, kff) = (self.s.m.i32(8), self.s.m.i32(24), self.s.m.i32(0xff));
+        let base_lo = self.s.m.bin(c, Bin::Shl, words[0], k8);
+        let top = self.s.m.bin(c, Bin::And, words[1], kff);
+        let top = self.s.m.bin(c, Bin::Shl, top, k8);
+        let carried = self.s.m.bin(c, Bin::LShr, words[0], k24);
+        let base_hi = self.s.m.bin(c, Bin::Or, top, carried);
+        let zero = self.s.m.i32(0);
+        let any = self.s.m.bin(c, Bin::Or, host_lo, host_hi);
+        let bound = self.s.m.cmp(c, pred::NE, any, zero);
+        let same_lo = self.s.m.cmp(c, pred::EQ, host_lo, base_lo);
+        let same_hi = self.s.m.cmp(c, pred::EQ, host_hi, base_hi);
+        let same = self.s.m.bin(c, Bin::And, same_lo, same_hi);
+        // (f6's guard: never a trace without a structure bound for this walk.)
+        let asked = self.s.m.bin(c, Bin::And, bound, same);
+        let at_box = self.s.m.bin(c, Bin::And, asked, is_box);
+        let run = match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, at_box, g),
+            None => at_box,
+        };
+        let at = self.begin_guarded(Some(run));
+        let structure = rayquery::structure(&mut self.s);
+        let (t_min, flags, mask) = (self.s.m.f32(0.0f32.to_bits()), self.s.m.i32(RAY_FLAG_ACCEPT_FIRST_HIT), self.s.m.i32(0xff));
+        let query_ray = rayquery::Ray { origin: ray.origin, t_min, direction: ray.direction, t_max: ray.extent, flags, mask };
+        let q = rayquery::emit(&mut self.s, self.cur, structure, &query_ray);
+        self.cur = q.exit;
+        let none = self.s.m.i32(rayquery::COMMITTED_NOTHING);
+        let status = self.end_guarded(at, &[(q.status, none)])[0];
+        let c = self.cur;
+        let triangle = self.s.m.i32(rayquery::COMMITTED_TRIANGLE);
+        let found = self.s.m.cmp(c, pred::EQ, status, triangle);
+        Ok(Some((asked, found)))
+    }
+
     /// Title memory at `low`/`high` for a node's bytes: the raw view of the
     /// host copy holding the address and the byte in that view
     /// ([`Lower::memory`]: a page the host has no copy of reads zeros and
     /// is left for the host to fetch, for lanes that run).
-    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>) -> (V, V, V) {
+    /// `top`: the code is in no branch of the instruction's own, so the loads
+    /// that come after it may take the node's page from this look
+    /// ([`Lower::memory_near`]).
+    fn bvh_memory(&mut self, low: V, high: V, guard: Option<V>, top: bool) -> (V, V, V) {
         #[cfg(test)]
         if let Some((slot, base)) = TEST_MEMORY.get() {
             // The buffer at heap slot `slot` holds the bytes from title
@@ -246,31 +506,87 @@ impl<'a> Lower<'a> {
             let at = self.s.m.select(c, inside, at, outside);
             return (handle, at, inside);
         }
-        let (handle, byte) = self.memory(low, high, guard, false);
+        let (handle, byte) = if top {
+            self.memory_near(low, high, (low, high), guard)
+        } else {
+            self.memory(low, high, guard, false)
+        };
         let mapped = self.page_there.expect("memory says");
         (handle, byte, mapped)
     }
 
-    /// The second 64 bytes of a 128-byte node: in a page, and in a copy, of
-    /// their own maybe. Goes on in another block.
-    fn bvh_second_half(&mut self, at: NodeAt) -> NodeAt {
+    /// The 12 dwords of the second 64 bytes of a 128-byte node, and for a
+    /// node in title memory whether those bytes have a copy. Goes on in
+    /// another block.
+    ///
+    /// In title memory the second half lies in the first half's 64 KiB page
+    /// unless the node begins in the page's last 64 bytes: the same directory
+    /// entry, so the same copy, 64 bytes on, and a page that is not there was
+    /// noted by the first half's look. Only a node that ends a page is looked
+    /// up again (one node in 1,024, in a branch of its own): every other box
+    /// node of 128 bytes cost a second look in the directory, a second fault
+    /// test and a second view picked by index, with every step of every ray.
+    fn bvh_second_words(&mut self, at: NodeAt) -> (Vec<V>, Option<V>) {
         match at {
             NodeAt::Buffer { handle, byte } => {
                 let size = self.s.m.i32(64);
                 let byte = self.s.m.bin(self.cur, Bin::Add, byte, size);
-                NodeAt::Buffer { handle, byte }
+                (self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 0, 12), None)
             }
-            NodeAt::Memory { low, high, .. } => {
+            NodeAt::Memory { low, high, .. } if !crate::emit::memory_near() => {
+                // (As it was: `VICTORY_MEMORY_NEAR=0`.)
                 let (low, high) = self.address_plus(low, high, 64);
+                let (handle, byte, mapped) = self.bvh_memory(low, high, None, false);
+                let second = NodeAt::Memory { handle, byte, low, high, mapped };
+                (self.bvh_node_words(second, None, 0, 12), Some(mapped))
+            }
+            NodeAt::Memory { handle, byte, low, high, mapped } => {
+                let head = self.cur;
+                let (in_page, last_whole, size) = (self.s.m.i32(0xFFFF), self.s.m.i32(0xFF80), self.s.m.i32(64));
+                let within = self.s.m.bin(head, Bin::And, low, in_page);
+                // The second half ends at `within` + 127: inside the page up
+                // to 0xFF80, whether the address is on 64 bytes (a node's
+                // always is, [`Lower::bvh_address`]) or not.
+                let leaves = self.s.m.cmp(head, pred::IUGT, within, last_whole);
+                let (far, near, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+                self.s.m.terminate(head, Term::CondBr(leaves, far, near));
+                // The same page: the same copy, 64 bytes on.
+                self.cur = near;
+                let near_byte = self.s.m.bin(near, Bin::Add, byte, size);
+                let near_at = NodeAt::Memory { handle, byte: near_byte, low, high, mapped };
+                let near_words = self.bvh_node_words(near_at, None, 0, 12);
+                let near_end = self.cur;
+                self.s.m.terminate(near_end, Term::Br(join));
+                // The next page: a place, and a copy, of its own maybe.
+                self.cur = far;
+                let (far_low, far_high) = self.address_plus(low, high, 64);
                 // Every lane in this block runs the instruction.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, None);
-                NodeAt::Memory {
-                    handle,
-                    byte,
-                    low,
-                    high,
-                    mapped,
-                }
+                let (far_handle, far_byte, far_mapped) = self.bvh_memory(far_low, far_high, None, false);
+                let far_at = NodeAt::Memory {
+                    handle: far_handle,
+                    byte: far_byte,
+                    low: far_low,
+                    high: far_high,
+                    mapped: far_mapped,
+                };
+                let far_words = self.bvh_node_words(far_at, None, 0, 12);
+                let far_end = self.cur;
+                self.s.m.terminate(far_end, Term::Br(join));
+                self.cur = join;
+                let i32t = self.s.t.i32;
+                let words = near_words
+                    .iter()
+                    .zip(&far_words)
+                    .map(|(&n, &f)| {
+                        let phi = self.s.m.phi(join, i32t);
+                        self.s.m.set_phi(phi, vec![(n, near_end), (f, far_end)]);
+                        phi
+                    })
+                    .collect();
+                let i1t = self.s.m.type_of(mapped);
+                let there = self.s.m.phi(join, i1t);
+                self.s.m.set_phi(there, vec![(mapped, near_end), (far_mapped, far_end)]);
+                (words, Some(there))
             }
         }
     }
@@ -346,8 +662,8 @@ impl<'a> Lower<'a> {
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
         let mut words = self.bvh_node_words(at, None, 16, 12);
-        let second = self.bvh_second_half(at);
-        words.extend(self.bvh_node_words(second, None, 0, 12));
+        let (second, second_there) = self.bvh_second_words(at);
+        words.extend(second);
         let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
         // (The look for the second half goes on in another block.)
         let wide_block = self.cur;
@@ -378,8 +694,8 @@ impl<'a> Lower<'a> {
         // A page that is not there reads zeros, which are a child and a box:
         // no child of it is hit. (The last two boxes of a 128-byte node are in
         // its second half.)
-        let there = match (at, second) {
-            (NodeAt::Memory { mapped: first, .. }, NodeAt::Memory { mapped: last, .. }) => {
+        let there = match (at, second_there) {
+            (NodeAt::Memory { mapped: first, .. }, Some(last)) => {
                 let i1t = self.s.m.type_of(first);
                 let mapped = self.s.m.phi(join, i1t);
                 self.s

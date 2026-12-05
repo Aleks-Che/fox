@@ -66,7 +66,7 @@ pub(crate) fn on() -> bool {
 /// Translated later and several lists at a time, a list recorded after the
 /// bake's (and submitted after it) could take a slot first: the bake then
 /// sampled a texture whose upload had not run, blocks of coloured noise baked
-/// into clothes for the whole scene (the opening of a new game: run
+/// into clothes for the whole scene (the start of a new game: run
 /// intro-s-fino against intro-s-grosso). A frame has a handful of bake draws.
 fn in_order() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
@@ -455,8 +455,29 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// How many threads translate list calls on a PC of `logical` processors,
+/// unless `VICTORY_THIN_THREADS` says: 8 from 16 logical processors on (the
+/// tested PC, and the number until now for every PC), 6 from 12, 4 below.
+/// With 8 on a processor of 6 cores or fewer the title's own threads and
+/// ours want more processors than there are: reports of 80-90 % processor
+/// use on such PCs, and elsewhere a 6-core PC at 14 fps with this many
+/// against 21-28 without. The steps are VIctory AMD's launcher's (eikkapine,
+/// GPL-3.0); starting values, measured on the 16-processor PC only.
+fn default_threads(logical: usize) -> usize {
+    match logical {
+        0..=11 => 4,
+        12..=15 => 6,
+        _ => 8,
+    }
+}
+
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let threads = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(|| default_threads(std::thread::available_parallelism().map_or(16, |n| n.get())))
+        .clamp(1, 32);
+    tracing::info!(threads, "threads that translate list calls (VICTORY_THIN_THREADS)");
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
@@ -601,6 +622,8 @@ plain! {
     COPY_MEMORY copy_memory = super::copy_memory, (dst: u64, src: u64, len: u64, flags: u32);
     RESOLVE resolve = super::resolve, (dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32);
     RESOLVE_QUERIES resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
+    BEGIN_QUERY query_begin = super::query_begin, (heap: This, kind: u32, index: u32);
+    END_QUERY query_end = super::query_end, (heap: This, kind: u32, index: u32);
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
@@ -994,7 +1017,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 50] = [
+const MINE: [(usize, *const ()); 52] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -1011,6 +1034,8 @@ const MINE: [(usize, *const ()); 50] = [
     (24, stencil_ref as *const ()),
     (25, set_pipeline as *const ()),
     (26, barrier as *const ()),
+    (28, query_begin as *const ()),
+    (29, query_end as *const ()),
     (30, resolve_queries as *const ()),
     (32, heaps as *const ()),
     (35, compute_table as *const ()),
@@ -1051,6 +1076,18 @@ const MINE: [(usize, *const ()); 50] = [
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// The list threads follow the processor: 8 where there are 16 logical
+    /// processors or more, fewer below.
+    #[test]
+    fn list_threads_follow_the_processor() {
+        assert_eq!(super::default_threads(8), 4);
+        assert_eq!(super::default_threads(11), 4);
+        assert_eq!(super::default_threads(12), 6);
+        assert_eq!(super::default_threads(15), 6);
+        assert_eq!(super::default_threads(16), 8);
+        assert_eq!(super::default_threads(32), 8);
+    }
 
     /// The pipeline the tests take for one of the bake's.
     pub(super) const BAKE: This = 0x1000 as This;
@@ -1144,7 +1181,7 @@ mod tests {
     /// left in both tables alike records nothing.
     #[test]
     fn every_recording_method_is_written_down() {
-        const NOTHING: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 73, 99, 124];
+        const NOTHING: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 73, 99, 124];
         let mine: Vec<usize> = MINE.iter().map(|m| m.0).collect();
         for (slot, _) in METHODS.iter().chain(MORE_METHODS.iter()) {
             assert!(mine.contains(slot) != NOTHING.contains(slot), "slot {slot}");
@@ -1227,6 +1264,7 @@ mod tests {
         let mut slot = [0x5256_5476u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let kept = record(slot.as_ptr() as u64);
         slot[1] = 99;
+        assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
     }

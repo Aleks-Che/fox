@@ -250,7 +250,7 @@ impl Plan {
 ///
 /// The gameplay frame is about 45 ms, and the card is busy for most of it
 /// running about 11,000 small commands at 130-140 W of its 220: it waits on
-/// itself more than it works. A frame timeline (tl.190) had the submission
+/// itself more than it works. A frame timeline had the submission
 /// the title waited for stand 7.2 ms sent and not begun, behind other work
 /// on the one queue. The title runs part of its work on compute queues of
 /// its own, beside its drawing, and on the console that work overlaps.

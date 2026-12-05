@@ -72,6 +72,9 @@ pub const BUFFER_SCALING_INPUT_COLOR: u32 = 3;
 pub const BUFFER_SCALING_OUTPUT_COLOR: u32 = 4;
 pub const BUFFER_EXPOSURE: u32 = 13;
 pub const BUFFER_UI_COLOR_AND_ALPHA: u32 = 23;
+/// `sl::kBufferTypeBackbuffer`: tagged (with a null resource) only to say
+/// which part of the back buffer frame generation works on.
+pub const BUFFER_BACKBUFFER: u32 = 53;
 pub const BUFFER_BIAS_CURRENT_COLOR_HINT: u32 = 29;
 
 // `sl::ResourceType` (a char).
@@ -571,6 +574,9 @@ pub type SlDlssgSetOptions = unsafe extern "C" fn(*const ViewportHandle, *const 
 pub type SlDlssgGetState = unsafe extern "C" fn(*const ViewportHandle, *mut DlssgState, *const DlssgOptions) -> i32;
 pub type SlReflexSetOptions = unsafe extern "C" fn(*const ReflexOptions) -> i32;
 pub type SlPclSetMarker = unsafe extern "C" fn(u32, *const FrameToken) -> i32;
+
+/// The `sl::Result` of a feature that had no card memory for its work ("warning: out of VRAM").
+pub const RESULT_OUT_OF_VRAM: i32 = 39;
 
 /// The name of an `sl::Result`, for the log.
 pub fn result_name(code: i32) -> &'static str {

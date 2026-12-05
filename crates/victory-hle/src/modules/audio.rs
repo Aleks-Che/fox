@@ -682,6 +682,32 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
+/// The decoding thread's priority (`VICTORY_XMA_PRIORITY`, a thread priority
+/// from -2 to 2; 2, highest, unless set; `none`: left as it is, normal, as
+/// before).
+///
+/// Why: a ring of output blocks lasts tens of milliseconds, and the thread
+/// that fills it ran at normal priority, below the layer's own helpers (above
+/// normal, `VICTORY_HELPER_PRIORITY=1` in the launcher), which spin while a
+/// submission is prepared. On a CPU the frame keeps busy (10 to 20 fps on six
+/// cores, #350) a ring could run dry before the decoder had its turn: the
+/// sound crackled in play and not in a menu. The work is small (a pass of
+/// every voice takes well under a millisecond), so above the helpers it takes
+/// little from them.
+fn decoder_priority() {
+    let asked = std::env::var("VICTORY_XMA_PRIORITY").ok();
+    let priority = match asked.as_deref().map(str::trim) {
+        Some("none") => return,
+        Some(v) => v.parse::<i32>().map_or(2, |p| p.clamp(-2, 2)),
+        None => 2,
+    };
+    // SAFETY: this thread's own handle.
+    let set = unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), priority)
+    } != 0;
+    tracing::info!(priority, set, "the audio decoding thread's priority (VICTORY_XMA_PRIORITY; none: normal, as before)");
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
@@ -691,6 +717,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    decoder_priority();
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.

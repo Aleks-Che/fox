@@ -393,11 +393,37 @@ pub fn run(
     Ok(())
 }
 
+/// Skip known texture, media, and metadata packs that cannot contain shader containers.
+fn may_hold_shaders(path: &std::path::Path) -> bool {
+    match path.extension().and_then(|e| e.to_str()) {
+        None => true,
+        Some(ext) => !matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "ttpf"
+                | "png"
+                | "jpg"
+                | "jpeg"
+                | "dds"
+                | "bik"
+                | "bk2"
+                | "wem"
+                | "bnk"
+                | "xml"
+                | "pri"
+                | "config"
+                | "alignmentchunk"
+        ),
+    }
+}
+
 /// Every shader found into the cache runs translate from.
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
+    // The same title profile as the run: what it says of shaders decides
+    // their translations, and so the shader cache's key.
+    crate::title_profile::load_configured(&paths);
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     let started = std::time::Instant::now();
@@ -406,7 +432,10 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
     for root in &paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+            if !entry.file_type().is_file()
+                || !may_hold_shaders(entry.path())
+                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
+            {
                 continue;
             }
             let Ok(data) = std::fs::read(entry.path()) else {
@@ -487,6 +516,8 @@ fn translate(
     let Ok(container) = Container::parse(&bytes) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
+    // (As a run translates it: what its bytes say of it counts for what is emitted below.)
+    let _noted = emit::noted(&bytes);
     let Some(dxil) = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC)).map(|p| p.data) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
@@ -590,6 +621,15 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 let structured = match structured {
                     Ok(s) => {
                         tally_structured(&program, &s, t);
+                        // With `--list`, for a vertex or pixel program (whose wave size the host's
+                        // driver picks): what in it takes the console's wave size (#403).
+                        if t.list && graphics {
+                            let why = emit::lane_width_reasons(&program, &s);
+                            if !why.is_empty() {
+                                let wave = if p.wave64 { "wave64" } else { "wave32" };
+                                t.lines.push(format!("{} {:?}  lanes {wave} [{}]", example(), p.stage, why.join(", ")));
+                            }
+                        }
                         Some(s)
                     }
                     Err(e) => {

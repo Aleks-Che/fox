@@ -78,6 +78,13 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     let _ = dir;
 }
 
+/// The folder of this build's translations in the shader cache folder
+/// (`victory_gpu::shader_cache::translator_stamp`).
+#[cfg(windows)]
+pub fn translator_stamp() -> String {
+    victory_gpu::shader_cache::translator_stamp()
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "d3d12x",

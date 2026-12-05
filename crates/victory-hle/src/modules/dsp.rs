@@ -11,7 +11,7 @@
 //!
 //! Mono convolutions of 1024-frame blocks, the only kind the title has been
 //! seen to use, are computed here ([`convolve`]): reverb, and the speakers in
-//! the world (TVs, phone calls), whose sound goes through the DSP alone.
+//! the world (positional sound sources), whose sound goes through the DSP alone.
 //! `VICTORY_DSP_CONVOLVE=0` turns that off.
 // shortcut: stereo and 512-frame convolutions and the other block transforms
 // are not computed; their outputs are zeros.
@@ -35,7 +35,7 @@ fn convolve_on() -> bool {
 
 /// What the computed convolutions are scaled by: `VICTORY_DSP_GAIN`, else 2.
 /// The hardware's own scaling is not known. With the textbook 1/2048 of the
-/// inverse FFT, TVs and phone calls sounded quiet next to the rest of the
+/// inverse FFT, positional sound sources sounded quiet next to the rest of the
 /// mix; twice that sounded right by ear.
 const GAIN: f32 = 2.0;
 
@@ -86,6 +86,24 @@ pub struct Stream {
     status: Box<Status>,
     /// Set for a stream whose convolution is computed.
     convolver: Option<convolve::Convolver>,
+    /// A short convolution not computed ([`PASS_IR_FLOATS`]): its input is passed through.
+    passes: bool,
+}
+
+/// A convolution whose impulse response holds at most this many floats and is not computed passes
+/// its input through, louder ([`PASS_GAIN`]), where it was silence: the phone speaker that
+/// carries callers' voices is one, and callers were not heard. After VIctory-xmem b69806a3
+/// (lobomfz). Off unless `VICTORY_DSP_PASS=1`: the title's stereo reverb streams are short
+/// convolutions too (0x800 floats), and they would be passed through five times louder as a
+/// dry copy; which streams carry the phone is not known yet.
+const PASS_IR_FLOATS: u32 = 0x1_0000;
+
+/// How much louder a passed-through input is ([`PASS_IR_FLOATS`]), clamped to full scale.
+const PASS_GAIN: f32 = 5.0;
+
+fn pass_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_PASS").is_some_and(|v| v == "1"))
 }
 
 /// One block of work.
@@ -179,6 +197,7 @@ pub extern "system" fn XDspActivate(
     } else {
         None
     };
+    let passes = pass_on() && convolver.is_none() && kind == CONVOLUTION && ir_floats <= PASS_IR_FLOATS;
     tracing::debug!(
         kind,
         options,
@@ -186,6 +205,7 @@ pub extern "system" fn XDspActivate(
         channels,
         ir_floats,
         computed = convolver.is_some(),
+        passes,
         "audio DSP stream activated"
     );
     {
@@ -208,6 +228,7 @@ pub extern "system" fn XDspActivate(
             result: S_OK,
         }),
         convolver,
+        passes,
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -230,7 +251,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
 }
 
 /// Completes the command at once: its output block is the convolution where
-/// it is computed, silence otherwise.
+/// it is computed, a short one's input passed through ([`PASS_IR_FLOATS`]), silence otherwise.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -248,6 +269,14 @@ pub extern "system" fn XDspSubmitCommand(
             (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
         };
         convolver.process(input, output, command.gains[0] * gain());
+    } else if stream.passes && !command.output.is_null() && !command.input.is_null() {
+        // SAFETY: the title's input and output buffers each hold one block of the stream.
+        unsafe {
+            std::ptr::copy(command.input, command.output, samples);
+            for sample in std::slice::from_raw_parts_mut(command.output, samples) {
+                *sample = (*sample * PASS_GAIN).clamp(-1.0, 1.0);
+            }
+        }
     } else if !command.output.is_null() {
         // SAFETY: the title's output buffer holds one block of the stream.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };

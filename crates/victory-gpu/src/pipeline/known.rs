@@ -61,7 +61,9 @@ fn book() -> Option<&'static Mutex<Book>> {
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
         let ends = [
-            walk_shaders(&dir, |_, hash, _, _| drop(shaders.insert(hash))),
+            walk_shaders(&dir, |_, hash, _, _| {
+                shaders.insert(hash);
+            }),
             walk_pipelines(&dir, |_, bytes| {
                 keys.extend(bytes.first_chunk::<16>().copied());
             }),
@@ -198,15 +200,68 @@ pub fn keys(dir: &Path) -> Vec<String> {
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
-/// translator with its settings, and the driver.
+/// translator with its settings, the driver, and the program that made them.
+/// The driver keeps its cache per program path, so pipelines `victory warm`
+/// made through victory.exe are not in the cache victory-diag.exe (or a copy in
+/// another folder) reads: without the path, a diagnostics prepare found every
+/// pipeline "made before", made none, and its start drew with thousands being
+/// made (2026-12-02).
 pub fn fingerprint() -> String {
     let mut h = blake3::Hasher::new();
     h.update(&crate::shader_cache::translation());
     if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
     }
+    if let Ok(exe) = std::env::current_exe() {
+        h.update(exe.to_string_lossy().to_lowercase().as_bytes());
+    }
     h.update(&super::samplers::order());
     h.finalize().to_hex()[..16].to_owned()
+}
+
+/// The parts AMD's driver keeps its shader cache in for one executable's
+/// file name: a process takes the first free part and keeps it; one more
+/// process of the same file name gets a cache of its own that no later run
+/// reads (measured upstream on an RX 9070 XT: a 21-process warm left 4.5 GB
+/// in such caches, and 20 of 117 slow pipelines were compiled again at run
+/// time, 0.2 to 3.9 s each). After ReVIctory 164990664 (zeex64),
+/// GPL-3.0-or-later.
+pub const DRIVER_CACHE_PARTS: usize = 10;
+
+/// The other running processes with this program's file name (the driver's
+/// cache parts are per file name).
+pub fn others_of_this_executable() -> usize {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    let Some(name) = std::env::current_exe()
+        .ok()
+        .and_then(|p| Some(p.file_name()?.to_string_lossy().to_lowercase()))
+    else {
+        return 0;
+    };
+    let me = std::process::id();
+    let mut n = 0;
+    // SAFETY: a snapshot of ours, walked with a sized entry and closed.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            if entry.th32ProcessID != me && String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase() == name {
+                n += 1;
+            }
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    n
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is
@@ -221,7 +276,9 @@ pub fn use_translations(dir: PathBuf) {
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
     let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
+    walk_shaders(dir, |stage, hash, at, len| {
+        places.insert(hash, (stage, at, len));
+    });
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();

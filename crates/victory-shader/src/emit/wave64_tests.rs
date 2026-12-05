@@ -618,7 +618,7 @@ fn on_the_card(shader: &HostShader, constants: [u32; 2]) -> Option<u32> {
 /// A 32-lane console wave. A register holds a lane mask on one path (the lanes below s0)
 /// and a number on the other, and is read as a number after the join, as the trace programs
 /// keep their lanes' masks and their node numbers on one stack
-/// (`deferred_tiled:CS_LaserLightShadowRaytracing`, s46 at 0x104, 0x75c and 0x188). The
+/// (a traced-shadow program of the tiled lighting, s46 at 0x104, 0x75c and 0x188). The
 /// mask arrives as the ballot of its lanes.
 #[test]
 fn a_lane_mask_joined_with_a_number_is_read_as_the_number_it_is() {
@@ -647,9 +647,177 @@ fn a_lane_mask_joined_with_a_number_is_read_as_the_number_it_is() {
     eprintln!("ran on the hardware device: the mask's bits, or the number");
 }
 
+/// A scalar OR sets lane 31's bit even when that lane skips the block.
+#[test]
+fn a_scalar_mask_read_as_data_keeps_bits_for_lanes_outside_the_branch() {
+    let native = native_of(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x7D88_0000, // v_cmp_gt_u32 vcc_lo, s0, v0
+            0xBE8D_3C6A, // s_and_saveexec_b32 s13, vcc_lo
+            0xBF88_0005, // s_cbranch_execz to the restore
+            0x8806_FF6A,
+            0x8000_0000, // s_or_b32 s6, vcc_lo, 0x80000000
+            0x7E04_0206, // v_mov_b32 v2, s6
+            0xE070_1000,
+            0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+            0xBEFE_030D, // s_mov_b32 exec_lo, s13
+        ],
+        false,
+        32,
+    );
+    let (shader, _) =
+        super::intersect_tests::build_compute_shader(&native).expect("translates the mask as data");
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
+    for below in [0u32, 1, 16, 31, 32] {
+        let mut user_data = vec![0; shader.user_data_dwords() as usize];
+        for u in &shader.user_data {
+            if (u.root, u.slot, u.dword) == (RootType::Constants, 0, 0) {
+                user_data[u.index as usize] = below;
+            }
+        }
+        let out = host
+            .dispatch(
+                &root,
+                &pso,
+                &Dispatch {
+                    roots: vec![(0, Root::Constants(user_data))],
+                    views: &[View::RawUav(32)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                },
+            )
+            .expect("dispatch");
+        let mask = ((1u64 << below) - 1) as u32 | 0x8000_0000;
+        let expected: Vec<u32> = (0..32)
+            .map(|lane| if lane < below { mask } else { 0 })
+            .collect();
+        assert_eq!(out[0], expected, "{below} lanes in the branch");
+    }
+    eprintln!(
+        "ran on the hardware device: the scalar mask retains bits for lanes outside the branch"
+    );
+}
+
+/// Runs `body`, which stores one dword per lane of a 32-lane group, for several values of
+/// the root constants s0..s2, and compares every lane with `expected`.
+fn scalar_join_cases(body: &[u32], what: &str, expected: impl Fn(u32, u32, u32) -> u32) {
+    let native = native_of(body, false, 32);
+    let (shader, _) =
+        super::intersect_tests::build_compute_shader(&native).expect("translates the joined mask");
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else { return };
+    let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
+    for below in [0u32, 1, 5, 16, 32] {
+        for (keep, number) in [(0u32, 0x1234_5678u32), (1, 0x1234_5678), (1, 0xFFFF_FFFF)] {
+            let mut user_data = vec![0; shader.user_data_dwords() as usize];
+            for u in &shader.user_data {
+                if (u.root, u.slot) == (RootType::Constants, 0) {
+                    user_data[u.index as usize] = [below, keep, number, 0]
+                        .get(u.dword as usize)
+                        .copied()
+                        .unwrap_or(0);
+                }
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(user_data))],
+                        views: &[View::RawUav(32)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .expect("dispatch");
+            assert_eq!(
+                out[0],
+                vec![expected(below, keep, number); 32],
+                "{what}: s0 {below}, s1 {keep}, s2 {number:#x}"
+            );
+        }
+    }
+    eprintln!("ran on the hardware device: {what}");
+}
+
+/// The bits of the lanes below `n`.
+fn lanes_below(n: u32) -> u32 {
+    ((1u64 << n.min(32)) - 1) as u32
+}
+
+/// A register that is a mask reaching outside EXEC on one path and a number on the other:
+/// the join is the mask's full dword, or the number.
+#[test]
+fn a_join_of_a_mask_set_outside_exec_and_a_number_keeps_both() {
+    scalar_join_cases(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x7D88_0000, // v_cmp_gt_u32 vcc_lo, s0, v0
+            0xBE8D_3C6A, // s_and_saveexec_b32 s13, vcc_lo
+            0x7D88_0088, // v_cmp_gt_u32 vcc_lo, 8, v0
+            0x8906_C16A, // s_xor_b32 s6, vcc_lo, -1
+            0xBEFE_030D, // s_mov_b32 exec_lo, s13
+            0xBF06_8001, // s_cmp_eq_u32 s1, 0
+            0xBF85_0001, // s_cbranch_scc1 past the number
+            0xBE86_0302, // s_mov_b32 s6, s2
+            0x7E04_0206, // v_mov_b32 v2, s6
+            0xE070_1000,
+            0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        ],
+        "the mask outside EXEC, or the number",
+        |below, keep, number| {
+            if keep == 0 {
+                !lanes_below(below.min(8))
+            } else {
+                number
+            }
+        },
+    );
+}
+
+/// A scalar AND of such a join, made where EXEC is narrowed: the dword the console's scalar
+/// unit makes of whichever the join brought.
+#[test]
+fn a_scalar_and_of_a_joined_mask_or_number_is_made_for_the_whole_dword() {
+    scalar_join_cases(
+        &[
+            0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+            0x7D88_0000, // v_cmp_gt_u32 vcc_lo, s0, v0
+            0xBE86_036A, // s_mov_b32 s6, vcc_lo
+            0xBF06_8001, // s_cmp_eq_u32 s1, 0
+            0xBF85_0001, // s_cbranch_scc1 past the number
+            0xBE86_0302, // s_mov_b32 s6, s2
+            0x7D88_0088, // v_cmp_gt_u32 vcc_lo, 8, v0
+            0xBE8D_3C6A, // s_and_saveexec_b32 s13, vcc_lo
+            0x8707_FF06,
+            0x00FF_00FF, // s_and_b32 s7, s6, 0x00ff00ff
+            0xBEFE_030D, // s_mov_b32 exec_lo, s13
+            0x7E04_0207, // v_mov_b32 v2, s7
+            0xE070_1000,
+            0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+        ],
+        "the AND of the joined dword",
+        |below, keep, number| {
+            let joined = if keep == 0 {
+                lanes_below(below)
+            } else {
+                number
+            };
+            joined & 0x00FF_00FF
+        },
+    );
+}
+
 /// A 32-lane console wave. `if (t < s0) { ... SCC = (s1 == 7) }` and a branch on SCC after
 /// the join: the skip brings the SCC of `s_and_saveexec` ("some lane is left") along
-/// (`rtdirectionalshadows:CS_RTShadowTrace32HQ_TiledFarOnly`, 0x360-0x39c). On the console
+/// (as a shadow-tracing program of a title does). On the console
 /// the skip is taken by the wave, so with some lane inside every lane sees the inner test.
 /// A lane that skipped on its own would see "some lane is left" instead: refused per lane,
 /// right with the branch taken wave-wide. Lane 31 stores what it saw.
@@ -1051,4 +1219,32 @@ fn a_lane_mask_kept_in_vgpr_lanes_comes_back_whole_in_both_halves() {
         assert_eq!(&out[0][..64], &want[..], "s0 = {s0}");
     }
     eprintln!("ran on the hardware device: the kept mask, both halves");
+}
+
+/// What takes the console's wave size, as `victory translate --list` names it for vertex and
+/// pixel programs (whose wave size the host's driver picks): a lane number here; nothing in a
+/// program that reads no other lane.
+#[test]
+fn the_report_names_what_takes_the_console_wave_size() {
+    let reasons = |body: &[u32], wave64: bool| {
+        let native = native_of(body, wave64, 64);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        super::lane_width_reasons(&p, &st)
+    };
+    let lanes = [
+        0xD765_0001,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v1, -1, 0
+        0xE070_0000,
+        0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+    ];
+    let why = reasons(&lanes, false);
+    assert!(why.contains(&"v_mbcnt"), "{why:?}");
+    let plain = [
+        0x7E04_0200, // v_mov_b32 v2, s0
+        0xE070_0000,
+        0x8002_0200, // buffer_store_dword v2, off, s[8:11], 0
+    ];
+    assert!(reasons(&plain, false).is_empty());
+    assert!(reasons(&plain, true).is_empty());
 }
