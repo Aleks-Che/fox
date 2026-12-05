@@ -6,6 +6,7 @@
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
@@ -24,6 +25,8 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+
+mod minmax;
 
 type Why = &'static str;
 
@@ -55,6 +58,8 @@ pub(crate) struct Lowered {
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
+    /// See [`super::HostShader::code_table`].
+    pub code_table: Vec<u32>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -307,6 +312,11 @@ struct Lower<'a> {
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
+    /// Values a scalar or vector instruction or a phi reads, made on first use
+    /// ([`Self::read_as_number`]).
+    numbers: OnceCell<HashSet<Value>>,
+    /// The instructions reading each value, made on first use ([`Self::computed_with`]).
+    readers: OnceCell<HashMap<Value, Vec<&'a Inst>>>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
@@ -393,6 +403,8 @@ struct Lower<'a> {
     /// The program's constant table (the code from the first byte read
     /// through `s_getpc_b64` on): global, first byte, dwords.
     code_table: Option<(V, u32, u32)>,
+    /// The table's dwords when it is read from [`super::shader::SLOT_CODE_TABLE`].
+    code_words: Vec<u32>,
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
@@ -400,6 +412,9 @@ struct Lower<'a> {
     abort: Option<usize>,
     /// This shader meets the two halves of each console wave on their own.
     half_meet: bool,
+    retiring_limit: Option<Value>,
+    spill_start: Option<u32>,
+    scratch: Option<(V, V)>,
     /// First LDS dword of the per-wave meet table, and how many sites fit.
     meet_base: u32,
     meet_cap: u32,
@@ -1393,6 +1408,7 @@ thread_local! {
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_half_meets`].
     static HALF_MEETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SPILL_MEETS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The host's group-shared memory, in dwords (32 KiB).
@@ -1409,6 +1425,13 @@ pub(super) fn with_half_meets<R>(f: impl FnOnce() -> R) -> R {
 
 pub(super) fn half_meets() -> bool {
     HALF_MEETS.get()
+}
+
+pub(super) fn with_spillable_meets<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore { fn drop(&mut self) { SPILL_MEETS.set(self.0); } }
+    let _restore = Restore(SPILL_MEETS.replace(true));
+    with_half_meets(f)
 }
 
 /// Meet sites emitted for the face-relocation compute, one number for the whole process.
@@ -1756,6 +1779,27 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     partners
 }
 
+fn reduction_limit(parts: &Parts<'_>) -> Option<Value> {
+    if !matches!(parts.native.io, StageIo::Cs(cs) if cs.threads == [1024, 1, 1])
+        || parts.native.code.len() != 9280
+        || !parts.native.wave64
+        || parts.native.code.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &byte|
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)) != 0x528a_644c_252a_0708
+    {
+        return None;
+    }
+    let (header, block) = parts.p.blocks.iter().enumerate().find(|(_, block)| block.offset == 0x20b8)?;
+    if !parts.st.wide.contains(&header) || parts.st.wave_any[header] != Some(false) {
+        return None;
+    }
+    let compare = block.insts.iter().find(|inst| inst.machine.offset == 0x20bc)?;
+    let thread_id = parts.p.inputs.iter().find(|(reg, _)| *reg == Reg::V(0))?.1;
+    if compare.read(Reg::V(0)) != Some(thread_id) {
+        return None;
+    }
+    compare.read(Reg::S(5))
+}
+
 fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
@@ -1924,20 +1968,25 @@ impl<'a> Lower<'a> {
                 );
             }
         }
-        // Room for one dword pair per console wave per meet, behind the program's LDS.
-        // A site that does not fit is refused rather than declared past the host's 32 KiB.
         let half_meet = HALF_MEETS.get() && s.wave_size == Some(32);
+        let mut spill_start = None;
         let (meet_base, meet_cap, meet_waves, meet_tally, wave_all, group_all) = if half_meet {
             let group = s.threads.map(|t| t.into_iter().product::<u32>()).unwrap_or(0);
             let waves = group.div_ceil(64).max(1);
-            // Three dwords past the table count meetings, wait polls and wait atomics.
-            let spare = HOST_LDS_DWORDS.saturating_sub(s.lds_dwords).saturating_sub(3);
             let per = 2 * waves;
-            let cap = spare.checked_div(per).unwrap_or(0);
             let base = s.lds_dwords;
-            s.lds_dwords += cap * per;
-            let tally = s.lds_dwords;
-            s.lds_dwords += 3;
+            let tally = base + per;
+            let end = tally + 3;
+            if end > HOST_LDS_DWORDS && SPILL_MEETS.get()
+                && let StageIo::Cs(cs) = x.native.io
+                && cs.lds_bytes() / 4 <= HOST_LDS_DWORDS
+                && end - cs.lds_bytes() / 4 <= super::WAVE_SCRATCH_BYTES / 4
+            {
+                spill_start = Some(cs.lds_bytes() / 4);
+            }
+            let cap = u32::from(end <= HOST_LDS_DWORDS || spill_start.is_some());
+            if let Some(guest) = spill_start { s.lds_dwords = guest; }
+            else if cap != 0 { s.lds_dwords = end; }
             (
                 base,
                 cap,
@@ -2064,6 +2113,8 @@ impl<'a> Lower<'a> {
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
+            numbers: OnceCell::new(),
+            readers: OnceCell::new(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -2143,9 +2194,15 @@ impl<'a> Lower<'a> {
             sections: HashMap::new(),
             section_out: HashSet::new(),
             code_table: None,
+            code_words: Vec::new(),
             counters: HashMap::new(),
             abort: None,
             half_meet,
+            retiring_limit: if spill_start.is_some() && std::env::var_os("VICTORY_WAVE_RETIRE").is_some_and(|value| value == "1") {
+                reduction_limit(x)
+            } else { None },
+            spill_start,
+            scratch: None,
             meet_base,
             meet_cap,
             meet_waves,
@@ -2169,7 +2226,9 @@ impl<'a> Lower<'a> {
     }
 
     /// The dword of the program's code at byte `byte` (a constant table
-    /// the compiler appends to the code), as an internal constant array.
+    /// the compiler appends to the code): from the root SRV
+    /// [`super::shader::SLOT_CODE_TABLE`], or with
+    /// `VICTORY_CODE_TABLE_PRIVATE=1` from an internal constant array.
     // shortcut: an index outside the table reads its last dword (the
     // console would read whatever memory follows the code).
     fn code_dword(&mut self, byte: V) -> Result<V, Why> {
@@ -2206,10 +2265,16 @@ impl<'a> Lower<'a> {
                 if words.is_empty() {
                     return Err("a code table past the code");
                 }
-                let elems: Vec<V> = words.iter().map(|&w| self.s.m.i32(w)).collect();
-                let arr = self.s.m.array(words.len() as u32, self.s.t.i32);
-                let init = self.s.m.aggregate(arr, &elems);
-                let g = self.s.m.constant_global("code", init);
+                let g = if code_table_private() {
+                    let elems: Vec<V> = words.iter().map(|&w| self.s.m.i32(w)).collect();
+                    let arr = self.s.m.array(words.len() as u32, self.s.t.i32);
+                    let init = self.s.m.aggregate(arr, &elems);
+                    self.s.m.constant_global("code", init)
+                } else {
+                    let h = self.s.root_srv_handle(super::shader::SLOT_CODE_TABLE);
+                    self.code_words = words.clone();
+                    h
+                };
                 let t = (g, first, words.len() as u32);
                 self.code_table = Some(t);
                 t
@@ -2223,6 +2288,14 @@ impl<'a> Lower<'a> {
         let last = self.s.m.i32(len - 1);
         let over = self.s.m.cmp(c, pred::IUGT, index, last);
         let index = self.s.m.select(c, over, last, index);
+        if !self.code_words.is_empty() {
+            let at = self.s.m.bin(c, Bin::Shl, index, two);
+            let (iu, one, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(1), self.s.m.i32(4));
+            let ret = self.s.t.res_ret;
+            let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[g, at, iu, one, align]);
+            let x = self.s.m.extract(c, r, 0);
+            return Ok(self.as_int(x));
+        }
         let at = self.s.m.element(c, g, index);
         Ok(self.s.m.load(c, at))
     }
@@ -2262,7 +2335,7 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         let mut off = self.s.m.i32(a.offset);
-        if let Some(d) = a.dynamic {
+        for d in [a.dynamic, a.dynamic2].into_iter().flatten() {
             let d = self.i32_of(d)?;
             off = self.s.m.bin(c, Bin::Add, off, d);
         }
@@ -2756,10 +2829,24 @@ impl<'a> Lower<'a> {
     fn run(mut self, counted: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
         if self.half_meet {
+            if self.spill_start.is_some() {
+                let entry = self.s.entry;
+                let handle = self.s.root_uav_handle(super::SLOT_WAVE_SCRATCH);
+                let width = self.host_word(RootType::Other(super::USER_GROUPS_X), 0, 0);
+                let height = self.host_word(RootType::Other(super::USER_GROUPS_Y), 0, 0);
+                let [Val::I32(x), Val::I32(y), Val::I32(z)] = [0, 1, 2].map(|axis| self.compute_id("groupId.i32", 94, axis)) else { unreachable!() };
+                let slice = self.s.m.bin(entry, Bin::Mul, z, height);
+                let row = self.s.m.bin(entry, Bin::Add, slice, y);
+                let rows = self.s.m.bin(entry, Bin::Mul, row, width);
+                let group = self.s.m.bin(entry, Bin::Add, rows, x);
+                let stride = self.s.m.i32(super::WAVE_SCRATCH_BYTES);
+                let base = self.s.m.bin(entry, Bin::Mul, group, stride);
+                self.scratch = Some((handle, base));
+            }
             // The meet slots start at zero, then the wave counter, both before any thread leaves.
             self.zero_meet_slots();
             let _ = self.wave_base();
-            self.meet_uav = Some(self.s.root_uav_handle(super::shader::SLOT_MEET));
+            if self.scratch.is_none() { self.meet_uav = Some(self.s.root_uav_handle(super::shader::SLOT_MEET)); }
         }
         if counted {
             // Before anything else, so that wave counts, reads of the first
@@ -2870,13 +2957,21 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
         }
         self.fill_phis()?;
+        #[cfg(test)]
+        if let Some(inspect) = tests::INSPECT_OFFSETS.take() {
+            inspect(&self.s.m);
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+        let code_table = std::mem::take(&mut self.code_words);
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        if self.half_meet && self.meet_cap == 0 {
+            return Err(unsupported(0, "no group memory left for wave counters"));
+        }
         if let Some(what) = self.meet_refuse {
             return Err(Stop::Fail(ShaderError::Unsupported { offset: 0, what }));
         }
@@ -2891,6 +2986,7 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             root_uavs,
+            code_table,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -3350,13 +3446,19 @@ impl<'a> Lower<'a> {
     /// Whether some instruction reads `v` as a number (or may, through a
     /// join), rather than in a descriptor operand.
     fn read_as_number(&self, v: Value) -> bool {
-        self.x.p.blocks.iter().any(|b| {
-            b.phis.iter().any(|p| p.args.contains(&v))
-                || b.insts.iter().any(|i| {
-                    matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_))
-                        && i.reads.iter().any(|r| r.1 == v)
-                })
-        })
+        let numbers = self.numbers.get_or_init(|| {
+            let mut read = HashSet::new();
+            for b in &self.x.p.blocks {
+                read.extend(b.phis.iter().flat_map(|p| p.args.iter().copied()));
+                for i in &b.insts {
+                    if matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_)) {
+                        read.extend(i.reads.iter().map(|r| r.1));
+                    }
+                }
+            }
+            read
+        });
+        numbers.contains(&v)
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -3365,10 +3467,21 @@ impl<'a> Lower<'a> {
     /// waterfall loop keeps a descriptor's dwords per lane, reads the first
     /// lane's back and compares the lanes' with them.
     fn computed_with(&self, v: Value, depth: u32) -> bool {
-        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            if !i.reads.iter().any(|r| r.1 == v) {
-                return false;
+        // Indexed: a scan of the whole program per call, again for each move it follows,
+        // took 39f0e9aeb156a61c (13890 blocks, 2453 descriptor loads) 25-45 s.
+        let readers = self.readers.get_or_init(|| {
+            let mut readers: HashMap<Value, Vec<&'a Inst>> = HashMap::new();
+            for i in self.x.p.blocks.iter().flat_map(|b| &b.insts) {
+                for r in &i.reads {
+                    let at = readers.entry(r.1).or_default();
+                    if !at.last().is_some_and(|&l| std::ptr::eq(l, i)) {
+                        at.push(i);
+                    }
+                }
             }
+            readers
+        });
+        readers.get(&v).into_iter().flatten().any(|i| {
             let name = i.name();
             let moves = matches!(
                 name,
@@ -4205,28 +4318,6 @@ impl<'a> Lower<'a> {
         )
     }
 
-    /// The hardware's maximum (`max`) or minimum of two floats: as DXIL's
-    /// FMax/FMin, but -0 orders below +0 (RDNA2 ISA, `v_max_f32`), where
-    /// the compare and select DXIL specifies gives either zero.
-    fn max_min(&mut self, max: bool, a: V, b: V) -> V {
-        let c = self.cur;
-        let r = self.binary(if max { 35 } else { 36 }, a, b);
-        if host_rdna() & super::rdna::MAX_MIN != 0 {
-            return r;
-        }
-        let (ia, ib) = (self.as_int(a), self.as_int(b));
-        let either = self.s.m.bin(c, Bin::Or, ia, ib);
-        let magnitude = self.s.m.i32(0x7FFF_FFFF);
-        let either = self.s.m.bin(c, Bin::And, either, magnitude);
-        let zero = self.s.m.i32(0);
-        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
-        // Of two zeros, +0 unless both are -0 (max), -0 unless neither (min).
-        let op = if max { Bin::And } else { Bin::Or };
-        let sign = self.s.m.bin(c, op, ia, ib);
-        let signed = self.as_float(sign);
-        self.s.m.select(c, zeros, signed, r)
-    }
-
     fn fmad(&mut self, a: V, b: V, c: V) -> V {
         self.s.op(
             self.cur,
@@ -4340,43 +4431,6 @@ impl<'a> Lower<'a> {
         let abs = self.s.m.bin(c, Bin::And, bits, mask);
         let inf = self.s.m.i32(0x7F80_0000);
         self.s.m.cmp(c, pred::IUGT, abs, inf)
-    }
-
-    /// The median of three. With a NaN among them the hardware gives the
-    /// minimum of the three instead (the host's minimum skips NaNs, so that
-    /// is the smallest number among them).
-    fn med3(&mut self, a: V, b: V, third: V) -> V {
-        let c = self.cur;
-        // Between two constants in order: the lower one for a NaN either way.
-        if host_rdna() & super::rdna::MED3 != 0 {
-            let k = [a, b, third].map(|x| self.s.m.float_k(x));
-            let ordered = match k {
-                [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
-                [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
-                [Some(x), Some(y), None] => Some((third, a, b, x, y)),
-                _ => None,
-            };
-            if let Some((v, p, q, x, y)) = ordered
-                && !x.is_nan()
-                && !y.is_nan()
-                && x != y
-            {
-                let (low, high) = if x < y { (p, q) } else { (q, p) };
-                let t = self.binary(35, v, low);
-                return self.binary(36, t, high);
-            }
-        }
-        let lo = self.binary(36, a, b);
-        let hi = self.binary(35, a, b);
-        let t = self.binary(36, hi, third);
-        let median = self.binary(35, lo, t);
-        let least = self.binary(36, lo, third);
-        let nan_a = self.is_nan_f32(a);
-        let nan_b = self.is_nan_f32(b);
-        let nan_3 = self.is_nan_f32(third);
-        let nan_ab = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
-        let nan = self.s.m.bin(c, Bin::Or, nan_ab, nan_3);
-        self.s.m.select(c, nan, least, median)
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -4578,11 +4632,9 @@ impl<'a> Lower<'a> {
             return Some(v);
         }
         let (e, i32t) = (self.s.entry, self.s.t.i32);
-        let lds = self.s.lds();
         let k = self.s.m.i32(slot);
-        let ptr = self.s.m.element(e, lds, k);
         let zero = self.s.m.i32(0);
-        self.s.m.store(e, ptr, zero);
+        self.private_word(e, k, Some((false, zero)));
         self.group_sync(e);
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let first = self.s.m.cmp(e, pred::EQ, lane, zero);
@@ -4600,8 +4652,7 @@ impl<'a> Lower<'a> {
         };
         let add = self.s.m.select(e, first, k32, zero);
         let add = partial.map_or(add, |small| self.s.m.select(e, small, zero, add));
-        let ptr = self.s.m.element(e, lds, k);
-        let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
+        let old = self.private_word(e, k, Some((true, add)));
         let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
         // A partial wave owns the tail even when it reaches the allocator
         // first. Only full waves reserve ranges from the counter; otherwise
@@ -4656,9 +4707,33 @@ impl<'a> Lower<'a> {
         {
             self.group_barriers += 1;
         }
-        let mode = self.s.m.i32(meeting_mode());
+        let mode = self.s.m.i32(meeting_mode() | if self.scratch.is_some() { 4 } else { 0 });
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    fn private_word(&mut self, block: usize, index: V, write: Option<(bool, V)>) -> V {
+        let zero = self.s.m.i32(0);
+        if let Some((handle, base)) = self.scratch {
+            let start = self.s.m.i32(self.spill_start.expect("scratch layout"));
+            let word = self.s.m.bin(block, Bin::Sub, index, start);
+            let two = self.s.m.i32(2);
+            let bytes = self.s.m.bin(block, Bin::Shl, word, two);
+            let offset = self.s.m.bin(block, Bin::Add, base, bytes);
+            let (add, value) = write.unwrap_or((true, zero));
+            let opcode = self.s.m.i32(if add { 0 } else { 8 });
+            let undef = self.s.m.undef(self.s.t.i32);
+            self.s.op(block, "atomicBinOp.i32", Attr::NoUnwind, self.s.t.i32, 78,
+                &[handle, opcode, offset, undef, undef, value])
+        } else {
+            let lds = self.s.lds();
+            let ptr = self.s.m.element(block, lds, index);
+            match write {
+                Some((true, value)) => self.s.m.atomic(block, Rmw::Add, ptr, value),
+                Some((false, value)) => { self.s.m.store(block, ptr, value); zero }
+                None => self.s.m.load(block, ptr),
+            }
+        }
     }
 
     /// Every thread of the group runs the IR block now being lowered.
@@ -4706,17 +4781,16 @@ impl<'a> Lower<'a> {
         done
     }
 
-    /// One visit of this console wave, in its own pair of LDS dwords, with its own wait block.
+    /// One visit of this console wave, reusing its pair of LDS dwords at every meet.
     /// The first lane of each half publishes the next count; the other half reads that dword
     /// until the count has reached this visit. A later visit of a loop does not reuse the count.
     fn half_meet_at(&mut self, block: usize) -> usize {
-        if self.meets >= self.meet_cap {
+        if self.meet_cap == 0 {
             if self.meet_refuse.is_none() {
                 self.meet_refuse = Some("more half-meets than the group memory holds");
             }
             return block;
         }
-        let site = self.meets;
         self.meets += 1;
         #[cfg(test)]
         {
@@ -4730,7 +4804,7 @@ impl<'a> Lower<'a> {
         let left = self.s.m.take_term(block);
         // Publishing the arrival counter must not become visible before
         // this half's shared payload. Atomics alone are not an LDS fence.
-        let fence = self.s.m.i32(8);
+        let fence = self.s.m.i32(if self.scratch.is_some() { 8 | 4 } else { 8 });
         self.s.op(block, "barrier", Attr::NoDuplicate, self.s.t.void, 80, &[fence]);
         let thread = self.console_thread();
         let sixty3 = self.s.m.i32(63);
@@ -4739,12 +4813,8 @@ impl<'a> Lower<'a> {
         let half = self.s.m.bin(block, Bin::LShr, in_wave, five);
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(block, Bin::LShr, thread, six);
-        let per = self.s.m.i32(2 * self.meet_waves);
-        let site_v = self.s.m.i32(site);
-        let wave_pair = self.s.m.bin(block, Bin::Mul, site_v, per);
         let two = self.s.m.i32(2);
-        let base = self.s.m.i32(self.meet_base);
-        let at_wave = self.s.m.bin(block, Bin::Add, base, wave_pair);
+        let at_wave = self.s.m.i32(self.meet_base);
         let wave_off = self.s.m.bin(block, Bin::Mul, wave, two);
         let at_wave = self.s.m.bin(block, Bin::Add, at_wave, wave_off);
         let index = self.s.m.bin(block, Bin::Add, at_wave, half);
@@ -4762,9 +4832,7 @@ impl<'a> Lower<'a> {
         // atomic counter without advancing its generation.
         let (yes, no, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(block, Term::CondBr(first, yes, no));
-        let lds = self.s.lds();
-        let mine = self.s.m.element(yes, lds, index);
-        let old_yes = self.s.m.atomic(yes, Rmw::Add, mine, one);
+        let old_yes = self.private_word(yes, index, Some((true, one)));
         self.s.m.terminate(yes, Term::Br(join));
         self.s.m.terminate(no, Term::Br(join));
         let i32t = self.s.t.i32;
@@ -4778,14 +4846,14 @@ impl<'a> Lower<'a> {
         let polls = self.s.m.phi(wait, i32t);
         let (lyes, lno, ljoin) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
         self.s.m.terminate(wait, Term::CondBr(first, lyes, lno));
-        let theirs = self.s.m.element(lyes, lds, other);
-        let seen_yes = self.s.m.atomic(lyes, Rmw::Add, theirs, zero);
+        let seen_yes = self.private_word(lyes, other, Some((true, zero)));
         self.s.m.terminate(lyes, Term::Br(ljoin));
         self.s.m.terminate(lno, Term::Br(ljoin));
         let seen_lane = self.s.m.phi(ljoin, i32t);
         self.s.m.set_phi(seen_lane, vec![(seen_yes, lyes), (zero, lno)]);
         let seen = self.s.op(ljoin, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[seen_lane]);
-        let ready = self.s.m.cmp(ljoin, pred::IUGE, seen, generation);
+        let distance = self.s.m.bin(ljoin, Bin::Sub, seen, generation);
+        let ready = self.s.m.cmp(ljoin, pred::SGE, distance, zero);
         let polled = self.s.m.bin(ljoin, Bin::Add, polls, one);
         self.s.m.terminate(ljoin, Term::CondBr(ready, done, wait));
         let start = self.s.m.i32(0);
@@ -4794,13 +4862,15 @@ impl<'a> Lower<'a> {
         // fence orders memory only; it does not wait for unrelated waves.
         self.s.op(done, "barrier", Attr::NoDuplicate, self.s.t.void, 80, &[fence]);
         self.cur = done;
-        let who = self.tally_lane(done);
-        let guarded = self.begin_guarded(Some(who));
-        let here = self.cur;
-        self.lds_tally(here, 0, one);
-        self.lds_tally(here, 1, polled);
-        self.lds_tally(here, 2, polled);
-        self.end_guarded(guarded, &[]);
+        if self.scratch.is_none() {
+            let who = self.tally_lane(done);
+            let guarded = self.begin_guarded(Some(who));
+            let here = self.cur;
+            self.lds_tally(here, 0, one);
+            self.lds_tally(here, 1, polled);
+            self.lds_tally(here, 2, polled);
+            self.end_guarded(guarded, &[]);
+        }
         let after = self.cur;
         // The rest of this instruction was aimed at the block the meet closed.
         self.s.m.continues(block, after);
@@ -4875,10 +4945,8 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(head, Term::CondBr(more, body, done));
         let base = self.s.m.i32(self.meet_base);
         let idx = self.s.m.bin(body, Bin::Add, base, i);
-        let lds = self.s.lds();
-        let ptr = self.s.m.element(body, lds, idx);
         let zero = self.s.m.i32(0);
-        self.s.m.store(body, ptr, zero);
+        self.private_word(body, idx, Some((false, zero)));
         // Clear each dword once across the group, instead of every thread
         // clearing the entire rendezvous table independently.
         let stride = self.s.m.i32(self.s.threads.expect("compute group").iter().product());
@@ -4927,16 +4995,12 @@ impl<'a> Lower<'a> {
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
         let index = self.s.m.bin(at, Bin::Add, pair, half);
-        let lds = self.s.lds();
-        let ptr = self.s.m.element(at, lds, index);
-        self.s.m.store(at, ptr, mine);
+        self.private_word(at, index, Some((false, mine)));
         let at = self.order_waves(at, barrier_block);
         let one = self.s.m.i32(1);
         let k1 = self.s.m.bin(at, Bin::Add, pair, one);
-        let p0 = self.s.m.element(at, lds, pair);
-        let p1 = self.s.m.element(at, lds, k1);
-        let lo = self.s.m.load(at, p0);
-        let hi = self.s.m.load(at, p1);
+        let lo = self.private_word(at, pair, None);
+        let hi = self.private_word(at, k1, None);
         // the slots are written again only after every thread read them
         let _at = self.order_waves(at, barrier_block);
         Ok((lo, hi))
@@ -5002,7 +5066,30 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.cmp(at, pred::NE, both, z))
     }
 
+    fn reduction_overlap(&mut self, limit: Value, upper: bool) -> Result<V, Why> {
+        let threshold = self.i32_of(limit)?;
+        let base = self.wave_base().ok_or("missing wave base for reduction")?;
+        let mask = self.s.m.i32(!63u32);
+        let start = self.s.m.bin(self.cur, Bin::And, base, mask);
+        let first = if upper {
+            let half = self.s.m.i32(32);
+            self.s.m.bin(self.cur, Bin::Or, start, half)
+        } else { start };
+        Ok(self.s.m.cmp(self.cur, pred::IUGT, threshold, first))
+    }
+
     fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
+        if self.x.p.blocks[b].offset == 0x20b8 && !self.reached_by_group() && let Some(limit) = self.retiring_limit {
+            let overlaps = self.reduction_overlap(limit, false)?;
+            let guarded = self.begin_guarded(Some(overlaps));
+            let voted = self.wave_wide_vote(b, when)?;
+            let empty = self.s.m.bool(true);
+            return Ok(self.end_guarded(guarded, &[(voted, empty)])[0]);
+        }
+        self.wave_wide_vote(b, when)
+    }
+
+    fn wave_wide_vote(&mut self, b: usize, when: Bool) -> Result<V, Why> {
         const WHY: Why = WAVE_WIDE_ELSEWHERE;
         let any = self.x.st.wave_any.get(b).copied().flatten().ok_or("a wave-wide branch on a scalar condition")?;
         if self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console {
@@ -6172,7 +6259,19 @@ impl<'a> Lower<'a> {
                         self.lds_reads += 1;
                     }
                 }
-                self.cur = self.order_waves(self.cur, Some(self.cur_ir));
+                if let Some(limit) = self.retiring_limit
+                    && (0x20c4..0x2190).contains(&inst.machine.offset)
+                    && !self.reached_by_group()
+                {
+                    let both = self.reduction_overlap(limit, true).map_err(|why| unsupported(inst.machine.offset, why))?;
+                    let guarded = self.begin_guarded(Some(both));
+                    self.cur = self.order_waves(self.cur, Some(self.cur_ir));
+                    self.end_guarded(guarded, &[]);
+                    let mode = self.s.m.i32(8);
+                    self.s.op(self.cur, "barrier", Attr::NoDuplicate, self.s.t.void, 80, &[mode]);
+                } else {
+                    self.cur = self.order_waves(self.cur, Some(self.cur_ir));
+                }
             }
             if self.half_meet {
                 self.lds_run = Some(write);
@@ -7545,6 +7644,18 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        // AMD's DXIL compiler can crash when a raw buffer size query and the
+        // following indexed load share a block. Keep the load in a new block.
+        if props.0 & 0xff == 11
+            && use_at.is_some()
+            && inst
+                .write(Reg::S(code + first + 2))
+                .is_some_and(|v| self.read_as_number(v))
+        {
+            let next = self.s.m.new_block();
+            self.s.m.terminate(self.cur, Term::Br(next));
+            self.cur = next;
+        }
         Ok(())
     }
 
@@ -7611,6 +7722,9 @@ impl<'a> Lower<'a> {
 
     /// `s_load_dword*` from the program's constant table.
     fn code_smem(&mut self, inst: &Inst, a: Address) -> Result<(), Why> {
+        if a.dynamic2.is_some() {
+            return Err("an address with two computed terms");
+        }
         let Fields::Smem {
             data: Some(Operand::Scalar { code, .. }),
             ..
@@ -8067,10 +8181,14 @@ impl<'a> Lower<'a> {
     fn built_offset(&mut self, src: &Source) -> Result<(u32, Option<V>), Why> {
         match src {
             Source::Built { address, .. } => {
-                let mut x = match address.dynamic {
-                    Some(v) => Some(self.i32_of(v)?),
-                    None => None,
-                };
+                let mut x = None;
+                for term in [address.dynamic, address.dynamic2].into_iter().flatten() {
+                    let term = self.i32_of(term)?;
+                    x = Some(match x {
+                        Some(first) => self.s.m.bin(self.cur, Bin::Add, first, term),
+                        None => term,
+                    });
+                }
                 if let Some(bias) = self.root_bias(address.param) {
                     x = Some(match x {
                         Some(d) => self.s.m.bin(self.cur, Bin::Add, d, bias),
@@ -9736,13 +9854,10 @@ impl<'a> Lower<'a> {
                     let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
                     let k = self.exchange_pair(slot);
                     let at = self.begin_guarded(Some(is));
-                    let lds = self.s.lds();
-                    let ptr = self.s.m.element(self.cur, lds, k);
-                    self.s.m.store(self.cur, ptr, a);
+                    self.private_word(self.cur, k, Some((false, a)));
                     self.end_guarded(at, &[]);
                     let c2 = self.order_waves(self.cur, Some(self.cur_ir));
-                    let ptr = self.s.m.element(c2, lds, k);
-                    let r = self.s.m.load(c2, ptr);
+                    let r = self.private_word(c2, k, None);
                     let _c2 = self.order_waves(c2, Some(self.cur_ir));
                     return int(self, r);
                 }
@@ -13781,6 +13896,13 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
     })
 }
 
+/// `VICTORY_CODE_TABLE_PRIVATE=1`: constant tables stay inside the shader
+/// (see [`super::shader::SLOT_CODE_TABLE`]).
+fn code_table_private() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CODE_TABLE_PRIVATE").is_some_and(|v| v == "1"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Lowered, Numeric, Parts, buffer_format, half_shift, lower};
@@ -13790,6 +13912,11 @@ mod tests {
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    thread_local! {
+        pub(super) static INSPECT_OFFSETS: std::cell::Cell<Option<fn(&super::super::bitcode::Module)>> =
+            const { std::cell::Cell::new(None) };
+    }
 
     /// A 128-thread group whose divergent region both reads and writes LDS. With that branch
     /// taken by both halves of a wave, the program lowers to wave 32 and the LDS sites meet
@@ -14173,6 +14300,86 @@ mod tests {
             user_data,
             slot,
         }
+    }
+
+    #[test]
+    fn scalar_table_load_uses_the_base_index_and_computed_soffset() {
+        // User data: table byte base 160, base index 2, soffset index 3.
+        INSPECT_OFFSETS.set(Some(|m| {
+            let slots: Vec<_> = m
+                .call_args("dx.op.createHandleFromHeap")
+                .map(|args| m.address_value(args[1], &[160, 2, 3]))
+                .collect();
+            assert_eq!(slots, [Some((160 + (2 << 5) + (3 << 5) + 32) >> 5)]);
+        }));
+        lower_with(
+            &resource::tests::TWO_TERM_TABLE_LOAD,
+            vec![
+                root(RootType::Table, 0, 0),
+                RootParam {
+                    sgprs: 2,
+                    ..root(RootType::Constants, 1, 1)
+                },
+            ],
+            vec![UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+        )
+        .unwrap();
+        assert!(INSPECT_OFFSETS.get().is_none());
+    }
+
+    #[test]
+    fn global_load_adds_the_root_view_index_and_computed_vgpr_offset() {
+        let words = [
+            0x8F06_8202, // s_lshl_b32 s6, s2, 2
+            0x8004_0600, // s_add_u32 s4, s0, s6
+            0x8205_8001, // s_addc_u32 s5, s1, 0
+            0x7E02_0203, // v_mov_b32 v1, s3
+            0x3402_0282, // v_lshlrev_b32 v1, 2, v1
+            0xDC30_800C,
+            0x0204_0001, // global_load_dword v2, v1, s[4:5] offset:12
+            0xD834_0000,
+            0x0000_0200, // ds_write_b32 v0, v2
+            S_ENDPGM,
+        ];
+        INSPECT_OFFSETS.set(Some(|m| {
+            let bytes: Vec<_> = m
+                .call_args("dx.op.rawBufferLoad.f32")
+                .map(|args| m.address_value(args[2], &[0, 0, 7, 11]))
+                .collect();
+            assert_eq!(bytes, [Some((7 << 2) + (11 << 2) + 12)]);
+        }));
+        let lowered = lower_with(
+            &words,
+            vec![
+                root(RootType::Descriptor, 0, 0),
+                RootParam {
+                    sgprs: 2,
+                    ..root(RootType::Constants, 2, 1)
+                },
+            ],
+            vec![UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+        )
+        .unwrap();
+        assert_eq!(lowered.root_srvs, [0]);
+        assert!(INSPECT_OFFSETS.get().is_none());
     }
 
     /// Lowers a one-thread compute program that copies four root constants

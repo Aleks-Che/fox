@@ -116,18 +116,23 @@ fn idle_without_rays(container: &[u8]) -> bool {
     !victory_shader::emit::rays() && container.windows(NAME.len()).any(|w| w == NAME)
 }
 
-/// Whether `VICTORY_HAIR`'s value asks for the hair strands' programs to run:
-/// any value but an empty one, `0`, `off`, `false` or `no` (issue #59: only
+/// Whether `VICTORY_HAIR`'s value lets the hair strands' programs run: unset,
+/// or any value but an empty one, `0`, `off`, `false` or `no` (issue #59: only
 /// whether the variable was set was asked, so `VICTORY_HAIR=0` ran them).
+/// On by default since they all translate (the whole title at 32 lanes) and
+/// runs with them drew hair, skies and textures right on RTX 5090, RTX 5070,
+/// RTX 3050 Laptop and RX 7900 XTX (#3, #59, #171), and on an RTX 5060 under
+/// Proton a frame took 101 ms with them, 119 without. Without them the sky
+/// and the textures looked washed out on the RX 7900 XTX (#171).
 fn hair_asked(value: Option<&std::ffi::OsStr>) -> bool {
-    value.is_some_and(|v| {
+    value.is_none_or(|v| {
         let v = v.to_string_lossy();
         !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no")
     })
 }
 
 /// Whether a container's program is one of those that animate and draw hair
-/// strands, by its name. `VICTORY_HAIR=1` has them run ([`hair_asked`]).
+/// strands, by its name. `VICTORY_HAIR=0` leaves them out ([`hair_asked`]).
 /// shortcut: left out, as some of them do not translate (an address from a
 /// phi) and the others draw lines all over the screen without them.
 #[cfg(windows)]
@@ -866,6 +871,8 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) mod samplers;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
@@ -916,9 +923,9 @@ pub(crate) fn container_names(container: &[u8]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn hair_runs_only_when_asked_for_with_a_value_that_says_so() {
+    fn hair_runs_unless_a_value_says_not() {
         use std::ffi::OsStr;
-        assert!(!super::hair_asked(None));
+        assert!(super::hair_asked(None));
         for off in ["", "0", " 0 ", "off", "OFF", "false", "no"] {
             assert!(!super::hair_asked(Some(OsStr::new(off))), "{off:?}");
         }

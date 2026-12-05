@@ -82,8 +82,11 @@
 
 mod bitcode;
 mod container;
+mod cost;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
+#[cfg(all(test, windows))]
+mod dims_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
 #[cfg(all(test, windows))]
@@ -122,10 +125,11 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use shader::{SLOT_WAVE_SCRATCH, USER_GROUPS_X, USER_GROUPS_Y, WAVE_SCRATCH_BYTES};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS,
-    SLOT_MEET, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES,
+    SLOT_MEET, SLOT_CODE_TABLE, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES,
     SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
     USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS,
     USER_VIEW_BIAS, constants_raw, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
@@ -375,6 +379,15 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// The program's constant table (the code from the first byte it
+    /// reads through `s_getpc_b64` on), in dwords, when the shader reads
+    /// it from the root SRV `t<SLOT_CODE_TABLE>` in [`ROOT_CBV_SPACE`]:
+    /// the host puts these dwords in a buffer of its own and binds it
+    /// there. Empty: the shader has no table, or keeps it inside itself
+    /// (`VICTORY_CODE_TABLE_PRIVATE=1`). Part of the shader cache entry
+    /// (`victory-gpu`'s `shader_cache` `encode`/`decode`, written last and
+    /// only when not empty).
+    pub code_table: Vec<u32>,
 }
 
 impl HostShader {
@@ -581,6 +594,12 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let r = emit_split(c, native, p, st, io, res);
+    if matches!(&r, Err(ShaderError::Unsupported { what: NO_WAVE32, .. }))
+        && lds_lockstep_enabled()
+        && let Ok(shader) = lds_lockstep(c, native, p)
+    {
+        return Ok(shader);
+    }
     // `VICTORY_WAVE_WIDE=last`: a program every form and retry above refused, once more with
     // the wave-wide form after all of them ([`WIDE_LAST`]). Programs something else takes are
     // not touched: on this tree the per-lane split of #96 takes 228 of the title's compute
@@ -646,6 +665,34 @@ fn emit_split(
     }
     // the exact form's refusal says more than the inexact one's
     if again.is_err() { exact } else { again }
+}
+
+const NO_WAVE32: &str = "no wave32 lowering for this wave64 program";
+
+pub fn lds_lockstep_enabled() -> bool {
+    std::env::var_os("VICTORY_LDS_LOCKSTEP").is_none_or(|value| value != "0")
+}
+
+fn lds_lockstep(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+    let no_form = ShaderError::Unsupported { offset: 0, what: NO_WAVE32 };
+    let crate::native::StageIo::Cs(cs) = native.io else { return Err(no_form) };
+    let threads = cs.threads.iter().product::<u32>();
+    if !native.wave64 || lower::host_max_wave() != 32 || cs.lds_bytes() == 0
+        || !(64..=1024).contains(&threads) || threads % 64 != 0
+    {
+        return Err(no_form);
+    }
+    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    let attempt = || widen(c, native, p, why, false);
+    let result = if threads == 64 { attempt() } else { lower::with_spillable_meets(attempt) };
+    match result {
+        Ok((shader, Some(32))) => Ok(shader),
+        Ok(_) => Err(no_form),
+        Err(err) => {
+            if why { wave_why!("WAVE64-LDS-LOCKSTEP: {err}"); }
+            Err(err)
+        }
+    }
 }
 
 fn emit_forms(
@@ -990,7 +1037,7 @@ fn emit_forms(
         if wave == Some(64) && lower::host_max_wave() == 32 {
             Err(ShaderError::Unsupported {
                 offset: 0,
-                what: "no wave32 lowering for this wave64 program",
+                what: NO_WAVE32,
             })
         } else {
             Ok(shader)
@@ -1226,6 +1273,7 @@ fn emit_program(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        code_table: l.code_table,
     };
     Ok((shader, wave_size))
 }
@@ -1441,7 +1489,7 @@ mod tests {
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.
     #[cfg(windows)]
-    fn dump_dxil(container: &[u8]) -> Option<String> {
+    pub(super) fn dump_dxil(container: &[u8]) -> Option<String> {
         let dxc = match std::env::var_os("VICTORY_PC_DXC") {
             Some(p) => std::path::PathBuf::from(p),
             None => super::validator::Validator::default_path()?.with_file_name("dxc.exe"),
@@ -2057,6 +2105,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            code_table: Vec::new(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2069,6 +2118,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                code_table: Vec::new(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2678,6 +2728,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            code_table: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2813,6 +2864,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                code_table: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let views: Vec<super::host::View> = if raw {
@@ -2948,6 +3000,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            code_table: Vec::new(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         let cases: [(u32, u32, u32, u32); 12] = [
@@ -3095,6 +3148,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                code_table: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3511,6 +3565,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            code_table: Vec::new(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

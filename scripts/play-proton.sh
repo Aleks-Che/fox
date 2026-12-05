@@ -104,6 +104,17 @@ fi
 if [[ ${VICTORY_SKIP_DEFRAG:-0} == 1 && -z ${VICTORY_SKIP_PIPELINES:-} ]]; then
     export VICTORY_SKIP_PIPELINES=02384a60fda6f2d0
 fi
+# Blocks of 16 MiB for textures on NVIDIA cards of 10 GB or less (VICTORY_TEXTURE_BLOCK_MB): a
+# block goes back only when empty, and with 64 MiB ones a third of the blocks stood free in pieces
+# (0.95-1.32 of 3.1-3.4 GB) while the card was over its budget. RTX 5060 8 GB prologue, two runs
+# each: blocks 2.3 GB with 0.3 GB free, the cell's frame 93 / 101 ms instead of 111 / 280.
+if [[ -e /proc/driver/nvidia/version ]]; then
+    card_mb=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -1)
+    if [[ ${card_mb:-0} -gt 0 && $card_mb -le 10240 ]]; then
+        : "${VICTORY_TEXTURE_BLOCK_MB:=16}"
+        export VICTORY_TEXTURE_BLOCK_MB
+    fi
+fi
 
 # VICTORY_CONSOLE: series-x or series-s (series-s fits an 8 GB card: docs/profiling.md).
 # Wine hands threads the priorities asked for (the title's ahead of our
@@ -120,13 +131,16 @@ fi
 # and the budget falls from ~5.7 to ~3.5 GB as a run makes its ~1,900 pipelines):
 # - VKD3D_CONFIG=no_upload_hvv: vkd3d keeps upload heaps in the PC's memory instead of the card's
 #   CPU-visible memory: ~0.5 GB of the card back, frames no slower (as #140 measured, ~1 GB there).
-# - VICTORY_CARD_ROOM_FOR_TARGETS_MB=1536: the texture queue keeps room for render targets not
+# - VICTORY_CARD_ROOM_FOR_TARGETS_MB=768: the texture queue keeps room for render targets not
 #   made yet; its 3,072 MB default came from runs whose targets reached ~3 GB, the Series S
 #   prologue at 1080p peaks at ~1.36 GB, so ~1.7 GB stood unused while textures due waited (the
-#   oldest 1,163 frames; with 1536, 55).
+#   oldest 1,163 frames; with 1536, 55). While the world loads the targets hold ~0.25 GB, so 1536
+#   still kept ~1.3 GB from the textures of the opening cutscene: faces black or blotched in its
+#   first shots, the jumpsuit dark red, black frames. With 768 (two runs each, a capture every
+#   2 s): faces and jumpsuit right, the shots lit, no black frames; card peak and frames the same.
 if [[ -e /proc/driver/nvidia/version ]]; then
     [[ -n ${VKD3D_CONFIG+x} ]] || export VKD3D_CONFIG=no_upload_hvv
-    : "${VICTORY_CARD_ROOM_FOR_TARGETS_MB:=1536}"
+    : "${VICTORY_CARD_ROOM_FOR_TARGETS_MB:=768}"
     export VICTORY_CARD_ROOM_FOR_TARGETS_MB
 fi
 
@@ -139,6 +153,16 @@ if [[ -e /proc/driver/nvidia/version ]]; then
     if [[ ${card_mb:-0} -gt 0 && $card_mb -le 10240 ]]; then
         : "${VICTORY_TEXTURE_DROP_MIPS:=1}"
         export VICTORY_TEXTURE_DROP_MIPS
+        # The budget the runtime plans with, at most 55 % of the card (VICTORY_CARD_BUDGET_MB). The
+        # system's budget while the world loads depends on what the desktop holds then, and falls by
+        # 1-2 GB later as the driver keeps memory for each pipeline made (#140). After a fresh boot
+        # it said 5.1-5.6 GB on an 8 GB RTX 5060 (3.8-4.6 GB after hours of desktop use): the
+        # texture queue filled the card before the render targets, buffer copies and pipelines
+        # came, the card went over, and the run stayed at 260-280 ms a frame (the card 50-100 ms of
+        # it), with 1.3-1.6 GB stranded in the texture blocks; 4 runs of 4. With 4,500 MB, on the
+        # same freshly booted machine and build: 94 ms (the card 5-12 ms), 0.77 GB in the blocks.
+        : "${VICTORY_CARD_BUDGET_MB:=$((card_mb * 55 / 100))}"
+        export VICTORY_CARD_BUDGET_MB
     fi
 fi
 

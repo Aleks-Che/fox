@@ -414,6 +414,22 @@ fn windows() -> bool {
 /// were missing for runs of frames while the camera moved (runs pop-5,
 /// pop-11 to pop-13), and with ports 1 and 5 off they were not (pop-10;
 /// POPIN.md).
+/// `VICTORY_SKIP_DRAWS=1`: every draw is made ready as always (translated,
+/// bound, its data copied) but not sent to the card; compute still runs, as
+/// the title reads some of it back. The frame rate is then what the CPU's
+/// side allows, the title's and ours: the most a faster card could give.
+/// For measuring only: the picture is gone.
+pub(crate) fn skip_draws() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SKIP_DRAWS").is_some_and(|v| v == "1");
+        if on {
+            tracing::warn!("VICTORY_SKIP_DRAWS=1: no draw reaches the card (measuring the CPU's side)");
+        }
+        on
+    })
+}
+
 fn in_place_order() -> bool {
     crate::toggled!("VICTORY_PORT_CONSTANTS_ORDER")
 }
@@ -443,6 +459,26 @@ fn in_place_indirect(arguments: u64, kind: u32) {
     };
     let mut ranges = IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner());
     ranges.entry(arguments >> 20).or_default()[slot] += 1;
+}
+
+/// Since the last line: reads of views the title placed, in another format,
+/// in the memory of a texture the host writes; those read as views of that
+/// texture itself (`crate::resource::alias_view`), and the others (the
+/// texture's texels in a host copy of the view's own, copied when the
+/// texture changed: `crate::texture::alias`).
+static ALIAS_READS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// With the frame line: [`ALIAS_READS`] per frame over `frames`.
+pub(crate) fn alias_reads_line(frames: f64) {
+    let [through, copied] = [0, 1].map(|i| ALIAS_READS[i].swap(0, Ordering::Relaxed));
+    if through + copied == 0 {
+        return;
+    }
+    tracing::info!(
+        "views placed in the memory of textures the host writes, reads per frame: {:.1} of the texture itself in the view's format (VICTORY_ALIAS_VIEW=1), {:.1} of a copy of it",
+        through as f64 / frames,
+        copied as f64 / frames
+    );
 }
 
 /// With the frame line: indirect executions with arguments in place per
@@ -1695,6 +1731,10 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_grid(list, p, compute, None)
+    }
+
+    fn bind_grid(&mut self, list: &HostList, p: &HostPipeline, compute: bool, grid: Option<[u32; 3]>) -> bool {
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -1921,6 +1961,19 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_CODE_TABLE {
+                        // Ours: the program's constant table, made with the
+                        // pipeline and kept for the process.
+                        // SAFETY: an open list; the table is never freed.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootShaderResourceView(param, stage.code_table);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, stage.code_table);
+                            }
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_VIEW_ADDRESSES {
                         match self.heap_addresses(list) {
                             Some(gpu) => unsafe {
@@ -1982,6 +2035,26 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_WAVE_SCRATCH {
+                    let Some([width, height, depth]) = grid else {
+                        once!("cannot size wave scratch for an indirect dispatch");
+                        return false;
+                    };
+                    let Some(bytes) = wave_scratch_bytes([width, height, depth]) else {
+                        once!(width, height, depth, "wave scratch exceeds the per-dispatch limit");
+                        return false;
+                    };
+                    let Some(buffer) = crate::host::host().and_then(|host| host.uav_buffer(bytes.max(4))) else { return false };
+                    let Some((rx, ix)) = compute_word(p, victory_shader::emit::USER_GROUPS_X) else { return false };
+                    let Some((ry, iy)) = compute_word(p, victory_shader::emit::USER_GROUPS_Y) else { return false };
+                    list.keep(&buffer);
+                    unsafe {
+                        l.SetComputeRootUnorderedAccessView(param, buffer.GetGPUVirtualAddress());
+                        l.SetComputeRoot32BitConstant(rx, width, ix);
+                        l.SetComputeRoot32BitConstant(ry, height, iy);
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_MEET {
                     if let Some(gpu) = crate::host::bind_defrag_counter(&list.list) {
                         // SAFETY: an open list; the buffer lives for the process.
@@ -3005,10 +3078,49 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
+            // Held from the free-pieces decision until the host texture is
+            // made: it is cut from a free piece or not made at all.
+            let mut only_free = None;
+            // Its host copy was let go to be made again in another block
+            // (`crate::resource::compact`).
+            let moved = host.texture_slot_moved(index);
             if !room {
-                let has_its_texture = reupload_when_full()
-                    && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
-                if !has_its_texture {
+                // (Such a slot has its texture in this sense: the new copy
+                // takes what the old one gives back, in whatever block has
+                // the room; held to the holes of the blocks in use, most
+                // found none.)
+                let has_its_texture = moved
+                    || reupload_when_full()
+                        && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                // One that fits in a free piece of the blocks there are is
+                // made all the same: it takes no more of the card. Refused,
+                // a slot the title gave a new texture read zeros for the rest
+                // of the run (Lucia's jumpsuit black: its colour slot null
+                // from the first world frame on, the card over its budget
+                // with 1.3 GB of the blocks free). `VICTORY_FILL_FREE_PIECES=0`:
+                // refused, as before.
+                let fits = !has_its_texture
+                    && fill_free_pieces()
+                    && heap.handle(index).and_then(crate::descriptor::view).is_some_and(|view| match view {
+                        View::Placed(false, resource, desc) => {
+                            crate::resource::placed_bytes_from(&resource, crate::resource::first_mip(&desc))
+                                .is_some_and(|len| crate::pool::fits_free(len.next_multiple_of(64 << 10)))
+                        }
+                        _ => false,
+                    });
+                if fits {
+                    only_free = Some(crate::pool::only_free_pieces());
+                    let n = HEAP_TEXTURES_IN_FREE_PIECES.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n.is_multiple_of(500) {
+                        tracing::info!(
+                            so_far = n,
+                            piece_gone = HEAP_TEXTURES_IN_FREE_PIECES_MISSED.load(Ordering::Relaxed),
+                            slot = index,
+                            "a texture is made in a free piece of the blocks although the card has no room for new ones"
+                        );
+                    }
+                }
+                if !has_its_texture && !fits {
                     refused += 1;
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
@@ -3023,8 +3135,8 @@ impl State {
                     }
                     continue;
                 }
-                let n = HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(500) {
+                let n = if fits { 0 } else { HEAP_TEXTURES_REUPLOADED_FULL.fetch_add(1, Ordering::Relaxed) + 1 };
+                if n == 1 || n.is_multiple_of(500) && n > 0 {
                     tracing::info!(
                         so_far = n,
                         slot = index,
@@ -3045,8 +3157,9 @@ impl State {
             let sync_bake = sync.is_some();
             let shows_other = !baking
                 && !sync_bake
-                && crate::resource::held_only()
-                && heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle));
+                && (moved
+                    || crate::resource::held_copies()
+                        && heap.handle(index).is_some_and(|handle| host.texture_slot_shows_other(index, handle)));
             // A slot that shows nothing of it yet, or something else, shows it
             // when the upload has run too.
             let late = !shows_other
@@ -3084,6 +3197,13 @@ impl State {
                 }
             };
             let texture = crate::resource::host_resource(resource);
+            // The piece was gone (another thread took it, or the texture is
+            // larger than it looked): held back as on a full card.
+            if only_free.take().is_some() && texture.is_none() {
+                HEAP_TEXTURES_IN_FREE_PIECES_MISSED.fetch_add(1, Ordering::Relaxed);
+                host.texture_slot_held(index, write, frame + most);
+                continue;
+            }
             if crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -3114,7 +3234,17 @@ impl State {
                     sync.publish.push((index, handle, key));
                 } else {
                     if shows_other && let Some(handle) = heap.handle(index) {
-                        let _ = host.mirror(index, handle, true);
+                        if moved {
+                            // Another slot of the texture had the new copy
+                            // made and filled: this one is made from it too
+                            // (`mirror` leaves a slot of the same view as it
+                            // is, holding the old copy), when the lists
+                            // before this one, which hold that upload, have run.
+                            host.texture_slot_flip(list, index, handle);
+                            host.texture_slot_moved_done(index);
+                        } else {
+                            let _ = host.mirror(index, handle, true);
+                        }
                     }
                     // Its bytes are in, or on the way there in a list before.
                     if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
@@ -3182,6 +3312,9 @@ impl State {
             }
             if shows_other && let Some(handle) = heap.handle(index) {
                 host.texture_slot_flip(list, index, handle);
+                if moved {
+                    host.texture_slot_moved_done(index);
+                }
             }
             if late && let Some(handle) = heap.handle(index) {
                 host.texture_slot_show_after(list, index, handle);
@@ -3349,7 +3482,11 @@ impl State {
             return;
         }
         self.march(list, p);
-        if !self.bind(list, p, true) {
+        let size = (flags & THREAD_DIMENSIONS != 0 && thread_dimensions())
+            .then(|| p.stages.first().and_then(|s| s.translated().threads)).flatten();
+        let threads = [x, y, z];
+        let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
+        if !self.bind_grid(list, p, true, Some([x, y, z])) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::pipeline::note_why(format!("dispatch: {} could not bind its resources", p.name));
             // A stage of the structure builder that cannot be bound is a
@@ -3369,11 +3506,6 @@ impl State {
         // Counted in threads: whole groups of them, and the program is told
         // how many of the last one run, where it asks (its `bind` set that to
         // all of them).
-        let size = (flags & THREAD_DIMENSIONS != 0 && thread_dimensions())
-            .then(|| p.stages.first().and_then(|s| s.translated().threads))
-            .flatten();
-        let threads = [x, y, z];
-        let [x, y, z] = size.map_or(threads, |size| dispatch_groups(threads, size));
         if size.is_some() {
             if !crate::pipeline::is_builder(self.pipeline as This) {
                 once!(pipeline = p.name, "a dispatch counted in threads that is not the structure builder's");
@@ -3387,7 +3519,11 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let stamp = crate::host::rtstamps::before(&list.list);
         // SAFETY: an open list with everything set.
+        #[cfg(feature = "diagnostics")]
+        let probe = p.stages.first().and_then(|stage| list.begin_capture_probe(&stage.shader.hash));
         unsafe { list.list.Dispatch(x, y, z) };
+        #[cfg(feature = "diagnostics")]
+        if let Some(probe) = probe { list.end_capture_probe(probe, &p.stages[0].shader.hash); }
         #[cfg(feature = "diagnostics")]
         if stamp.is_some() {
             crate::host::rtstamps::after(&list.list, stamp, self.stamp_kind(p), p.pso.as_raw() as usize, &p.name);
@@ -3776,7 +3912,10 @@ impl State {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
                     // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    if !skip_draws() {
+                        // SAFETY: as above.
+                        unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    }
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -4346,10 +4485,13 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            if !skip_draws() {
+                // SAFETY: as above.
+                unsafe {
+                    list.list
+                        .DrawInstanced(count, instances, from, first_instance)
+                };
+            }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4450,10 +4592,13 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            if !skip_draws() {
+                // SAFETY: as above.
+                unsafe {
+                    list.list
+                        .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                };
+            }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -4763,16 +4908,23 @@ impl State {
         // host copies are kept alive by the list, and the signature is cached.
         #[cfg(feature = "diagnostics")]
         let stamp = if kind == DISPATCH { crate::host::rtstamps::before(&list.list) } else { None };
-        unsafe {
-            list.list.ExecuteIndirect(
-                &signature,
-                max,
-                &bounded,
-                at,
-                counter.as_ref().map(|(s, _)| &s.buffer),
-                counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-            )
-        };
+        if !(skip_draws() && kind != DISPATCH) {
+            #[cfg(feature = "diagnostics")]
+            let probe = p.stages.first().filter(|_| kind == DISPATCH).and_then(|stage| list.begin_capture_probe(&stage.shader.hash));
+            // SAFETY: as above.
+            unsafe {
+                list.list.ExecuteIndirect(
+                    &signature,
+                    max,
+                    &bounded,
+                    at,
+                    counter.as_ref().map(|(s, _)| &s.buffer),
+                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                )
+            };
+            #[cfg(feature = "diagnostics")]
+            if let Some(probe) = probe { list.end_capture_probe(probe, &p.stages[0].shader.hash); }
+        }
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
@@ -4816,6 +4968,12 @@ fn dispatch_groups(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
 
 /// Where a compute pipeline's user data has a word the host computes: the
 /// root parameter and the dword in it.
+fn wave_scratch_bytes(grid: [u32; 3]) -> Option<u64> {
+    if grid.contains(&0) { return Some(0); }
+    grid.into_iter().try_fold(u64::from(victory_shader::emit::WAVE_SCRATCH_BYTES),
+        |bytes, groups| bytes.checked_mul(u64::from(groups))).filter(|&bytes| bytes <= 1 << 28)
+}
+
 fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
     let stage = p.stages.first().filter(|_| p.compute)?;
     let (param, _) = stage.user_data?;
@@ -4826,6 +4984,15 @@ fn compute_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod thread_tests {
     use super::*;
+
+    #[test]
+    fn wave_scratch_checks_grid_before_allocating() {
+        assert_eq!(wave_scratch_bytes([2, 3, 4]), Some(24 * 512));
+        assert_eq!(wave_scratch_bytes([u32::MAX, u32::MAX, 0]), Some(0));
+        assert_eq!(wave_scratch_bytes([512, 1024, 1]), Some(1 << 28));
+        assert_eq!(wave_scratch_bytes([513, 1024, 1]), None);
+        assert_eq!(wave_scratch_bytes([u32::MAX; 3]), None);
+    }
 
     #[test]
     fn threads_are_counted_in_the_programs_groups() {
@@ -5020,8 +5187,24 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
+            // (Or the view is one of that texture's own host copy, in its
+            // format, `crate::resource::alias_view`: then the texture is read
+            // where it is, as any texture a shader reads, and nothing is
+            // copied.)
+            let source = crate::resource::alias_of(*resource as This);
+            if source.is_none() {
+                crate::resource::alias_gone(*resource as This);
+            }
+            let through = source
+                .as_ref()
+                .filter(|source| crate::resource::alias_through(*resource as This, source.get()))
+                .map(|source| source.get() as usize);
+            let aliased = through.is_some()
+                || source.as_ref().is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
+            if source.is_some() {
+                ALIAS_READS[usize::from(through.is_none())].fetch_add(1, Ordering::Relaxed);
+            }
+            let resource = &through.unwrap_or(*resource);
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0
@@ -5484,4 +5667,19 @@ void main() { output.Store(0, a); output.Store(4, b); }
         }
         state.tables_done();
     }
+}
+
+/// Textures picked by index made in free pieces of the blocks while the
+/// card had no room for new ones, since the start.
+static HEAP_TEXTURES_IN_FREE_PIECES: AtomicU64 = AtomicU64::new(0);
+
+/// Of those, the ones whose piece was gone when the texture was made: held back.
+static HEAP_TEXTURES_IN_FREE_PIECES_MISSED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a texture picked by index that fits in a free piece of the
+/// texture blocks is made while the card has no room
+/// (`VICTORY_FILL_FREE_PIECES=0`: not, as before).
+fn fill_free_pieces() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_FREE_PIECES").is_none_or(|v| v != "0"))
 }

@@ -230,6 +230,13 @@ extern "system" fn create_queue(
     )
 }
 
+extern "system" fn set_cpu_affinity(_: Factory, _mask: u64) -> HRESULT {
+    S_OK
+}
+extern "system" fn set_debug_flags(_: Factory, _flags: u32) -> HRESULT {
+    S_OK
+}
+
 /// The title asks for 32 MiB and stops if this fails. Give PC worker threads
 /// enough staging headroom (default 256 MiB) so multi-MB RPF chunks don't
 /// starve the remaining cores.
@@ -265,8 +272,8 @@ static FACTORY_VTABLE: Methods<16> = Methods([
     missing::<3> as *const (),            // 0x18 (2020: queue creation)
     open_file as *const (),               // 0x20
     create_status_array as *const (),     // 0x28
-    missing::<6> as *const (),            // 0x30 (2020: CPU affinity)
-    missing::<7> as *const (),            // 0x38 (2020: debug flags)
+    set_cpu_affinity as *const (),        // 0x30
+    set_debug_flags as *const (),         // 0x38
     set_staging_buffer_size as *const (), // 0x40
     missing::<9> as *const (),
     create_queue as *const (), // 0x50
@@ -460,12 +467,27 @@ fn read_direct(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Re
     })
 }
 
+type FileRef = *const Instance<File>;
+
+extern "system" fn file_close(this: FileRef) {
+    release(this.cast_mut());
+}
+extern "system" fn file_get_handle(this: FileRef, out: *mut *mut c_void) {
+    use std::os::windows::io::AsRawHandle;
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: the title holds a reference to this instance.
+    let handle = unsafe { &*this }.state.files.first.as_raw_handle();
+    unsafe { out.write(handle) };
+}
+
 static FILE_VTABLE: Methods<8> = Methods([
     missing::<0> as *const (),
     add_ref_instance::<File> as *const (),
     release::<File> as *const (),
-    missing::<3> as *const (),
-    missing::<4> as *const (),
+    file_close as *const (),      // 0x18
+    file_get_handle as *const (), // 0x20
     missing::<5> as *const (),
     missing::<6> as *const (),
     missing::<7> as *const (),
@@ -1765,6 +1787,49 @@ fn page_list(list: *const usize, offset: usize, len: usize) -> Vec<usize> {
     pages
 }
 
+#[repr(C)]
+struct QueueInfo {
+    source_type: u64,
+    capacity: u16,
+    priority: i8,
+    _pad: [u8; 5],
+    name: *const c_char,
+    empty_slots: u16,
+    auto_submit: u16,
+}
+
+extern "system" fn query(this: QueueRef, info: *mut QueueInfo) {
+    if info.is_null() {
+        return;
+    }
+    // SAFETY: the title holds a reference to this instance.
+    let id = unsafe { &*this }.state.id;
+    let (capacity, entries) = scheduler()
+        .map(|s| {
+            let lanes = s.lock();
+            lanes
+                .lanes
+                .get(&id)
+                .map_or((0, 0), |l| (l.capacity, l.entries()))
+        })
+        .unwrap_or((0, 0));
+    let empty = capacity.saturating_sub(entries).saturating_sub(1);
+    let half = capacity / 2;
+    let until = half.saturating_sub(entries.min(half));
+    // SAFETY: the title passes a valid pointer.
+    unsafe {
+        info.write(QueueInfo {
+            source_type: 0,
+            capacity: capacity as u16,
+            priority: 0,
+            _pad: [0; 5],
+            name: std::ptr::null(),
+            empty_slots: empty as u16,
+            auto_submit: until as u16,
+        });
+    }
+}
+
 /// Slots by the 2020 order, which the argument shapes at
 /// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
 static QUEUE_VTABLE: Methods<12> = Methods([
@@ -1779,7 +1844,7 @@ static QUEUE_VTABLE: Methods<12> = Methods([
     close as *const (),           // 0x40
     missing::<9> as *const (),    // 0x48 (2020: error event)
     missing::<10> as *const (),   // 0x50 (2020: error record)
-    missing::<11> as *const (),   // 0x58 (2020: queue info)
+    query as *const (),           // 0x58
 ]);
 
 pub(crate) fn module() -> HleModule {

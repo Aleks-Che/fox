@@ -24,6 +24,8 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    #[cfg(windows)]
+    crate::pipeline::samplers::use_folder(dir.with_file_name("pipelines"));
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -64,6 +66,7 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_WIDE_ONLY",
             "VICTORY_PAIR_MEET",
             "VICTORY_PAIR_MEET_SKIP",
+            "VICTORY_WAVE_RETIRE",
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_WAVE_LOCAL",
@@ -71,6 +74,7 @@ fn build() -> [u8; 32] {
             "VICTORY_WAVE_STRICT_DIGESTS",
             "VICTORY_WAVE_NOLOCAL_DIGESTS",
             "VICTORY_WAVE_IDIOM_FIRST",
+            "VICTORY_CODE_TABLE_PRIVATE",
             "VICTORY_F16_NEAREST",
             "VICTORY_HELPER_OWN",
             "VICTORY_FIRSTLANE_OWN",
@@ -80,6 +84,9 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
             "VICTORY_WATER_TILE_SLOTS",
+            // The exact rewrites of `victory_shader::emit::cost`.
+            "VICTORY_MINMAX_NONZERO",
+            "VICTORY_MED3_CLAMP",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -93,6 +100,7 @@ fn build() -> [u8; 32] {
         for name in ["VICTORY_DEFRAG", "VICTORY_LDS_FLAGS"] {
             bytes.push(u8::from(std::env::var_os(name).is_none_or(|v| v != "0")));
         }
+        bytes.push(u8::from(victory_shader::emit::lds_lockstep_enabled()));
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
@@ -290,6 +298,14 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // Last, and only when there is one: entries written before it existed
+    // still read.
+    if !s.code_table.is_empty() {
+        word(&mut out, s.code_table.len() as u32);
+        for &v in &s.code_table {
+            word(&mut out, v);
+        }
+    }
     out
 }
 
@@ -358,6 +374,14 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let mut code_table = Vec::new();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        code_table.reserve(n.min(1 << 16));
+        for _ in 0..n {
+            code_table.push(r.word()?);
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -368,6 +392,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        code_table,
     })
 }
 
@@ -402,6 +427,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            code_table: vec![7, 0xdead_beef],
         }
     }
 

@@ -74,6 +74,7 @@ pub mod replay;
 mod residency;
 #[cfg(windows)]
 mod rootsig;
+mod fetchmem;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]

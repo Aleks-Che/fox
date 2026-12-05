@@ -32,6 +32,15 @@ pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// The root SRV `t<SLOT_VIEW_ADDRESSES>` in [`ROOT_CBV_SPACE`]: the low and
 /// high dwords of each view heap slot's title address.
 pub const SLOT_VIEW_ADDRESSES: u8 = 251;
+/// The program's constant table ([`super::HostShader::code_table`]): a raw
+/// root SRV the host fills once per shader. Kept in the shader as an
+/// internal constant array, the table becomes a per-thread array on the
+/// host (SPIR-V `Private`); read at a computed index, NVIDIA's driver puts
+/// it in scratch memory and reserves that scratch for every thread the card
+/// can hold, about 125 MB per KB of table, never given back. The title's
+/// hair strand and fog raymarch programs (17-21 KB tables) took 4.3 GB of a
+/// 16 GB card that way. `VICTORY_CODE_TABLE_PRIVATE=1` keeps the old form.
+pub const SLOT_CODE_TABLE: u8 = 250;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -67,6 +76,10 @@ pub const SLOT_FAULTS: u8 = 253;
 /// Root UAV `u<SLOT_MEET>`: three dwords the face-relocation compute adds to,
 /// meetings, wait iterations and wait atomics. Ours, not the title's.
 pub const SLOT_MEET: u8 = 252;
+pub const SLOT_WAVE_SCRATCH: u8 = 251;
+pub const WAVE_SCRATCH_BYTES: u32 = 512;
+pub const USER_GROUPS_X: u32 = 0x107;
+pub const USER_GROUPS_Y: u32 = 0x108;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
