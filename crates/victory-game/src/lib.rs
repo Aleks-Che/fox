@@ -14,8 +14,14 @@ pub struct KnownBuild {
     pub blake3: &'static str,
 }
 
-/// Builds we support. Empty until the executable is available.
-pub const KNOWN_BUILDS: &[KnownBuild] = &[];
+/// Builds we support. The Series X master 1.0.2.1 — the same build the
+/// larp-main fork targets (its only `KNOWN_BUILD`), so its checked hook
+/// offsets and byte signatures port to us 1:1. Every hook still verifies the
+/// prologue/slot before installing and disables itself on a mismatch.
+pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
+    label: "Xbox Series master 1.0.2.1",
+    blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+}];
 
 /// Looks up a build by the BLAKE3 hash of its executable.
 pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {
