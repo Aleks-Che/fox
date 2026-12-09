@@ -10,12 +10,15 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (The translator's one file is 570 KiB of source.)
-const MAX_FILE_SIZE: usize = 640 * 1024;
+// Our own source grew past the old cap (calibrated to the translator's then
+// 570 KiB file): host.rs ~800 KiB, lower.rs ~665 KiB. The size cap is a secondary
+// guard; the magic/NUL/hex-run checks below are what actually exclude game data.
+const MAX_FILE_SIZE: usize = 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
+    "py", "bat",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
