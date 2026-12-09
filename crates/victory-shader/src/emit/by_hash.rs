@@ -14,7 +14,10 @@
 //!   `own_bits` and `pair`, BVH node tests for `intersect`, cube image sites
 //!   for `cube_array`, float min/max/med3 for `minmax`, MODE writes for
 //!   `round16`, typed buffer stores for `buffer_store`, `ds_sub_u32` for
-//!   `memory`, the one transmission tile container for `water_tile_append`).
+//!   `memory`, the one transmission tile container for `water_tile_append`);
+//! - the B12 NVIDIA shadow policy's host facts (Blackwell, driver version)
+//!   and override, for the one matched compute program only
+//!   ([`SHADOW_TILED_CASCADES`]): a driver change keys that entry alone.
 //!
 //! A container nothing applies to keys [`NO_RULES`]. The gates here are
 //! conservative supersets of the ones `translate` reaches the subsystems by
@@ -39,6 +42,114 @@ pub(crate) mod write_only;
 
 /// [`rules_for`] of a program nothing applies to.
 pub const NO_RULES: [u8; 32] = [0; 32];
+
+/// B12: the title's `CS_ShadowRenderTiledCascades` compute program, by the
+/// 16 hex digits of its container's BLAKE3 (`with_program`'s format). The
+/// hash is not named anywhere in our tree, but the same title's container
+/// translates here (`translate` takes the same format).
+///
+/// On NVIDIA Blackwell (RTX 50xx) with a driver in 616.00..621.00, larp's
+/// `ptxas` ran out of memory compiling this program (larp #249/#230/#520/
+/// #750); its `-Od` replacement sidecar avoided that. We keep no replacement
+/// HLSL: the matched program's translation runs with the clean-up passes
+/// off ([`super::with_shader_opt`]`(0)`), a less optimised DXIL the driver's
+/// compiler may swallow instead.
+///
+/// Honest risk: larp's OOM was on the replacement HLSL compiled with `-O3`,
+/// not necessarily on our translated DXIL. Whether this helps our output
+/// must be measured on an RTX 5090 with driver 617.42 (in the range) before
+/// the policy is trusted; the mechanism is portable, the effect unverified.
+/// Ada/Ampere/Turing keep the full passes: unoptimised code there drew
+/// blocky shadows (larp #1201).
+pub(crate) const SHADOW_TILED_CASCADES: &str = "191ecaed66eea3b1";
+
+/// Whether the program of this hash and stage is the one the NVIDIA shadow
+/// policy reaches (B12): the gate [`rules_for`] keys the host facts by and
+/// [`shadow_od_wanted`] applies them by, the same on both sides.
+fn shadow_matched(hash: &str, stage: Option<HwStage>) -> bool {
+    stage == Some(HwStage::Cs) && hash == SHADOW_TILED_CASCADES
+}
+
+/// The B12 policy decision (a port of larp `shader_replace.rs`'s
+/// `nvidia_shadow_policy`, our per-hash form): whether the matched program
+/// translates with the clean-up passes off (the `-Od` equivalent).
+///
+/// Only compute [`SHADOW_TILED_CASCADES`] is reached. `env_override`
+/// (`VICTORY_NVIDIA_SHADOW_REPLACE`): `1`/`o3`/`on` force the full passes,
+/// `od` forces them off, `0`/`off`/`skip` disable the policy; unset, `auto`
+/// or anything else detects: Blackwell and a driver in `61600..62100`
+/// (616.00..620.99 in the public form, e.g. 61742 for 617.42). Every other
+/// program, and Ada/Ampere/Turing, keep the full passes (`-O3`). Pure, for
+/// testing.
+pub(crate) fn shadow_od_policy(
+    hash: &str,
+    stage: Option<HwStage>,
+    env_override: Option<&str>,
+    driver_version: Option<u32>,
+    is_blackwell: bool,
+) -> bool {
+    if !shadow_matched(hash, stage) {
+        return false;
+    }
+    match env_override.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "o3" | "on") => return false,
+        Some("od") => return true,
+        Some("0" | "off" | "skip") => return false,
+        _ => {}
+    }
+    is_blackwell && driver_version.is_some_and(|v| (61600..62100).contains(&v))
+}
+
+/// Whether `container`'s translation runs with the clean-up passes off
+/// (B12): [`shadow_od_policy`] over the container's own hash and stage and
+/// the host facts ([`super::set_host_nvidia_shadow`]). The same gate
+/// [`rules_for`] feeds tag 20 by, so a cached entry is never served for a
+/// different decision.
+pub(crate) fn shadow_od_wanted(container: &[u8]) -> bool {
+    let hash = blake3::hash(container).to_hex();
+    if &hash[..16] != SHADOW_TILED_CASCADES {
+        return false;
+    }
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    let stage = translated_program(&c).map(|p| p.stage);
+    let env = std::env::var_os("VICTORY_NVIDIA_SHADOW_REPLACE");
+    shadow_od_policy(
+        &hash[..16],
+        stage,
+        env.as_deref().and_then(|v| v.to_str()),
+        super::host_nvidia_driver(),
+        super::host_nvidia_blackwell(),
+    )
+}
+
+/// Feeds the B12 policy's key (tag 20) when the program matches: the host
+/// facts and the override value, so the matched program's entry — and only
+/// its — is keyed by the driver it was translated for. Returns whether
+/// anything was fed. The one place [`rules_for`] and its tests share.
+fn feed_shadow(
+    f: &mut Feed,
+    hash: &str,
+    stage: Option<HwStage>,
+    blackwell: bool,
+    driver: Option<u32>,
+    env_override: Option<&std::ffi::OsStr>,
+) -> bool {
+    if !shadow_matched(hash, stage) {
+        return false;
+    }
+    f.u64(20);
+    f.bytes(SHADOW_TILED_CASCADES.as_bytes());
+    f.u64(u64::from(blackwell));
+    f.u64(u64::from(driver.is_some()));
+    f.u64(u64::from(driver.unwrap_or(0)));
+    f.u64(u64::from(env_override.is_some()));
+    if let Some(value) = env_override {
+        f.bytes(value.as_encoded_bytes());
+    }
+    true
+}
 
 /// The scoped subsystem sources' digests, computed once each.
 fn scoped_digest(cell: &'static std::sync::OnceLock<[u8; 32]>, text: &'static str) -> &'static [u8; 32] {
@@ -298,6 +409,21 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         tag!(19);
         f.bytes(scoped_memory());
     }
+    // B12: the NVIDIA shadow policy's host facts and override, only for the
+    // one matched program (`shadow_od_policy`): a driver update invalidates
+    // that single entry (PARTIAL). The facts are deliberately not in the
+    // global build (`victory-gpu`'s `shader_cache`), which would invalidate
+    // every kept translation (FULL) on each driver change.
+    if feed_shadow(
+        &mut f,
+        hex16,
+        program.as_ref().map(|p| p.stage),
+        super::host_nvidia_blackwell(),
+        super::host_nvidia_driver(),
+        std::env::var_os("VICTORY_NVIDIA_SHADOW_REPLACE").as_deref(),
+    ) {
+        any = true;
+    }
 
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
@@ -318,5 +444,103 @@ impl Feed {
     fn bytes(&mut self, v: &[u8]) {
         self.usize(v.len());
         self.0.update(v);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HASH: &str = SHADOW_TILED_CASCADES;
+
+    /// B12: only the matched compute program on Blackwell with a driver in
+    /// 616.00..621.00 gets the passes-off form; everything else keeps them.
+    #[test]
+    fn shadow_policy_reaches_only_the_matched_program_on_affected_blackwell() {
+        // Matched, Blackwell, driver in range (617.42 is 61742).
+        assert!(shadow_od_policy(HASH, Some(HwStage::Cs), None, Some(61742), true));
+        // Range edges: 61600 in, 62099 in; 61599 and 62100 out.
+        assert!(shadow_od_policy(HASH, Some(HwStage::Cs), None, Some(61600), true));
+        assert!(shadow_od_policy(HASH, Some(HwStage::Cs), None, Some(62099), true));
+        assert!(!shadow_od_policy(HASH, Some(HwStage::Cs), None, Some(61599), true));
+        assert!(!shadow_od_policy(HASH, Some(HwStage::Cs), None, Some(62100), true));
+        // No driver fact: no policy (an offline translate knows no driver).
+        assert!(!shadow_od_policy(HASH, Some(HwStage::Cs), None, None, true));
+        // Ada/Ampere/Turing (not Blackwell): the full passes, no blocky shadows.
+        assert!(!shadow_od_policy(HASH, Some(HwStage::Cs), None, Some(61742), false));
+        // Other stages and other hashes are never reached.
+        assert!(!shadow_od_policy(HASH, Some(HwStage::Ps), None, Some(61742), true));
+        assert!(!shadow_od_policy(HASH, Some(HwStage::Vs), None, Some(61742), true));
+        assert!(!shadow_od_policy(HASH, None, None, Some(61742), true));
+        assert!(!shadow_od_policy("0000000000000000", Some(HwStage::Cs), None, Some(61742), true));
+    }
+
+    /// `VICTORY_NVIDIA_SHADOW_REPLACE`: o3 forces the full passes, od the
+    /// passes-off form, 0/off/skip disable the policy; auto/unset detects.
+    #[test]
+    fn shadow_policy_overrides_force_o3_od_or_off() {
+        for value in ["1", "o3", "on", "O3", " o3 "] {
+            assert!(
+                !shadow_od_policy(HASH, Some(HwStage::Cs), Some(value), Some(61742), true),
+                "{value} must force the full passes"
+            );
+        }
+        for value in ["od", "OD", " od "] {
+            // Forced even without Blackwell or a driver fact.
+            assert!(shadow_od_policy(HASH, Some(HwStage::Cs), Some(value), Some(61742), false));
+            assert!(shadow_od_policy(HASH, Some(HwStage::Cs), Some(value), None, false));
+        }
+        for value in ["0", "off", "skip"] {
+            assert!(
+                !shadow_od_policy(HASH, Some(HwStage::Cs), Some(value), Some(61742), true),
+                "{value} must disable the policy"
+            );
+        }
+        for value in [None, Some("auto"), Some("nonsense")] {
+            assert!(shadow_od_policy(HASH, Some(HwStage::Cs), value, Some(61742), true));
+            assert!(!shadow_od_policy(HASH, Some(HwStage::Cs), value, Some(61742), false));
+        }
+        // No override reaches another program.
+        assert!(!shadow_od_policy("0000000000000000", Some(HwStage::Cs), Some("od"), Some(61742), true));
+        assert!(!shadow_od_policy(HASH, Some(HwStage::Ps), Some("od"), Some(61742), true));
+    }
+
+    /// The driver fact keys the matched program's rules and nothing else:
+    /// a driver change flips that one digest (PARTIAL), unmatched programs
+    /// carry no shadow key at all.
+    #[test]
+    fn shadow_facts_key_only_the_matched_program() {
+        fn digest(hash: &str, stage: Option<HwStage>, blackwell: bool, driver: Option<u32>) -> Option<[u8; 32]> {
+            let mut f = Feed(blake3::Hasher::new());
+            feed_shadow(&mut f, hash, stage, blackwell, driver, None).then(|| *f.0.finalize().as_bytes())
+        }
+        let base = digest(HASH, Some(HwStage::Cs), true, Some(61742));
+        assert!(base.is_some());
+        // Another driver: another key for this program alone.
+        assert_ne!(base, digest(HASH, Some(HwStage::Cs), true, Some(61800)));
+        // The Blackwell fact and a missing driver fact are keyed too.
+        assert_ne!(base, digest(HASH, Some(HwStage::Cs), false, Some(61742)));
+        assert_ne!(base, digest(HASH, Some(HwStage::Cs), true, None));
+        // Unmatched hash or stage: nothing fed, whatever the facts.
+        assert_eq!(digest("0000000000000000", Some(HwStage::Cs), true, Some(61742)), None);
+        assert_eq!(digest(HASH, Some(HwStage::Ps), true, Some(61742)), None);
+        assert_eq!(digest(HASH, None, true, Some(61742)), None);
+        // The override value is part of the same key.
+        let mut plain = Feed(blake3::Hasher::new());
+        feed_shadow(&mut plain, HASH, Some(HwStage::Cs), true, Some(61742), None);
+        let mut forced = Feed(blake3::Hasher::new());
+        feed_shadow(&mut forced, HASH, Some(HwStage::Cs), true, Some(61742), Some(std::ffi::OsStr::new("od")));
+        assert_ne!(plain.0.finalize(), forced.0.finalize());
+    }
+
+    /// Bytes that are no container want no shadow policy (and `rules_for`
+    /// of them stays `NO_RULES` whatever the host facts are).
+    #[test]
+    fn garbage_containers_want_no_shadow_policy() {
+        assert!(!shadow_od_wanted(b"not a container"));
+        assert!(!shadow_od_wanted(&[]));
+        super::super::set_host_nvidia_shadow(true, Some(61742));
+        assert_eq!(rules_for(b"not a container"), NO_RULES);
+        super::super::set_host_nvidia_shadow(false, None);
     }
 }

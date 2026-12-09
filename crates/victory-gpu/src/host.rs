@@ -1871,7 +1871,7 @@ fn create() -> windows::core::Result<Host> {
             "the allocator of our own code (VICTORY_ALLOCATOR=system: the system's heap)"
         );
         tracing::info!(hardware, "host D3D12 device ready");
-        Ok(Host {
+        let host = Host {
             device,
             queue,
             fence,
@@ -1898,7 +1898,13 @@ fn create() -> windows::core::Result<Host> {
             card_table_preludes: Mutex::default(),
             send_preludes: Mutex::default(),
             bake_sync: OnceLock::new(),
-        })
+        };
+        // B12: the host facts the per-hash NVIDIA shadow policy keys by.
+        // Only the one matched program's cache entry takes them (its
+        // `rules_for`), so a driver update invalidates that entry alone,
+        // never the whole shader cache.
+        victory_shader::emit::set_host_nvidia_shadow(host.is_nvidia_blackwell(), host.nvidia_driver_version());
+        Ok(host)
     }
 }
 
@@ -1909,6 +1915,73 @@ impl Host {
         // SAFETY: a plain query.
         adapter.map_or(0, |a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.unwrap_or(0))
     }
+
+    /// Whether the active adapter is an NVIDIA Blackwell GPU (RTX 50xx), by
+    /// its DXGI description: scopes the B12 shadow policy's passes-off form
+    /// to the cards whose `ptxas` ran out of memory, away from Ada/Ampere/
+    /// Turing, where unoptimised code draws blocky shadows.
+    pub(crate) fn is_nvidia_blackwell(&self) -> bool {
+        let Some(adapter) = self.adapter.as_ref() else {
+            return false;
+        };
+        // SAFETY: a plain DXGI descriptor query on the live adapter.
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            return false;
+        };
+        if desc.VendorId != 0x10DE {
+            return false;
+        }
+        let len = desc
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..len]);
+        is_nvidia_blackwell_description(&name)
+    }
+
+    /// Converts the UMD version DXGI reports ([`Self::driver`]'s query) to
+    /// NVIDIA's public driver version (e.g. `61742` for `617.42`).
+    fn nvidia_driver_version_from_umd(umd: u64) -> u32 {
+        let build = ((umd >> 16) & 0xffff) as u32;
+        let revision = (umd & 0xffff) as u32;
+        (build % 10) * 10_000 + revision
+    }
+
+    /// The NVIDIA display driver version in its public form (e.g. `61742`
+    /// for `617.42`), via the same UMD query [`Self::driver`] makes;
+    /// `None` on a non-NVIDIA adapter or when the query fails.
+    pub(crate) fn nvidia_driver_version(&self) -> Option<u32> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: a plain DXGI descriptor query on the live adapter.
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        if desc.VendorId != 0x10DE {
+            return None;
+        }
+        // SAFETY: the UMD version query for IDXGIDevice on this adapter.
+        let umd = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()? as u64;
+        (umd != 0).then(|| Self::nvidia_driver_version_from_umd(umd))
+    }
+}
+
+/// Whether an adapter's description names an NVIDIA Blackwell GPU (a port
+/// of larp's `is_nvidia_blackwell_description`): the architecture's own
+/// name, or the GeForce RTX 50xx series. The RTX 5000 Quadro/Ada cards are
+/// not Blackwell despite the number. Pure, for testing.
+pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
+    let upper = description.to_ascii_uppercase();
+    if upper.contains("BLACKWELL") {
+        return true;
+    }
+    if upper.contains("QUADRO")
+        || upper.contains("RTX 5000")
+        || upper
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w == "ADA")
+    {
+        return false;
+    }
+    upper.contains("RTX 50")
 }
 
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
@@ -1945,6 +2018,40 @@ mod tests {
         assert_eq!(super::list_number("victory host list 7 x"), None);
         assert_eq!(super::list_number("another list 7"), None);
         assert_eq!(super::list_number(""), None);
+    }
+
+    /// B12: Blackwell is named by the adapter's description; the RTX 5000
+    /// Quadro/Ada cards are not Blackwell despite the number.
+    #[test]
+    fn blackwell_is_named_by_the_description() {
+        use super::is_nvidia_blackwell_description as blackwell;
+        assert!(blackwell("NVIDIA GeForce RTX 5090"));
+        assert!(blackwell("NVIDIA GeForce RTX 5080"));
+        assert!(blackwell("NVIDIA GeForce RTX 5060 Ti"));
+        assert!(blackwell("NVIDIA Blackwell RTX PRO 6000"));
+        assert!(blackwell("nvidia geforce rtx 5070"));
+        assert!(!blackwell("NVIDIA GeForce RTX 4090"));
+        assert!(!blackwell("NVIDIA GeForce RTX 3080"));
+        assert!(!blackwell("NVIDIA GeForce GTX 1080 Ti"));
+        assert!(!blackwell("NVIDIA RTX 5000 Ada Generation"));
+        assert!(!blackwell("NVIDIA Quadro RTX 5000"));
+        assert!(!blackwell("AMD Radeon RX 7900 XTX"));
+        assert!(!blackwell(""));
+    }
+
+    /// B12: the UMD version DXGI reports becomes NVIDIA's public driver
+    /// version by `(build % 10) * 10000 + revision` (617.42 → 61742, in the
+    /// policy's 61600..62100 range).
+    #[test]
+    fn nvidia_driver_version_from_umd_formula() {
+        use super::Host;
+        let umd = |build: u64, revision: u64| (build << 16) | revision;
+        assert_eq!(Host::nvidia_driver_version_from_umd(umd(26, 1664)), 61664);
+        assert_eq!(Host::nvidia_driver_version_from_umd(umd(26, 1742)), 61742);
+        assert_eq!(Host::nvidia_driver_version_from_umd(umd(26, 1600)), 61600);
+        assert_eq!(Host::nvidia_driver_version_from_umd(umd(26, 2100)), 62100);
+        assert_eq!(Host::nvidia_driver_version_from_umd(umd(25, 1742)), 51742);
+        assert_eq!(Host::nvidia_driver_version_from_umd(0), 0);
     }
 
     /// What is there of a range some of whose pages are not: those bytes,

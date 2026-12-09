@@ -720,6 +720,26 @@ mod tests {
         assert_eq!(run_pass(&base_rules), 0);
     }
 
+    /// B12: the NVIDIA shadow policy's host facts (Blackwell, driver
+    /// version) never enter the global build: only the one matched
+    /// program's `rules_for` digest takes them, so a driver update
+    /// invalidates that single entry (PARTIAL), never every kept
+    /// translation (FULL).
+    #[test]
+    fn nvidia_shadow_facts_stay_out_of_the_global_build() {
+        let before = build();
+        for (blackwell, driver) in [(true, Some(61742)), (false, Some(58180)), (true, None), (false, None)] {
+            victory_shader::emit::set_host_nvidia_shadow(blackwell, driver);
+            assert_eq!(build(), before, "the shadow policy's host facts must not change the global key");
+        }
+        // An unmatched container's rules are unchanged by the facts too.
+        let container = b"not a container";
+        let rules = victory_shader::emit::rules_for(container);
+        victory_shader::emit::set_host_nvidia_shadow(true, Some(61742));
+        assert_eq!(victory_shader::emit::rules_for(container), rules);
+        victory_shader::emit::set_host_nvidia_shadow(false, None);
+    }
+
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
         let mut files = Vec::new();
         for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -775,6 +795,11 @@ mod tests {
             "VICTORY_ATOMIC_SUB_LOOP",
             "VICTORY_PARTICLE_KNEE",
             "VICTORY_PORT_CBV",
+            // B12: keyed per program, not here in the global build: only the
+            // one matched shadow program's `rules_for` digest takes the
+            // override (with the Blackwell/driver facts), so changing it
+            // invalidates that entry alone (PARTIAL), never every entry.
+            "VICTORY_NVIDIA_SHADOW_REPLACE",
         ];
         const NOT_TRANSLATION: &[&str] = &[
             "VICTORY_WAVE_WHY",

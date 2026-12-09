@@ -437,32 +437,65 @@ pub(crate) fn bvh_no_hit_for(
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
-    #[cfg(test)]
-    if let Some(passes) = TEST_SHADER_OPT.with(std::cell::Cell::get) {
+    if let Some(passes) = SHADER_OPT_HERE.with(std::cell::Cell::get) {
         return passes & bitcode::opt::ALL;
     }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
 
-#[cfg(test)]
 thread_local! {
-    static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// [`with_shader_opt`]'s override for the current thread.
+    static SHADER_OPT_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Runs `f` with `shader_opt()` overridden to `passes` on the current thread
-/// (tests only; restores the previous override on unwind).
-#[cfg(test)]
+/// (restores the previous override on unwind). The per-hash NVIDIA shadow
+/// policy (B12, [`by_hash::shadow_od_policy`]) wraps the one matched
+/// program's translation in `with_shader_opt(0)`; the tests pick passes
+/// with it too. The override is per thread and per call: the global
+/// `shader_opt()` the shader cache keys its build by is never changed.
 pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
     struct Reset(Option<u32>);
     impl Drop for Reset {
         fn drop(&mut self) {
-            TEST_SHADER_OPT.with(|c| c.set(self.0));
+            SHADER_OPT_HERE.with(|c| c.set(self.0));
         }
     }
-    let prev = TEST_SHADER_OPT.with(|c| c.replace(Some(passes)));
+    let prev = SHADER_OPT_HERE.with(|c| c.replace(Some(passes)));
     let _guard = Reset(prev);
     f()
+}
+
+static HOST_NVIDIA_BLACKWELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The NVIDIA driver version in its public form (e.g. 61742 for 617.42;
+/// 0: not known).
+static HOST_NVIDIA_DRIVER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Tells the translator the host's NVIDIA facts for the per-hash shadow
+/// policy (B12, [`by_hash::shadow_od_policy`]): whether the adapter is a
+/// Blackwell GPU and its public driver version. Like [`set_host_nvidia`],
+/// called once the device is made.
+///
+/// Deliberately NOT part of [`host_settings`] (the global cache key): only
+/// the one matched program's [`rules_for`] digest takes these facts, so a
+/// driver update invalidates that single entry (PARTIAL), never every kept
+/// translation (FULL).
+pub fn set_host_nvidia_shadow(blackwell: bool, driver: Option<u32>) {
+    HOST_NVIDIA_BLACKWELL.store(blackwell, std::sync::atomic::Ordering::Relaxed);
+    HOST_NVIDIA_DRIVER.store(driver.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is an NVIDIA Blackwell ([`set_host_nvidia_shadow`]).
+pub(in crate::emit) fn host_nvidia_blackwell() -> bool {
+    HOST_NVIDIA_BLACKWELL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The host's NVIDIA driver version ([`set_host_nvidia_shadow`]), `None`
+/// when not known.
+pub(in crate::emit) fn host_nvidia_driver() -> Option<u32> {
+    let version = HOST_NVIDIA_DRIVER.load(std::sync::atomic::Ordering::Relaxed);
+    (version != 0).then_some(version)
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
@@ -692,6 +725,19 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::pair::keep_out(container);
     // (whether its rays are shadow rays: occluded while the structures are not built)
     lower::intersect::note_program(container);
+    // B12: the one shadow program on an affected Blackwell driver translates
+    // with the clean-up passes off (the `-Od` equivalent, `by_hash`'s policy);
+    // every other program keeps them. `rules_for` keys the same gate.
+    if by_hash::shadow_od_wanted(container) {
+        return with_shader_opt(0, || translate_with_retry(container));
+    }
+    translate_with_retry(container)
+}
+
+/// [`translate`]'s first-half retry: a program refused because the first
+/// half of an interpolation is read as data is translated once more with
+/// first halves evaluated as the pair they start.
+fn translate_with_retry(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
             lower::with_first_half_pairs(|| translate_plain(container))
