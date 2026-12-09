@@ -1786,6 +1786,12 @@ pub(crate) struct HostList {
     /// `placed_card_cbv` and `forward_fill` to return lock-free in O(1) on
     /// lists with no placed copies.
     has_placed: AtomicBool,
+    /// Set once a barrier (legacy `ResourceBarrier` or Enhanced `Barrier`) is
+    /// recorded straight into the native list, outside the deferred steps
+    /// (`settle`, `placed_card_cbv`, the indirect/budget scratch moves). Such
+    /// a list does real GPU work even when `untouched()` holds, so it must
+    /// never be left out of its submission (`skippable_for_submit`, A8).
+    has_direct_barrier: AtomicBool,
     /// The list that runs those transitions just before this one, taken from
     /// [`PRELUDES`] when needed and returned at reset (`VICTORY_PRELUDE_POOL`).
     prelude: Mutex<Option<Prelude>>,
@@ -6972,6 +6978,7 @@ impl Host {
                 has_twins: AtomicBool::new(false),
                 has_prelude_uploads: AtomicBool::new(false),
                 has_placed: AtomicBool::new(false),
+                has_direct_barrier: AtomicBool::new(false),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
@@ -8642,7 +8649,7 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false, false);
+        let _ = self.submit(runs, &[], false, false, false);
     }
 
     /// Runs a closed internal upload-only host list synchronously without
@@ -8691,7 +8698,7 @@ impl Host {
             None
         };
         let Some(bake_sync) = bake_sync else {
-            let _ = self.submit(&[list], &[], false, false);
+            let _ = self.submit(&[list], &[], false, false, false);
             return;
         };
         // Prepare all CPU->staging texture/CBV copies outside `self.submitted`
@@ -8783,7 +8790,7 @@ impl Host {
         let apart = split_send();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, parts, true, apart)
+            self.submit(&runs, parts, true, apart, true)
         };
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -8844,7 +8851,7 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], &[], true, false) else {
+        let Some((submitted, sent)) = self.submit(&[list], &[], true, false, false) else {
             return 0;
         };
         let number = sent.number;
@@ -9237,7 +9244,12 @@ impl Host {
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
-    fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool, publish: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+    ///
+    /// `title_runs`: the runs are the title's own detached lists (only then may
+    /// an empty one be left out, A8). Internal lists — the present's copy, bake
+    /// uploads, capture/compose/descriptor passes — come through `execute`,
+    /// `execute_sync_internal` and `execute_own` with this false.
+    fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool, publish: bool, title_runs: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         let called = std::time::Instant::now();
         #[cfg(feature = "tracy")]
         let _zone = victory_tracy::zone!("submit");
@@ -9492,6 +9504,13 @@ impl Host {
         } else {
             false
         };
+        // A8: leave empty title lists out of the submission (opt-in, off by
+        // default). Never while capturing frames, never the internal own list
+        // at run 0, never a run that planned a prelude (it carries texture
+        // transitions), and never the last run of a part — so every
+        // `ExecuteCommandLists` slice between the cuts keeps at least one list.
+        let skip_untouched = title_runs && skip_untouched_lists() && !capturing_frames();
+        let keep_last = if skip_untouched { skip_keep_last(&parts, runs.len()) } else { Vec::new() };
         for (run_idx, list) in runs.iter().enumerate() {
             let taken_flags = own.as_ref().and_then(|o| o.for_list(list));
             list.run_deferred(&mut batch, &air, |i| {
@@ -9500,7 +9519,9 @@ impl Host {
             firsts.push(lists.len());
             let uploads = list.prelude_uploads(&mut batch);
             let prelude_began = std::time::Instant::now();
+            let mut planned_here = false;
             if let Some(plan) = list.plan_prelude(uploads, need_cross_queue && run_idx == 0) {
+                planned_here = true;
                 if !publish {
                     let ptr = std::ptr::from_ref(*list) as usize;
                     if !prelude_seen.insert(ptr) {
@@ -9518,6 +9539,18 @@ impl Host {
                 let slot_idx = lists.len();
                 lists.push(None);
                 deferred_preludes.push((slot_idx, SendWork::CardSteps(rec)));
+            } else if skip_untouched
+                && !(own.is_some() && run_idx == 0)
+                && !planned_here
+                && !keep_last[run_idx]
+                && list.skippable_for_submit()
+            {
+                // Nothing recorded does any work (`run_deferred` had no steps,
+                // no direct barrier/query/indirect/marker either): leave the
+                // list out. It stays in `runs` for its allocator reset, and
+                // `firsts` keeps its entry, so the parts/cuts index structure
+                // is unchanged — a skipped run simply contributes no slot.
+                SKIPPED_UNTOUCHED.fetch_add(1, Ordering::Relaxed);
             } else {
                 lists.push(list.list.cast().ok());
             }
@@ -9850,6 +9883,12 @@ impl Host {
         let individual = false;
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
+            // A skipped empty title list (A8) contributes no slot: with
+            // per-list timing its group is empty, and there is nothing to send
+            // or measure. Never empty when the skip flag is off.
+            if group.is_empty() {
+                continue;
+            }
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
@@ -10605,6 +10644,7 @@ impl HostList {
         self.has_twins.store(false, Ordering::Relaxed);
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
+        self.has_direct_barrier.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -10876,6 +10916,7 @@ impl HostList {
                 D3D12_RESOURCE_STATES(before as i32),
                 D3D12_RESOURCE_STATES(wanted as i32),
             );
+            self.has_direct_barrier.store(true, Ordering::Relaxed);
             // SAFETY: an open list and a live texture.
             unsafe { self.list.ResourceBarrier(&[barrier]) };
         }
@@ -11436,6 +11477,45 @@ impl HostList {
             && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
+    /// Whether this list may be left out of its submission entirely (A8,
+    /// `VICTORY_SKIP_UNTOUCHED_LISTS=1`): nothing deferred does any work
+    /// ([`HostList::untouched`], which also means `run_deferred` had no steps
+    /// to run), and no work was recorded straight into the native list either
+    /// — a direct barrier, an occlusion query, an indirect execution (held or
+    /// already flushed), a marker/note, or a prelude upload. Conservative: any
+    /// doubt keeps the list in the submission. The card meter's timestamps are
+    /// diagnostics only and tolerate a list that never ran (`cardmeter::collect`
+    /// drops unchanged read-back pairs), so they do not guard this.
+    pub(crate) fn skippable_for_submit(&self) -> bool {
+        if self.has_direct_barrier.load(Ordering::Relaxed)
+            || self.holding.load(Ordering::Relaxed)
+            || self.has_prelude_uploads.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        // Occlusion queries are recorded into `self.queries` from `crate::list`
+        // (outside this file); its `Recording` keeps no emptiness accessor, so
+        // when the feature is on we conservatively skip nothing at all.
+        if crate::query::occlusion::enabled() {
+            return false;
+        }
+        if self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        if !self.notes.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            return false;
+        }
+        !self.has_recorded_work() && self.untouched()
+    }
+
+    /// For tests: mark a direct barrier as recorded, as the native-list
+    /// recording sites do (mirrors larp's `noted_barrier` test helper).
+    #[cfg(test)]
+    fn note_direct_barrier_for_test(&self) {
+        self.has_direct_barrier.store(true, Ordering::Relaxed);
+    }
+
     /// Notes an indirect execution, while device-removed data is kept
     /// ([`indirects`]).
     #[cfg(feature = "diagnostics")]
@@ -11623,6 +11703,9 @@ impl HostList {
         let host = host()?;
         shadow.refresh(self, src as u64, len as u64);
         let (buf, offset, gpu, was_in_cbv) = self.card_scratch_at(host, len as u64)?;
+        // A copy and its barriers go straight into the native list here (not
+        // deferred): the list does real work even if no step was deferred.
+        self.has_direct_barrier.store(true, Ordering::Relaxed);
         // SAFETY: open list; live buffers; offsets and lengths lie within both buffers.
         unsafe {
             let narrowed = place::narrow_place()
@@ -12072,6 +12155,9 @@ impl HostList {
             Dest: at + offset,
             Value: 0,
         });
+        // WriteBufferImmediate and its ordering barriers are recorded straight
+        // into the native list (both the Enhanced and the legacy path below).
+        self.has_direct_barrier.store(true, Ordering::Relaxed);
         if place::enhanced_batch_barriers()
             && let Some(list7) = self.list7.as_ref()
         {
@@ -12131,6 +12217,9 @@ impl HostList {
         else {
             return;
         };
+        // The budget's copy-back and its barriers go straight into the native
+        // list (both the Enhanced and the legacy path below).
+        self.has_direct_barrier.store(true, Ordering::Relaxed);
         if place::enhanced_batch_barriers()
             && let Some(list7) = self.list7.as_ref()
         {
@@ -12237,6 +12326,7 @@ impl HostList {
             .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
             .collect();
         if !barriers.is_empty() {
+            self.has_direct_barrier.store(true, Ordering::Relaxed);
             // SAFETY: an open list and live buffers this recording left in
             // `INDIRECT_ARGUMENT`.
             unsafe { self.list.ResourceBarrier(&barriers) };
@@ -12265,6 +12355,7 @@ impl HostList {
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
             D3D12_RESOURCE_STATE_COMMON,
         );
+        self.has_direct_barrier.store(true, Ordering::Relaxed);
         // SAFETY: an open list and a live buffer this recording left in
         // `INDIRECT_ARGUMENT`.
         unsafe { self.list.ResourceBarrier(&[barrier]) };
@@ -12624,6 +12715,59 @@ impl Split {
 fn submit_split_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_SPLIT").is_none_or(|v| v != "0"))
+}
+
+/// Whether empty title lists are left out of their submission (A8,
+/// `VICTORY_SKIP_UNTOUCHED_LISTS=1`). Off by default: enabling needs an A/B on
+/// the rig (`victory-submit` timings and a visual check that no real work was
+/// dropped). Only the exact value `1` turns it on.
+fn skip_untouched_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_skip_untouched(std::env::var_os("VICTORY_SKIP_UNTOUCHED_LISTS")))
+}
+
+/// Only the exact value `1` enables the skip (A8); unset or anything else is off.
+fn parse_skip_untouched(v: Option<std::ffi::OsString>) -> bool {
+    v.is_some_and(|v| v == "1")
+}
+
+/// Whether frames are being captured to PNG (`VICTORY_CAPTURE`, diagnostics):
+/// the analog of larp's `pix::capturing()`. While capturing, every list runs so
+/// the saved frame reproduces what the title submitted. No capture module (and
+/// no capture) in the plain build.
+fn capturing_frames() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::capture::folder().is_some()
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        false
+    }
+}
+
+/// Empty title lists left out of submissions since the last frame line
+/// (`SKIPPED_UNTOUCHED`, A8). Only grows while `skip_untouched_lists()` is on.
+static SKIPPED_UNTOUCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The runs that must still go to the card when empty lists are skipped (A8):
+/// the last run of each part (`parts` holds the boundaries where another part
+/// begins) and the last run of the submission. Keeping them guarantees every
+/// `ExecuteCommandLists` slice between the cuts derived from `firsts` holds at
+/// least one list, so skipping never produces an empty call — including on the
+/// `sender` path, which this file does not own. `firsts` still gets one entry
+/// per run, so the index structure is unchanged.
+fn skip_keep_last(parts: &[usize], nruns: usize) -> Vec<bool> {
+    let mut keep = vec![false; nruns];
+    for &n in parts {
+        if n > 0 && n <= nruns {
+            keep[n - 1] = true;
+        }
+    }
+    if nruns > 0 {
+        keep[nruns - 1] = true;
+    }
+    keep
 }
 
 /// The split of the preparing, per frame, for the frame-rate line.
@@ -14699,6 +14843,12 @@ impl Meter {
         crate::shadow::exact_line(frames);
         crate::descriptor::sync_line(frames);
         late_line(frames);
+        if skip_untouched_lists() {
+            let skipped = SKIPPED_UNTOUCHED.swap(0, Ordering::Relaxed) as f64 / frames;
+            tracing::info!(
+                "empty title lists left out of submissions per frame (VICTORY_SKIP_UNTOUCHED_LISTS=1): {skipped:.1}"
+            );
+        }
         crate::queue::behind_line(frames);
         crate::fence::line(frames);
         crate::streamline::line(frames);
@@ -17876,6 +18026,105 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         // `Step::Copy` in `next` prevents joining.
         b.defer_copy(0x2000 as *mut u8, 0x3000 as *const u8, 16);
         assert!(!super::joinable(std::iter::once(&a), &[&b]));
+    }
+
+    // ---- A8: skip untouched title lists (`VICTORY_SKIP_UNTOUCHED_LISTS`) ----
+
+    /// A fresh empty title list is skippable (unless occlusion queries are on,
+    /// which conservatively disables skipping); a direct barrier recorded into
+    /// the native list guards it without altering `untouched()`, and reset
+    /// clears the guard again.
+    #[test]
+    fn skippable_for_submit_guards_direct_barrier() {
+        let Some(host) = super::host() else { return };
+        let list = host.new_list().unwrap();
+        let baseline = !crate::query::occlusion::enabled();
+        assert!(list.untouched());
+        assert_eq!(list.skippable_for_submit(), baseline);
+        list.note_direct_barrier_for_test();
+        assert!(list.untouched(), "a direct barrier defers no step");
+        assert!(!list.skippable_for_submit());
+        list.close();
+        list.reset();
+        assert_eq!(list.skippable_for_submit(), baseline);
+    }
+
+    /// The real `indirect_common` recording site sets the direct-barrier guard
+    /// (legacy path; the Enhanced path records its barrier elsewhere).
+    #[test]
+    fn indirect_common_sets_direct_barrier_guard() {
+        use std::sync::atomic::Ordering;
+        let Some(host) = super::host() else { return };
+        if super::place::enhanced_batch_barriers() {
+            return;
+        }
+        let list = host.new_list().unwrap();
+        let Some(buf) = host.uav_buffer(4096) else { return };
+        list.indirect_readable(&buf);
+        list.indirect_common(&buf);
+        assert!(list.has_direct_barrier.load(Ordering::Relaxed));
+        assert!(!list.skippable_for_submit());
+    }
+
+    /// A held indirect execution guards the skip.
+    #[test]
+    fn skippable_for_submit_guards_held_indirect() {
+        let Some(host) = super::host() else { return };
+        let list = host.new_list().unwrap();
+        list.hold_indirect();
+        assert!(!list.skippable_for_submit());
+    }
+
+    /// A marker/note recorded into the list guards the skip (diagnostics).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn skippable_for_submit_guards_notes() {
+        let Some(host) = super::host() else { return };
+        let list = host.new_list().unwrap();
+        list.notes.lock().unwrap_or_else(|e| e.into_inner()).push(("a marker".to_string(), None));
+        assert!(list.untouched(), "a note defers no step");
+        assert!(!list.skippable_for_submit());
+    }
+
+    /// The flag is off by default and only the exact value `1` enables it.
+    #[test]
+    fn skip_untouched_lists_flag_parses_opt_in_off() {
+        assert!(!super::parse_skip_untouched(None));
+        assert!(!super::parse_skip_untouched(Some("0".into())));
+        assert!(!super::parse_skip_untouched(Some("true".into())));
+        assert!(!super::parse_skip_untouched(Some("".into())));
+        assert!(super::parse_skip_untouched(Some("1".into())));
+        // The test process does not set the variable: the feature is off.
+        assert!(!super::skip_untouched_lists());
+    }
+
+    /// Keeping the last run of each part (and of the submission) means a
+    /// skipped run contributes no slot yet every `ExecuteCommandLists` slice
+    /// between the cuts stays non-empty, and `firsts` keeps one entry per run.
+    #[test]
+    fn skip_keep_last_preserves_part_cuts() {
+        let keep = super::skip_keep_last(&[2, 4], 5);
+        assert_eq!(keep, vec![false, true, false, true, true]);
+        // Simulate `firsts`: a kept run pushes one slot, a skipped run none.
+        let mut firsts = Vec::new();
+        let mut len = 0usize;
+        for i in 0..5 {
+            firsts.push(len);
+            if keep[i] {
+                len += 1;
+            }
+        }
+        assert_eq!(firsts.len(), 5, "one firsts entry per run");
+        let cuts: Vec<usize> = [2, 4].iter().map(|&n| firsts[n]).chain([len]).collect();
+        let mut from = 0;
+        for to in cuts {
+            assert!(to > from, "no empty ExecuteCommandLists slice");
+            from = to;
+        }
+        // No parts: the whole submission is one part, its last run kept.
+        let keep = super::skip_keep_last(&[], 3);
+        assert_eq!(keep, vec![false, false, true]);
+        assert!(super::skip_keep_last(&[], 0).is_empty());
     }
 
     #[test]
