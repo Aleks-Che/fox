@@ -1,39 +1,27 @@
-//! Fingerprints the shader translator, so that cached translations
+//! Fingerprints what the shader translator is built from (its dependencies,
+//! the toolchain and the crates' manifests), so that cached translations
 //! (`src/shader_cache.rs`) last until the translator itself changes and not
-//! only until the next build of anything. Of the workspace's `Cargo.lock` only
-//! the packages the translator is built from count (`lockfile.rs`): a
-//! dependency added anywhere else no longer makes every player translate
-//! every shader again.
+//! only until the next build of anything. The translator's own sources are
+//! hashed at run time (`victory_shader::sources`, `shader_cache.rs`): a test
+//! or per-program data edit does not change this fingerprint. Of the
+//! workspace's `Cargo.lock` only the packages the translator is built from
+//! count (`lockfile.rs`): a dependency added anywhere else no longer makes
+//! every player translate every shader again.
 
 include!("lockfile.rs");
 
 use std::path::{Path, PathBuf};
 
-fn files(dir: &Path, out: &mut Vec<PathBuf>) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            files(&path, out);
-        } else {
-            out.push(path);
-        }
-    }
-}
-
 fn main() {
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates = here.join("..");
     let root = crates.join("..");
-    // The translator, what it is built from, and the form entries are kept in.
-    let mut all = vec![
+    // What the translator is built from, and the toolchain it is built with.
+    let all = [
         crates.join("victory-shader/Cargo.toml"),
-        here.join("src/shader_cache.rs"),
+        here.join("Cargo.toml"),
         root.join("rust-toolchain.toml"),
     ];
-    let source = crates.join("victory-shader/src");
-    println!("cargo:rerun-if-changed={}", source.display());
-    files(&source, &mut all);
-    all.sort();
     let mut hash = blake3::Hasher::new();
     for path in &all {
         println!("cargo:rerun-if-changed={}", path.display());
@@ -60,7 +48,7 @@ fn main() {
     hash.update(&(packages.len() as u64).to_le_bytes());
     hash.update(packages.as_bytes());
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
+    println!("cargo:rustc-env=VICTORY_TRANSLATOR_DEPS={}", hash.finalize().to_hex());
     precompile(&here);
 }
 

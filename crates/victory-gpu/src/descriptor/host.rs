@@ -2902,6 +2902,28 @@ impl HostHeap {
             tracing::warn!(error = %e, "host descriptor heap not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
+        // The loop report's buffer (diagnostics, `VICTORY_LOOP_REPORT`): the
+        // slot before the null one, the same in every heap, which shaders
+        // store through (`victory_shader::emit::loop_report_slot`). Reserved
+        // from the dynamic allocator when it falls in the dynamic range; the
+        // null filler past the dynamic slots is no one's to take. (With
+        // `VICTORY_VIEW_SPLIT_ADAPTIVE=1` the title's mirror may still reach
+        // a reserved last dynamic slot: a diagnostics-only combination.)
+        #[cfg(feature = "diagnostics")]
+        if !sampler && null != 0 && victory_shader::emit::loop_report() {
+            let slot = null - 1;
+            if slot >= h.count {
+                if slot < h.count + h.dynamic {
+                    let at = (slot - h.count) as usize;
+                    let mut guard = h.next.lock().unwrap_or_else(|e| e.into_inner());
+                    bitmap_set(&mut guard.1, at, 1);
+                    h.free.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                crate::loopreport::show(&h, slot);
+            } else {
+                tracing::warn!(slot, "loop report: its slot is a title slot in this heap; not shown");
+            }
+        }
         Some(h)
     }
 

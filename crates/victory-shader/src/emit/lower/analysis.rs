@@ -256,15 +256,9 @@ pub(super) fn lds_mesh_free() -> bool {
 /// 1.0.2.1, the interview and the store flashback). Every other program keeps the bounds:
 /// without them anywhere, the submitting thread waited 71 ms a frame for the card (median, RTX
 /// 5080; about 1 ms with them) and the frame rate halved.
-const FACE_PROGRAMS: [&str; 25] = [
-    "38a65783327c30b6", "60c4f9d76c3aed89", "3eed5349508763fb", "25c0eac2493ca478",
-    "f8425d3c03df62a0", "44679bc29abcf17a", "d603b4c3b6505026", "3931481a3e2ff49f",
-    "7031554d409c394f", "e72489e94f2e167a", "e52a6557e730c889", "c41ee78453b1eed8",
-    "fcbb2e25040a325b", "24a83bd1f400880f", "6b1ec09dad51d662", "95efe597345a9e17",
-    "e45172602f6280b6", "0709e8356abd9082", "e4576c6eca0f8ce3", "6831220e1ed5878f",
-    "433e7b2c5496ceea", "7de0f9db96ddd295", "3d65925d7cd4a39a", "7ae4af7c4309b836",
-    "e4a7e088c7780ce8",
-];
+/// The list is a data entry (`emit/by_hash/face_programs.rs`), keyed per program
+/// (`emit::rules_for`), not part of the translator's global source hash.
+use crate::emit::by_hash::face_programs::FACE_PROGRAMS;
 
 thread_local! {
     /// The 16 hex digits of the container being translated on this thread ([`with_program`]).
@@ -323,17 +317,17 @@ fn current_program() -> String {
     PROGRAM.with_borrow(String::clone)
 }
 
+/// The program [`with_program`] set on this thread as the 64-bit hash the
+/// loop report stores (`lower.rs`'s `count_iteration`); 0 outside it.
+pub(in crate::emit) fn current_program_hash() -> u64 {
+    PROGRAM.with_borrow(|p| u64::from_str_radix(p, 16).unwrap_or(0))
+}
+
 /// The reflections' programs (`sr_tracing:CS_RayPrePass_Opaque_SSR`, `sr_denoising:CS_TemporalResolve*`):
 /// in the wave-wide form they wrote garbage colour into every glossy surface (green floors, glitter in
 /// windows, 2026-11-28); left without it, as before that form, reflections are right.
-const WIDE_SKIP_DEFAULT: [&str; 20] = [
-    "068786c4b7e04851", "0ffd3b911e35e7d0", "1069ceb574bc92ca", "34992f2b65a789a5", "3c9d23fa83d63d43",
-    "4031c6c05fa7ec48", "441c0b3940ddfa2d", "6547aeeef562cc81", "7168dd781ca7efb9", "71883e40620a567a",
-    "780546beec578f2c", "81c535cf85fd9fd5", "cdaa46da629ca631",
-    // The indirect light's screen probes.
-    "0f9382de73901605", "5964b734c70b91eb", "be1e7049f0bd75d0", "c44697c4f620d86e", "ca91c1392fd098a4",
-    "d5f6125b52723fc9", "f76abe011ea678b3",
-];
+/// The list is a data entry (`emit/by_hash/wide_skip.rs`), keyed per program (`emit::rules_for`).
+use crate::emit::by_hash::wide_skip::WIDE_SKIP_DEFAULT;
 
 /// Whether the program being translated ([`with_program`]) is one of
 /// `VICTORY_WAVE_WIDE_FALLBACK_SKIP=<hash prefix>,...` (or `+`): no wave-wide last resort for it.
@@ -359,7 +353,9 @@ pub(in crate::emit) fn wide_fallback_skipped() -> bool {
 /// program: its 53 stages run all or none, so without it ray tracing stays off. Brought back
 /// for every refused program (`VICTORY_LDS_LAST_RESORT=1`) they cost 3.6 fps and left garbage
 /// in window reflections (play session 2026-11-28). A list of hashes picks others; `0`: none.
-const LAST_RESORT_DEFAULT: [&str; 1] = ["e63d22c4def9ba6a"];
+/// The default list is a data entry (`emit/by_hash/last_resort.rs`), keyed per program
+/// (`emit::rules_for`).
+use crate::emit::by_hash::last_resort::LAST_RESORT_DEFAULT;
 
 pub(in crate::emit) fn last_resort_wanted() -> bool {
     // `None`: every refused program.

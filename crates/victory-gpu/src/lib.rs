@@ -73,6 +73,8 @@ mod port_journal;
 mod port_rt;
 mod land;
 pub mod list;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod loopreport;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]

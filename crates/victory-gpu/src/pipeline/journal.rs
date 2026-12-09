@@ -26,7 +26,8 @@
 //! if it ends the run again.
 //!
 //! Taken from VIctibard 76952b302 (desp, fork PR #491: 8f070ad55, 3d6521bd3), GPL-3.0, as it is,
-//! with this tree's translator fingerprint (VICTORY_TRANSLATOR) in place of its source hash.
+//! with this tree's translator dependency fingerprint (VICTORY_TRANSLATOR_DEPS) in place of its
+//! source hash.
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -70,7 +71,7 @@ fn journal() -> Option<&'static Journal> {
                 tracing::warn!("VICTORY_PIPELINE_JOURNAL: no cache folder; journal off");
                 return None;
             };
-            Journal::open(dir, env!("VICTORY_TRANSLATOR"), process_running)
+            Journal::open(dir, env!("VICTORY_TRANSLATOR_DEPS"), process_running)
         })
         .as_ref()
 }

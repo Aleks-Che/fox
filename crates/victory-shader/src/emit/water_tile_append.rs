@@ -5,11 +5,10 @@ use std::ops::Range;
 use crate::native::{HwStage, NativeProgram};
 use crate::ShaderError;
 
-pub(super) const CONTAINER_ID: [u8; 16] = [
-    0xf5, 0xd1, 0x0c, 0xde, 0x74, 0x33, 0x37, 0x82, 0xf3, 0x0f, 0x9b, 0xb5, 0x56, 0xc0, 0x73, 0xd4,
-];
-const PROGRAM_ID: u64 = 0x377a_8d97_4fb8_631f;
-const PROGRAM_BYTES: usize = 2112;
+// The program's identity is a data entry (`by_hash/water_tile.rs`), keyed per
+// program (`emit::rules_for`); `CONTAINER_ID` stays named here for `translate`.
+pub(super) use super::by_hash::water_tile::CONTAINER_ID;
+use super::by_hash::water_tile::{PROGRAM_BYTES, PROGRAM_ID};
 
 pub(super) fn rewrite(native: &mut NativeProgram) -> Result<(), ShaderError> {
     if native.stage != HwStage::Cs || !native.wave64 || native.code.len() != PROGRAM_BYTES {

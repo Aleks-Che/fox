@@ -1,9 +1,12 @@
 //! Translated shaders kept on disk (decision 0003): under the configured
-//! cache folder, keyed by the container's content and by the translator
-//! (the BLAKE3 of its sources) and its settings, so a changed translator
-//! never serves an old translation. Entries go through
-//! `victory-pipeline`'s content-addressed cache, which writes them
-//! atomically; an entry that does not read back is translated again.
+//! cache folder, keyed by the container's content, by the translator (the
+//! BLAKE3 of its core sources, this file and its dependencies) and its
+//! settings, and by the rules that apply to the one program
+//! (`victory_shader::emit::rules_for`), so a changed translator never serves
+//! an old translation, while a change only some programs reach invalidates
+//! only those. Entries go through `victory-pipeline`'s content-addressed
+//! cache, which writes them atomically; an entry that does not read back is
+//! translated again.
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
@@ -22,11 +25,38 @@ static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+/// The translator's fingerprint: the BLAKE3 of its core sources
+/// (`victory_shader::sources`: the per-program rules and the scoped
+/// subsystems are not among them, each program's key takes its own,
+/// [`cached`]), of this file (the entries' encoding) and of what it is built
+/// from (`build.rs`'s `VICTORY_TRANSLATOR_DEPS`: the lock file's slice, the
+/// toolchain, the manifests). Computed at run time, so a test or data edit
+/// that `sources` does not hold leaves it as it was. Line endings are
+/// normalised, as they are in every checkout.
+fn translator_fingerprint() -> &'static str {
+    static FINGERPRINT: OnceLock<String> = OnceLock::new();
+    FINGERPRINT.get_or_init(|| {
+        let mut hash = blake3::Hasher::new();
+        for source in victory_shader::sources()
+            .iter()
+            .copied()
+            .chain([include_str!("shader_cache.rs")])
+        {
+            let bytes: Vec<u8> = source.bytes().filter(|&b| b != 13).collect();
+            hash.update(&(bytes.len() as u64).to_le_bytes());
+            hash.update(&bytes);
+        }
+        hash.update(env!("VICTORY_TRANSLATOR_DEPS").as_bytes());
+        hash.finalize().to_hex().to_string()
+    })
+}
+
 /// The folder of this translator's entries in the shader cache: `t-` and the
-/// first 16 hex digits of its fingerprint (`build.rs`). Each translator keeps
-/// its own so entries of older builds can be identified and cleared cleanly.
+/// first 16 hex digits of its fingerprint ([`translator_fingerprint`]). Each
+/// translator keeps its own so entries of older builds can be identified and
+/// cleared cleanly.
 pub fn translator_stamp() -> String {
-    format!("t-{}", &env!("VICTORY_TRANSLATOR")[..16])
+    format!("t-{}", &translator_fingerprint()[..16])
 }
 
 /// Keeps translated shaders in `dir` (under [`translator_stamp`]) from now on.
@@ -72,7 +102,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// translations an earlier run of the same executable had cached with the
 /// switch unset. The other switches the translator reads are in the key another
 /// way or change no translation: the tests check each of them.
-const KEYED: [&str; 54] = [
+const KEYED: [&str; 55] = [
     "VICTORY_WAVE_WIDE",
     "VICTORY_WATER_VOLUME_PORTALS",
     "VICTORY_WAVE_DEEP_SKIPS",
@@ -127,6 +157,7 @@ const KEYED: [&str; 54] = [
     "VICTORY_WAVE_PAIR_NOT",
     "VICTORY_MINMAX_NONZERO",
     "VICTORY_MED3_CLAMP",
+    "VICTORY_LOOP_REPORT",
 ];
 
 /// Unset can select a built-in policy while an explicitly empty value opts out.
@@ -140,9 +171,10 @@ fn append_setting_value(bytes: &mut Vec<u8>, value: Option<&std::ffi::OsStr>) {
     bytes.push(0);
 }
 
-/// What identifies a translation beside its container: the translator
-/// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
-/// what it was told of the host. Not our executable: a rebuild of anything
+/// What identifies a translation beside its container and its own rules
+/// ([`cached`]): the translator (the BLAKE3 of its core sources, this file and
+/// its dependencies, [`translator_fingerprint`]), the settings it runs with,
+/// and what it was told of the host. Not our executable: a rebuild of anything
 /// else used to translate every shader again.
 fn build() -> [u8; 32] {
     // The view heap's null slot differs by host GPU: a translation cached
@@ -157,7 +189,7 @@ fn build() -> [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
+        let mut bytes = translator_fingerprint().as_bytes().to_vec();
         bytes.extend_from_slice(&limit.to_le_bytes());
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
@@ -242,7 +274,10 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
             .map_err(|e| e.to_string())
     };
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => {
+            let rules = victory_shader::emit::rules_for(container);
+            cached(cache, &build(), &rules, container, translate)
+        }
         None => translate(container),
     }?;
     // Record static samplers in the deterministic cross-process list.
@@ -251,8 +286,9 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     Ok(shader)
 }
 
-/// The cache entry's converter: the build and the container in, the
-/// encoded translation out, retaining the shader for the caller.
+/// The cache entry's converter: the build, the program's rules and the
+/// container in ([`KEYED_BYTES`] bytes before the container), the encoded
+/// translation out, retaining the shader for the caller.
 struct Translate<F> {
     translate: F,
     produced: Mutex<Option<HostShader>>,
@@ -267,20 +303,26 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
         1
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
+        let shader = (self.translate)(&input[KEYED_BYTES..]).map_err(anyhow::Error::msg)?;
         let encoded = encode(&shader);
         *self.produced.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
         Ok(encoded)
     }
 }
 
+/// The key's bytes before the container: the build (32) and the rules that
+/// apply to the one program (32, `victory_shader::emit::rules_for`).
+const KEYED_BYTES: usize = 32 + 32;
+
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
+    rules: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
+    let input = [&build[..], &rules[..], container].concat();
+    debug_assert_eq!(input.len(), KEYED_BYTES + container.len());
     let mut converter = Translate {
         translate,
         produced: Mutex::new(None),
@@ -593,19 +635,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::open(dir.path()).unwrap();
         let build = [7u8; 32];
+        let rules = [0u8; 32];
         let container = b"a console container".as_slice();
         let runs = AtomicU64::new(0);
         let translate = |_: &[u8]| {
             runs.fetch_add(1, Ordering::Relaxed);
             Ok(shader())
         };
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &build, &rules, container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &build, &rules, container, translate), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 1, "the second came from disk");
 
         // Another build translates again.
-        assert_eq!(cached(&cache, &[8; 32], container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &[8; 32], &rules, container, translate), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 2);
+
+        // Other rules for the same container translate again too.
+        assert_eq!(cached(&cache, &build, &[9; 32], container, translate), Ok(shader()));
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
 
         // A damaged entry is a miss, translated and stored again.
         for e in walk(dir.path())
@@ -614,14 +661,63 @@ mod tests {
         {
             std::fs::write(e, b"VSH1 broken").unwrap();
         }
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
-        assert_eq!(runs.load(Ordering::Relaxed), 3);
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
-        assert_eq!(runs.load(Ordering::Relaxed), 3);
+        assert_eq!(cached(&cache, &build, &rules, container, translate), Ok(shader()));
+        assert_eq!(runs.load(Ordering::Relaxed), 4);
+        assert_eq!(cached(&cache, &build, &rules, container, translate), Ok(shader()));
+        assert_eq!(runs.load(Ordering::Relaxed), 4);
 
         // Failures are not stored.
         let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
-        assert!(cached(&cache, &build, b"other", fail).is_err());
+        assert!(cached(&cache, &build, &rules, b"other", fail).is_err());
+    }
+
+    /// A change only one program's rules reach invalidates only that program's
+    /// entry: the scoped subsystems and per-program tables are keyed per
+    /// program (`victory_shader::emit::rules_for`), not in the global build.
+    #[test]
+    fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [0xAAu8; 32];
+        // Four buckets: three programs a scoped subsystem reaches, one plain.
+        let containers: [&[u8]; 4] = [
+            b"bucket-own-bits",
+            b"bucket-intersect",
+            b"bucket-pair",
+            b"bucket-plain",
+        ];
+        let base_rules: [[u8; 32]; 4] = [[1u8; 32], [2u8; 32], [3u8; 32], [0u8; 32]];
+        let stub = |tag: u8| HostShader {
+            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
+            ..shader()
+        };
+        let runs = AtomicU64::new(0);
+        let run_pass = |rules: &[[u8; 32]; 4]| -> u64 {
+            let before = runs.load(Ordering::Relaxed);
+            for (i, &c) in containers.iter().enumerate() {
+                let tag = i as u8;
+                let translate = |_: &[u8]| {
+                    runs.fetch_add(1, Ordering::Relaxed);
+                    Ok(stub(tag))
+                };
+                let got = cached(&cache, &build, &rules[i], c, translate).unwrap();
+                assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
+            }
+            runs.load(Ordering::Relaxed) - before
+        };
+        // Cold pass: all 4 entries miss. Warm pass: all 4 hit on disk.
+        assert_eq!(run_pass(&base_rules), 4);
+        assert_eq!(run_pass(&base_rules), 0);
+        // Flipping one scoped bucket's rules misses exactly that 1 entry;
+        // the other 3 stay warm, and the mutated rules are warm on replay.
+        for bucket in 0..3 {
+            let mut mutated = base_rules;
+            mutated[bucket][0] ^= 0xFF;
+            assert_eq!(run_pass(&mutated), 1, "bucket {bucket} flip must miss exactly 1 entry");
+            assert_eq!(run_pass(&mutated), 0);
+        }
+        // An aux-only edit changes neither the build nor any rules: 0 misses.
+        assert_eq!(run_pass(&base_rules), 0);
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
@@ -651,6 +747,18 @@ mod tests {
         let plain_bytes = encode(&plain);
         assert_eq!(plain_bytes.len(), encoded_len(&plain));
         assert_eq!(decode(&plain_bytes), Some(plain));
+    }
+
+    #[test]
+    fn translator_stamp_names_this_translator() {
+        let stamp = translator_stamp();
+        assert!(stamp.starts_with("t-"));
+        assert_eq!(stamp.len(), 18);
+        assert!(stamp[2..].bytes().all(|b| b.is_ascii_hexdigit()));
+        // B1's one-time stamp change: the old folder stays on disk for
+        // rollback, but this translator no longer reads it.
+        assert_ne!(stamp, "t-a42ba4728dacddc4");
+        println!("translator stamp: {stamp}");
     }
 
     #[test]
@@ -684,7 +792,6 @@ mod tests {
             "VICTORY_PROBE",
             "VICTORY_REF_VS",
             "VICTORY_REF_PS",
-            "VICTORY_SHADER_SOURCE_HASH",
             "VICTORY_SHADER_SWITCHES",
             "VICTORY_REQUIRE_HW_GPU",
         ];

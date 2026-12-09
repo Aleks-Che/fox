@@ -81,6 +81,7 @@
 //!   It binds nothing.
 
 mod bitcode;
+pub(crate) mod by_hash;
 #[cfg(test)]
 mod census_tests;
 #[cfg(test)]
@@ -141,6 +142,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
+pub use by_hash::{NO_RULES, rules_for};
 pub use sampler::StaticSampler;
 pub use lower::{
     code_table_private, host_settings, int_native, lds_clamped, lds_clamped_mesh, null_view,
@@ -150,9 +152,9 @@ pub use lower::{
 pub use lower::intersect::shadow_rays_lit;
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MEMORY_REFUSED, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_CODE_TABLE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
+    LOOP_REPORT_ENTRIES, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MEMORY_REFUSED, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_CODE_TABLE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, SLOT_WAVE_SCRATCH, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_GROUPS_X, USER_GROUPS_Y, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK, WAVE_SCRATCH_BYTES,
-    constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    constants_raw, loop_report_read, loop_report_slot, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
 
 /// Whether atomic subtractions are written as compare-exchange loops
@@ -197,6 +199,20 @@ pub fn loop_limit() -> u32 {
         } else {
             lower::LOOP_LIMIT
         }
+    })
+}
+
+/// Whether a translated loop stopped by the iteration limit stores its
+/// program and console offset in the loop report's buffer
+/// ([`loop_report_slot`], `shader::Shader::report_loop`), which the host
+/// reads and names in its diagnostics report (`victory-gpu`'s `loopreport`):
+/// with the `diagnostics` feature and `VICTORY_LOOP_REPORT` set (not `0`).
+/// Part of the translation (the stores are emitted only with it): the shader
+/// cache keys on it (`KEYED`).
+pub fn loop_report() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_LOOP_REPORT").is_some_and(|v| v != "0")
     })
 }
 
@@ -529,14 +545,21 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
 pub const SWITCHES: &str = env!("VICTORY_SHADER_SWITCHES");
 
 /// Everything a translation depends on besides the container: the
-/// translator's own source (hashed at build time), the value of every
-/// `VICTORY_*` switch it reads, the host facts the device hands it (widest
-/// wave, view heap limit) and the settings above. The shader cache keys on
-/// this instead of on the whole executable, so a rebuild that leaves the
-/// translator alone keeps its translations. Call it after the device is made.
+/// translator's own core source (hashed at run time, [`crate::sources`]), the
+/// value of every `VICTORY_*` switch it reads, the host facts the device hands
+/// it (widest wave, view heap limit) and the settings above. The shader cache
+/// keys on this instead of on the whole executable, so a rebuild that leaves
+/// the translator alone keeps its translations. Call it after the device is made.
 pub fn translation_fingerprint() -> Vec<u8> {
     let mut out = Vec::new();
-    out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
+    let mut sources = blake3::Hasher::new();
+    for source in crate::sources() {
+        // Line endings as they are in every checkout.
+        let bytes: Vec<u8> = source.bytes().filter(|&b| b != 13).collect();
+        sources.update(&(bytes.len() as u64).to_le_bytes());
+        sources.update(&bytes);
+    }
+    out.extend_from_slice(sources.finalize().to_hex().as_bytes());
     out.push(u8::from(cfg!(feature = "diagnostics")));
     out.push(u8::from(cfg!(debug_assertions)));
     for name in SWITCHES.split(',').filter(|n| !n.is_empty()) {
@@ -757,16 +780,10 @@ const NO_WAVE32_LOWERING: &str = "no wave32 lowering for this wave64 program";
 
 /// These captured compute kernels already emitted Wave32 before the strict
 /// LDS analysis. Try that write-only policy only after normal lowering fails.
+/// The list is a data entry (`by_hash/write_only.rs`), keyed per program
+/// (`rules_for`).
 fn known_write_only_kernel(digest: [u8; 16]) -> bool {
-    matches!(
-        digest,
-              [0x2c, 0xf2, 0x1c, 0x78, 0xc9, 0x05, 0xae, 0xb6, 0xee, 0x3a, 0xe5, 0x6d, 0xed, 0x94, 0xa6, 0xf5] // CS_Classification_Water
-            | [0x49, 0x98, 0xaa, 0xd0, 0x74, 0x54, 0x01, 0x59, 0x85, 0x96, 0x0a, 0x4e, 0x1f, 0x56, 0x67, 0x85] // CS_ProjDecalReduceClassification_Scalarized
-            | [0xc0, 0xf4, 0xa2, 0x3c, 0xaa, 0xa3, 0xe2, 0x34, 0xdc, 0xac, 0x7c, 0x40, 0x4c, 0x57, 0x48, 0x57] // CS_Tree_BatchCull
-            | [0xfa, 0xf2, 0xf5, 0x39, 0xe1, 0x4d, 0x98, 0x63, 0x1b, 0x0b, 0xd8, 0x4a, 0x99, 0xbd, 0x3b, 0x83] // CS_VarianceFilterAlpha
-            | [0x6a, 0xc0, 0x3a, 0x0d, 0xa9, 0xb6, 0x80, 0x0d, 0xac, 0x87, 0x42, 0x32, 0x9d, 0x4f, 0x84, 0x82] // CS_Tree_BatchCull_ImposterOnly
-            | [0xd3, 0x2c, 0xbc, 0xbf, 0xff, 0x6a, 0x0c, 0x04, 0x80, 0xb5, 0x06, 0xd8, 0xf7, 0xd6, 0x58, 0xf9] // CS_CollisionRaytraced
-    )
+    by_hash::write_only::WRITE_ONLY_KERNELS.contains(&digest)
 }
 
 fn emit_with_loop_retry(
@@ -1440,62 +1457,9 @@ fn safe_single_wave_widen(
 /// translates it, with `VICTORY_WAVE_WIDE` unset. Off for every other program: that form puts
 /// group barriers inside branches and loops (see [`emit_once`]).
 fn wide_by_default(digest: &[u8; 16], threads: u32) -> bool {
-    const GROUPS_OF_64: [[u8; 16]; 17] = [
-        [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1],
-        [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c],
-        [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90],
-        [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6],
-        [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6],
-        // Four more programs of that shape, refused on RTX runs of 1.0.2.1
-        // ("no wave32 lowering", pipeline hashes 5e3dd99e0f067aee,
-        // ae0deeafe219c15c, a10179ab7eda0dc3, 57f1b81de55c2842): groups of 64,
-        // an LDS read and write in one lane-branch region; widened they
-        // translate (4, 5, 15 and 15 branches taken wave-wide).
-        [0xb3, 0x0a, 0x8c, 0x4e, 0xe5, 0x8b, 0x40, 0x88, 0x85, 0x61, 0xd5, 0x2b, 0x15, 0xa8, 0x0a, 0xe2],
-        [0x27, 0x7f, 0x65, 0x9e, 0x06, 0xf0, 0x2b, 0xa2, 0x68, 0x5a, 0xff, 0x1d, 0x0d, 0xf0, 0x3f, 0x5e],
-        [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa],
-        [0xe4, 0x91, 0x94, 0x2b, 0xdc, 0xb5, 0x01, 0x47, 0x3a, 0x9a, 0x4a, 0x00, 0xa0, 0xbd, 0x59, 0x33],
-        // CS_CollisionRaytraced
-        [0xd3, 0x2c, 0xbc, 0xbf, 0xff, 0x6a, 0x0c, 0x04, 0x80, 0xb5, 0x06, 0xd8, 0xf7, 0xd6, 0x58, 0xf9],
-        // The trees' instance culling (`InstanceCulling:CS_Tree_BatchCull`, its
-        // `_ImposterOnly`, `_ValidateInst` and `_ValidateInstInv`; pipeline hashes
-        // 55679a0547649d0b, 89d08e561897d4e5, 7c9a6a83826cdfac, 21f7ad7863620328),
-        // of the same shape. Refused, their dispatches were dropped in nearly every
-        // ten seconds of world (9, 1, and ~0 a frame; an RTX 5070 Ti, 2026-11-28)
-        // and trees and bushes showed only up close, and went again farther
-        // off. Widened they translate, validate and make RTX pipelines (7 and 8
-        // loop branches taken by each host wave together).
-        [0xc0, 0xf4, 0xa2, 0x3c, 0xaa, 0xa3, 0xe2, 0x34, 0xdc, 0xac, 0x7c, 0x40, 0x4c, 0x57, 0x48, 0x57],
-        [0x6a, 0xc0, 0x3a, 0x0d, 0xa9, 0xb6, 0x80, 0x0d, 0xac, 0x87, 0x42, 0x32, 0x9d, 0x4f, 0x84, 0x82],
-        [0xcc, 0x6a, 0x32, 0x5b, 0xc3, 0x17, 0xec, 0x87, 0x16, 0xde, 0xe7, 0x3f, 0x03, 0xd0, 0x2d, 0xf8],
-        [0xa2, 0xa8, 0x3b, 0x0c, 0x51, 0x01, 0xd1, 0xfe, 0x9e, 0xd2, 0x14, 0xd3, 0x3f, 0xb6, 0x76, 0xff],
-        // `CS_IrradianceCache_IntegrateIrradianceSH_cb05754f` (`#0a5d4f9047b3dce4`,
-        // groups of 64) performs a 5-stage LDS tree reduction across all 64 lanes
-        // followed by a bounded (<= 6 iterations) SH ringing-suppression loop
-        // (`002b68..002c98`) where `exec == -1` and every lane evaluates the exact
-        // same wave64-reduced scalar minimum and loop counter `v45`. Without
-        // wave-wide lowering it falls back to `local waves (APPROXIMATE, any mask)`,
-        // dropping the cross-half LDS barrier and masking `v_readlane(..., 32)` to
-        // lane 0, corrupting the 3D IrradianceCache SH buffer.
-        [0xeb, 0x1c, 0x06, 0x2c, 0xf6, 0xb4, 0x91, 0xb7, 0xf4, 0xaf, 0xa6, 0x5b, 0xd8, 0x1f, 0x0e, 0x48],
-        // Two of the ray-tracing structure builder's 53 programs (pipeline hashes
-        // 28918b7150a7aad5 and caa78b8ca62bc3d6; local run 2026-11-28, 32ecacfa): groups of
-        // 64, per-lane loops writing LDS that other lanes read, inside per-lane skips
-        // (`s_cbranch_execz`). Refused on 32-lane hosts, so the builder stayed off; widened
-        // they translate for waves of 32 (3 branches taken wave-wide each). One console wave
-        // is the whole group, so the group barriers meet exactly its two host waves.
-        [0xba, 0x30, 0x55, 0x38, 0xe2, 0x8d, 0x41, 0x4c, 0xaf, 0x39, 0xa5, 0x1a, 0x4b, 0xc2, 0xf3, 0x08],
-        [0xd6, 0x35, 0x3b, 0xf6, 0xdf, 0x15, 0xff, 0x8e, 0xc4, 0xaa, 0xae, 0xc1, 0x0d, 0xbf, 0x39, 0x74],
-    ];
-    const GROUPS_OF_128: [[u8; 16]; 1] =
-        [[0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6]];
-    // The builder's third (pipeline hash e63d22c4def9ba6a): eight console waves to a group,
-    // eight rounds of a 4-bit ballot that the first lane of each console wave counts
-    // (`s_bcnt1`) inside a skip; 8 branches taken wave-wide, its host waves meeting per console
-    // wave, the ballots exchanged with the whole group where every thread of it is
-    // (`lower::once_per_thread`).
-    const GROUPS_OF_512: [[u8; 16]; 1] =
-        [[0xcf, 0xde, 0x86, 0x1e, 0x43, 0xde, 0x13, 0x88, 0xac, 0x25, 0xea, 0x24, 0xdf, 0xce, 0xdc, 0xd8]];
+    // The tables are data entries (`by_hash/wide_groups.rs`), keyed per program
+    // (`rules_for`), not part of the translator's global source hash.
+    use by_hash::wide_groups::{GROUPS_OF_64, GROUPS_OF_128, GROUPS_OF_512};
     match threads {
         64 => GROUPS_OF_64.contains(digest),
         128 => GROUPS_OF_128.contains(digest),
@@ -1540,18 +1504,9 @@ fn widens_exec(native: &NativeProgram) -> bool {
 /// For finding which folded program does what: `VICTORY_WAVE_FOLDED_ONLY=<text>,<text>...`
 /// folds only containers holding one of the texts (a program name, `CS_ShadowRender`...),
 /// `VICTORY_WAVE_FOLDED_SKIP=<text>,...` none that hold one. Unset, the skip list is
-/// [`UNFOLDED_BY_DEFAULT`]; set empty (`VICTORY_WAVE_FOLDED_SKIP=`), nothing is skipped.
-///
-/// The particle light atlas programs (`ptfx_CS_lightAtlas_Sprite` and `_Trail`, game
-/// build 1.0.2.1) are clustered-lighting loops: the wave takes the min and max of its
-/// lanes' light-grid cells, ORs its lanes' light masks one 32-light word at a time and
-/// walks the set bits (`s_ff1`), each lane taking only the lights of its own mask. Every
-/// wave operation is a union, so each 32-lane half doing it on its own (`local waves`)
-/// gives every lane the same lights: exact, no LDS, no barrier. Folded they hold 2 x 129
-/// VGPRs a host lane (past the 255 an NVIDIA thread has, so they spill) and walk the
-/// 64-lane union with both halves' work in every step: 13 to 124 ms a frame of card time
-/// indoors on an RTX 5070, where many lights meet many particles.
-const UNFOLDED_BY_DEFAULT: &[&str] = &["lightAtlas"];
+/// [`UNFOLDED_BY_DEFAULT`] (a data entry, `by_hash/unfolded.rs`, keyed per program);
+/// set empty (`VICTORY_WAVE_FOLDED_SKIP=`), nothing is skipped.
+use by_hash::unfolded::UNFOLDED_BY_DEFAULT;
 
 fn fold_named(c: &Container) -> bool {
     type Texts = std::sync::OnceLock<Option<Vec<String>>>;

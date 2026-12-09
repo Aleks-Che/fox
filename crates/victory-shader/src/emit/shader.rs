@@ -117,6 +117,38 @@ pub fn program_key(container: &[u8]) -> u32 {
         .fold(0x811C_9DC5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
 }
 
+/// Entries of the loop report's buffer ([`loop_report_slot`]), a power of
+/// two; an entry is four dwords.
+pub const LOOP_REPORT_ENTRIES: u32 = 1 << 16;
+
+/// The view-heap slot of the loop report's buffer ([`super::loop_report`]):
+/// the slot before the heap's null slot ([`view_heap_limit`]), the same in
+/// every shader translated under one limit. The host reserves it and shows
+/// the buffer there, writable (`victory-gpu`'s `loopreport`); where it does
+/// not, the slot is null and the stores do nothing.
+pub fn loop_report_slot() -> u32 {
+    view_heap_limit().saturating_sub(1)
+}
+
+/// What the loop at console offset `offset` of program `hash` stores when a
+/// lane of it is stopped by the iteration limit: the entry it stores to,
+/// and the entry's dwords (the hash's halves, the offset, and the three
+/// exclusive-ored with a mark, by which [`loop_report_read`] tells an entry
+/// two programs wrote at once from a whole one).
+pub fn loop_report_entry(hash: u64, offset: u32) -> (u32, [u32; 4]) {
+    let (hi, lo) = ((hash >> 32) as u32, hash as u32);
+    let entry = (lo ^ offset.wrapping_mul(0x9e37_79b1)) & (LOOP_REPORT_ENTRIES - 1);
+    (entry, [hi, lo, offset, hi ^ lo ^ offset ^ LOOP_REPORT_MARK])
+}
+
+const LOOP_REPORT_MARK: u32 = 0x4c4f_4f50;
+
+/// The program and loop offset of a loop report entry, if it is whole
+/// ([`loop_report_entry`]).
+pub fn loop_report_read(d: [u32; 4]) -> Option<(u64, u32)> {
+    (d[3] == d[0] ^ d[1] ^ d[2] ^ LOOP_REPORT_MARK).then(|| (u64::from(d[0]) << 32 | u64::from(d[1]), d[2]))
+}
+
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -624,6 +656,26 @@ impl Shader {
             &[index, s, n],
         );
         self.annotate(block, h, props.0, props.1)
+    }
+
+    /// Stores, in `block`, the loop report's entry of the loop at console
+    /// offset `offset` of program `hash` ([`loop_report_entry`]) through the
+    /// view at [`loop_report_slot`]. Every lane that gets here stores the
+    /// same dwords.
+    pub fn report_loop(&mut self, block: usize, hash: u64, offset: u32) {
+        let (entry, d) = loop_report_entry(hash, offset);
+        let slot = self.m.i32(loop_report_slot());
+        let (s, n) = (self.m.bool(false), self.m.bool(false));
+        let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
+        // (a raw buffer, writable)
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
+        let at = self.m.i32(entry * 16);
+        let undef = self.m.undef(self.t.i32);
+        let [d0, d1, d2, d3] = d.map(|x| self.m.i32(x));
+        let (all, align) = (self.m.i8(15), self.m.i32(4));
+        let void = self.t.void;
+        self.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, d0, d1, d2, d3, all, align]);
     }
 
     /// The finished container.

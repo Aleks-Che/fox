@@ -1226,6 +1226,7 @@ pub(crate) fn log(frames: f64) {
          the busiest stores (left out/changed): {}",
         crate::titlewrite::busiest()
     );
+    crate::loopreport::report();
     // Where the wall clock of a frame goes: the phases of a frame, the
     // processor time of the whole process, and what each submitting and
     // recording thread did.

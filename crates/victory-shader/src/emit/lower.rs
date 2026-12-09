@@ -14998,6 +14998,22 @@ impl<'a> Lower<'a> {
         let limit = self.s.m.i32(limit);
         let over = self.s.m.cmp(c, p, next, limit);
         self.s.m.tag(over, Tag::Counter);
+        if super::loop_report() {
+            // The loop report: the lanes the limit stops here say which
+            // program and loop, in a block only they run. The back edge
+            // then leaves from the block after it (`self.cur`), and the
+            // count's phi incoming follows it there.
+            let stop = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, next, limit) };
+            let at = self.begin_guarded(Some(stop));
+            let offset = self.x.p.blocks[to].offset as u32;
+            self.s.report_loop(self.cur, analysis::current_program_hash(), offset);
+            self.end_guarded(at, &[]);
+            if let Some((_, incoming)) = self.counters.get_mut(&to)
+                && let Some(last) = incoming.last_mut()
+            {
+                last.1 = self.cur;
+            }
+        }
         over
     }
 
