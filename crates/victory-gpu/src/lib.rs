@@ -15,6 +15,8 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+#[cfg(all(windows, feature = "aftermath"))]
+mod aftermath;
 #[cfg(windows)]
 mod ahead;
 #[cfg(windows)]

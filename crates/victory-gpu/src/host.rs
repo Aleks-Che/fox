@@ -1149,9 +1149,16 @@ pub fn on_failure(report: fn(&str) -> !) {
 /// diagnostics build names the command).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
+    // Whether the device was found removed: Aftermath waits for its dump.
+    #[cfg(feature = "aftermath")]
+    let mut removed = false;
     if let Some(host) = host() {
         // SAFETY: a plain query.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
+            #[cfg(feature = "aftermath")]
+            {
+                removed = true;
+            }
             text.push_str(&format!("; device removed: {e}"));
             log_removal_context();
         }
@@ -1167,6 +1174,12 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     // Tests have no log: the reason goes to their output.
     #[cfg(test)]
     eprintln!("host GPU failure: {text}");
+    // The card driver's dump of the fault, if Aftermath is on: written by
+    // a thread of the driver's, which the end of the process would cut off.
+    #[cfg(feature = "aftermath")]
+    if removed {
+        crate::aftermath::wait_dump();
+    }
     match ON_FAILURE.get() {
         Some(report) => report(&text),
         None => std::process::abort(),
@@ -1361,6 +1374,10 @@ fn create() -> windows::core::Result<Host> {
                 tracing::warn!("crash tracing asked for and not there: no device-removed data settings");
             }
         }
+        // NVIDIA's Aftermath takes no device made before it was enabled
+        // (`VICTORY_AFTERMATH=<folder>`, the `aftermath` feature).
+        #[cfg(feature = "aftermath")]
+        crate::aftermath::enable();
         let mut device: Option<ID3D12Device> = None;
         // Diagnostics: the software adapter, on which a shader's wild access
         // is an access violation in this process (a crash report with the
@@ -1384,6 +1401,9 @@ fn create() -> windows::core::Result<Host> {
         } else {
             device
         };
+        // The driver tracks the resources made after this (Aftermath).
+        #[cfg(feature = "aftermath")]
+        crate::aftermath::initialize(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);

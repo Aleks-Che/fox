@@ -9,6 +9,11 @@
 //! (`report_unhandled`, which the runtime calls ahead of the title's own)
 //! and appended to the crash log, with the title's last debug output, which
 //! often states the reason. Panics of ours go to the crash log too.
+//!
+//! The title's watchdog ends the process with a write to address 0 when its
+//! frame loop has stood still for 30 s; `VICTORY_STACKS_AT_KILL=1` (off by
+//! default, a diagnostics build) dumps every other thread's stack on that
+//! kill, once, to name what the loop was stuck in.
 
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
@@ -17,8 +22,8 @@ use windows_sys::Win32::Foundation::{
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
-    RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD, M128A,
+    RtlLookupFunctionEntry, RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -488,6 +493,34 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     EXCEPTION_CONTINUE_SEARCH
 }
 
+/// A write to address 0: how the title kills itself on purpose. Its
+/// watchdog writes there 30 s after the frame loop stops (`+0x23cf683`,
+/// `mov dword ptr [0], 0x4d8bd421`), which reads as a crash.
+fn writes_zero(record: &EXCEPTION_RECORD) -> bool {
+    record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        && record.NumberParameters >= 2
+        && record.ExceptionInformation[0] == 1
+        && record.ExceptionInformation[1] == 0
+}
+
+/// `VICTORY_STACKS_AT_KILL=1`: on the first such write, every other
+/// thread's stack, to name what the frame loop was stuck in. Once only:
+/// the kill is reported twice (first-chance, then unhandled), and the
+/// second report must not dump again.
+fn stacks_at_kill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let on =
+        *ON.get_or_init(|| std::env::var_os("VICTORY_STACKS_AT_KILL").is_some_and(|v| v == "1"));
+    first_kill(on, &DONE)
+}
+
+/// The first kill with the switch on: `done` is swapped so no later kill
+/// dumps again. With the switch off nothing is consumed.
+fn first_kill(on: bool, done: &std::sync::atomic::AtomicBool) -> bool {
+    on && !done.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// For an unhandled-exception filter: reports the exception that is about
 /// to end the process, and appends it to the crash log.
 ///
@@ -634,6 +667,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             "  saved {address:#x}+{len:#x} to {} ({saved:?})",
             file.display()
         );
+    }
+    // The title's watchdog kill (a write to address 0): name what every
+    // other thread was stuck in, once (`VICTORY_STACKS_AT_KILL=1`). The
+    // stacks themselves are a diagnostics build's; without it, nothing.
+    if writes_zero(record) && stacks_at_kill() {
+        #[cfg(feature = "diagnostics")]
+        crate::stacks::dump_stacks();
     }
 }
 
@@ -1450,5 +1490,95 @@ mod tests {
             assert_eq!(instruction_bytes(end as usize), "0f 01 fd");
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn writes_zero_names_only_a_write_to_address_zero() {
+        // SAFETY: a zeroed EXCEPTION_RECORD is valid.
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        record.ExceptionCode = EXCEPTION_ACCESS_VIOLATION;
+        record.NumberParameters = 2;
+        record.ExceptionInformation[0] = 1;
+        record.ExceptionInformation[1] = 0;
+        assert!(writes_zero(&record));
+        // A read of address 0 is not the kill.
+        record.ExceptionInformation[0] = 0;
+        assert!(!writes_zero(&record));
+        // An execute of address 0 is not the kill either.
+        record.ExceptionInformation[0] = 8;
+        assert!(!writes_zero(&record));
+        record.ExceptionInformation[0] = 1;
+        // A write elsewhere is not the kill.
+        record.ExceptionInformation[1] = 8;
+        assert!(!writes_zero(&record));
+        record.ExceptionInformation[1] = 0;
+        // Too few parameters to say what was accessed.
+        record.NumberParameters = 1;
+        assert!(!writes_zero(&record));
+        record.NumberParameters = 0;
+        assert!(!writes_zero(&record));
+        record.NumberParameters = 2;
+        // Another exception is not the kill.
+        record.ExceptionCode = EXCEPTION_BREAKPOINT;
+        assert!(!writes_zero(&record));
+        record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+        assert!(!writes_zero(&record));
+    }
+
+    #[test]
+    fn stacks_at_kill_dumps_once_only() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let done = AtomicBool::new(false);
+        assert!(first_kill(true, &done));
+        assert!(!first_kill(true, &done));
+        assert!(!first_kill(true, &done));
+        // Off: nothing is consumed, so a later kill still dumps once.
+        let done = AtomicBool::new(false);
+        assert!(!first_kill(false, &done));
+        assert!(!done.load(Ordering::Relaxed));
+        assert!(first_kill(true, &done));
+        assert!(!first_kill(true, &done));
+    }
+
+    /// In a child process of the next test: a thread writes to address 0
+    /// (the title's watchdog kill), with the handlers installed and
+    /// `VICTORY_STACKS_AT_KILL=1` set by the parent.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn stacks_at_kill_child() {
+        if std::env::var_os("VICTORY_STACKS_AT_KILL_CHILD").is_none() {
+            return;
+        }
+        crate::report_crashes();
+        // A parked thread for the dump to name.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let parked = std::thread::spawn(move || {
+            rx.recv().ok();
+        });
+        // SAFETY: the write to address 0 faults on purpose: it is the kill
+        // the title's watchdog makes (`mov dword ptr [0], 0x4d8bd421`).
+        unsafe { std::ptr::null_mut::<u32>().write_volatile(0x4d8b_d421) };
+        // Not reached: the fault ends the process.
+        tx.send(()).ok();
+        parked.join().ok();
+    }
+
+    /// The kill dumps the stacks of the other threads exactly once: the
+    /// first-chance report and the unhandled one both see the write to 0.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_write_to_zero_dumps_the_stacks_once() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "crash::tests::stacks_at_kill_child", "--nocapture"])
+            .env("VICTORY_STACKS_AT_KILL", "1")
+            .env("VICTORY_STACKS_AT_KILL_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "the kill ends the process");
+        let text = String::from_utf8_lossy(&out.stderr);
+        let dumps = text.matches("VIctory: stacks of ").count();
+        assert_eq!(dumps, 1, "{text}");
+        // The kill itself is reported as a write to address 0.
+        assert!(text.contains("write 0x0"), "{text}");
     }
 }

@@ -44,6 +44,10 @@ diagnostics = [
 # thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
 # plain build, where every zone compiles to nothing.
 tracy = ["victory-gpu/tracy"]
+# NVIDIA Aftermath crash dumps (`VICTORY_AFTERMATH=<folder>`): the card
+# driver's record of a fault, taken by `GFSDK_Aftermath_Lib.x64.dll` (shipped
+# separately, never committed). Off in the plain build.
+aftermath = ["victory-gpu/aftermath"]
 
 [lints]
 workspace = true

@@ -31,6 +31,11 @@ tempfile.workspace = true
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
+# NVIDIA Aftermath crash dumps (`VICTORY_AFTERMATH=<folder>`): the card
+# driver's record of a fault, taken by `GFSDK_Aftermath_Lib.x64.dll` (shipped
+# separately, never committed). Off in the plain build, where nothing of it
+# is compiled or loaded.
+aftermath = []
 # A Tracy profiler client (`victory-tracy`): zones, frame marks, plots and
 # thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
 # plain build, where every zone compiles to nothing.

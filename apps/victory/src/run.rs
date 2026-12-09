@@ -457,11 +457,19 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Start only after setup succeeds, immediately before title code can run.
+    // The guard joins its worker before the mapped image is released.
+    let _title_watchdog = quiet_title_watchdog(
+        image.base(),
+        &hash,
+        std::env::var("VICTORY_TITLE_WATCHDOG").ok().as_deref(),
+    );
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    drop(_title_watchdog);
     println!("title exited with {code}");
     Ok(())
 }
@@ -611,6 +619,82 @@ fn pokes_for(list: &str, title: &str, size: usize) -> Vec<(usize, u8)> {
         .filter_map(|(rva, byte)| Some((hex(rva)?, u8::try_from(hex(byte)?).ok()?)))
         .filter(|&(rva, _)| rva < size)
         .collect()
+}
+
+/// `VICTORY_TITLE_WATCHDOG=0`: the title's watchdog is told to quit. It ends
+/// the process when its heartbeat has not changed for 30 one-second ticks,
+/// by writing to address 0 (`+0x23cf683`, which reads as a crash); a stall
+/// the frame loop does not cause (stream-in, a long driver call) still trips
+/// it. The quit flag is set again every half second, as the title may clear
+/// it while it starts. Off by default: with it a real hang stays a hang
+/// instead of ending. `VICTORY_STACKS_AT_KILL=1` names where every thread
+/// stands when the kill comes anyway.
+#[cfg(windows)]
+struct QuietTitleWatchdog {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl Drop for QuietTitleWatchdog {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            // Wake the worker immediately; joining guarantees it can no longer
+            // touch the mapped image when run returns and drops it.
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Sets the quit flag again every half second until stopped: the title may
+/// clear it while it starts.
+#[cfg(windows)]
+fn keep_quitting(flag: &std::sync::atomic::AtomicU8, stop: &std::sync::atomic::AtomicBool) {
+    while !stop.load(std::sync::atomic::Ordering::Acquire) {
+        flag.fetch_or(1, std::sync::atomic::Ordering::SeqCst);
+        std::thread::park_timeout(std::time::Duration::from_millis(500));
+    }
+}
+
+/// The guard that keeps the title's watchdog quit flag set, when
+/// `VICTORY_TITLE_WATCHDOG` is `0` and the build is the one the flag was
+/// found in; `None` (nothing done) otherwise.
+#[cfg(windows)]
+fn quiet_title_watchdog(base: usize, hash: &str, asked: Option<&str>) -> Option<QuietTitleWatchdog> {
+    if !asked.is_some_and(|v| v.trim() == "0") {
+        return None;
+    }
+    let Some(flag) = victory_loader::watchdog_quit_flag(base, hash) else {
+        eprintln!(
+            "VICTORY_TITLE_WATCHDOG=0: the title's watchdog is not where it is in 1.0.2.1; left alone"
+        );
+        return None;
+    };
+    println!("watchdog       the title's 30 s watchdog is told to quit (VICTORY_TITLE_WATCHDOG=0)");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_stop = std::sync::Arc::clone(&stop);
+    let worker = std::thread::Builder::new()
+        .name("victory-watchdog-off".to_owned())
+        .spawn(move || {
+            // SAFETY: the guard joins this worker before the mapped image is
+            // dropped, so this writable byte remains valid for the worker's life.
+            let byte = unsafe { &*(flag as *const std::sync::atomic::AtomicU8) };
+            keep_quitting(byte, &worker_stop);
+        });
+    match worker {
+        Ok(worker) => Some(QuietTitleWatchdog {
+            stop,
+            worker: Some(worker),
+        }),
+        Err(error) => {
+            eprintln!(
+                "VICTORY_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}"
+            );
+            None
+        }
+    }
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.
@@ -876,6 +960,92 @@ mod poke_tests {
         assert_eq!(pokes_for("off", GTA, 0x8000000), []);
         assert_eq!(pokes_for(launchers, GTA, 0x1000), []);
         assert_eq!(pokes_for("@71b6330:1", GTA, 0x8000000), []);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod quiet_title_watchdog_tests {
+    use super::{QuietTitleWatchdog, keep_quitting, quiet_title_watchdog};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    };
+
+    const GTA: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+    /// Waits (up to 3 s) for the quit flag's bit 0 to become `want`.
+    fn wait_for_flag(flag: &AtomicU8, want: u8) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while flag.load(Ordering::SeqCst) & 1 != want && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(flag.load(Ordering::SeqCst) & 1, want, "the quit flag");
+    }
+
+    #[test]
+    fn dropping_the_guard_stops_and_joins_its_worker() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker_finished = Arc::clone(&finished);
+        let worker = std::thread::spawn(move || {
+            while !worker_stop.load(Ordering::Acquire) {
+                std::thread::park();
+            }
+            worker_finished.store(true, Ordering::Release);
+        });
+
+        drop(QuietTitleWatchdog {
+            stop,
+            worker: Some(worker),
+        });
+        assert!(finished.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn the_quit_flag_is_set_again_every_half_second() {
+        let flag = Arc::new(AtomicU8::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (worker_flag, worker_stop) = (Arc::clone(&flag), Arc::clone(&stop));
+        let worker = std::thread::spawn(move || keep_quitting(&worker_flag, &worker_stop));
+        wait_for_flag(&flag, 1);
+        // The title clears the flag while it starts: it must come back.
+        flag.store(0, Ordering::SeqCst);
+        wait_for_flag(&flag, 1);
+        stop.store(true, Ordering::Release);
+        worker.thread().unpark();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_dropped_guard_writes_to_the_flag_no_more() {
+        let flag = Arc::new(AtomicU8::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (worker_flag, worker_stop) = (Arc::clone(&flag), Arc::clone(&stop));
+        let worker = std::thread::spawn(move || keep_quitting(&worker_flag, &worker_stop));
+        let guard = QuietTitleWatchdog {
+            stop,
+            worker: Some(worker),
+        };
+        wait_for_flag(&flag, 1);
+        drop(guard);
+        // The worker is joined: nothing sets the flag again after the drop.
+        flag.store(0, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        assert_eq!(flag.load(Ordering::SeqCst), 0, "written after the drop");
+    }
+
+    #[test]
+    fn unset_or_other_values_leave_the_watchdog_alone() {
+        for asked in [None, Some(""), Some("1"), Some("off"), Some("00"), Some(" 1")] {
+            assert!(quiet_title_watchdog(0, GTA, asked).is_none(), "{asked:?}");
+        }
+    }
+
+    #[test]
+    fn another_build_is_left_alone() {
+        // The hash is checked before any of the image is read.
+        assert!(quiet_title_watchdog(0, "0123456789abcdef", Some("0")).is_none());
     }
 }
 

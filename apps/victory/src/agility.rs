@@ -12,6 +12,12 @@
 //! delay-loads `d3d12.dll`, [`init`] runs at the top of `main()` before
 //! `d3d12.dll` loads, probing `D3D12\D3D12Core.dll` first and otherwise
 //! matching `System32\D3D12Core.dll` (clamped to [`TESTED`]).
+//!
+//! `VICTORY_AGILITY=0|off|system` asks for Windows' own runtime instead of
+//! the staged one, so a device removal that goes with the Agility SDK's
+//! runtime can be told from one that does not. On Windows 10 our Shader
+//! Model 6.6 shaders then do not run (the inbox runtime stops at 6.5);
+//! [`init`] says so. Unset or any other value keeps the staged runtime.
 
 #![allow(non_upper_case_globals)]
 
@@ -104,26 +110,63 @@ fn os_runtime() -> u32 {
         .map_or(4, |v| v.min(TESTED))
 }
 
+/// `VICTORY_AGILITY=0|off|system` (trimmed, case-sensitive): Windows' own
+/// runtime is asked for. Unset or any other value keeps the staged one.
+fn agility_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim(), "0" | "off" | "system"))
+}
+
+/// The staged `D3D12\D3D12Core.dll`'s own SDK version, if it is an Agility
+/// SDK runtime at all.
+fn staged_version(bytes: &[u8]) -> Option<u32> {
+    agility_version(bytes).or_else(|| exported_sdk_version(bytes))
+}
+
+/// The SDK version to ask Windows for. A staged file of another version
+/// than 620 is asked for as it is: asking 620 of a 1.618 or 1.614 file makes
+/// Windows refuse Direct3D 12 altogether (`D3D12_ERROR_INVALID_REDIST`,
+/// 0x887E0003). With the off switch, or no staged runtime, Windows' own.
+fn chosen_version(off: bool, staged: Option<&[u8]>) -> u32 {
+    if off {
+        return os_runtime();
+    }
+    staged.and_then(staged_version).unwrap_or_else(os_runtime)
+}
+
+/// What the off switch says: the reason, and what is lost with it.
+fn off_message(version: u32, value: &str) -> String {
+    format!(
+        "D3D12 runtime: asking Windows for SDK version {version} (VICTORY_AGILITY={value}): \
+         the staged Agility runtime is left out; on Windows 10 our Shader Model 6.6 \
+         shaders then do not run (the inbox runtime stops at 6.5)"
+    )
+}
+
 /// Sets [`D3D12SDKVersion`] to match `D3D12\D3D12Core.dll` beside `victory.exe`
 /// if present, or Windows' inbox `System32\D3D12Core.dll` otherwise.
+/// `VICTORY_AGILITY=0|off|system` always takes Windows' own.
 ///
 /// Must be called at the very top of `main()`, before anything triggers the
 /// delay-loaded import of `d3d12.dll`.
 pub fn init() {
+    let asked = std::env::var("VICTORY_AGILITY").ok();
+    let off = agility_off(asked.as_deref());
     let core = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")));
-    let version = match core.as_deref().map(std::fs::read) {
-        Some(Ok(bytes)) => agility_version(&bytes)
-            .or_else(|| exported_sdk_version(&bytes))
-            .unwrap_or_else(|| {
-                println!(
-                    "D3D12\\D3D12Core.dll is not a D3D12 Agility SDK runtime: Windows' own is used."
-                );
-                os_runtime()
-            }),
-        _ => os_runtime(),
-    };
+    let staged = core.as_deref().and_then(|c| std::fs::read(c).ok());
+    if !off && staged.as_deref().is_some_and(|b| staged_version(b).is_none()) {
+        println!(
+            "D3D12\\D3D12Core.dll is not a D3D12 Agility SDK runtime: Windows' own is used."
+        );
+    }
+    let version = chosen_version(off, staged.as_deref());
+    if off {
+        println!(
+            "{}",
+            off_message(version, asked.as_deref().map(str::trim).unwrap_or("0"))
+        );
+    }
     D3D12SDKVersion.store(version, Ordering::Release);
 }
 
@@ -155,5 +198,54 @@ mod tests {
         let win10: u32 = 10 << 16;
         fake[12..16].copy_from_slice(&win10.to_le_bytes());
         assert_eq!(agility_version(&fake), None);
+    }
+
+    /// A fake `D3D12Core.dll` whose `VS_FIXEDFILEINFO` names SDK version `minor`.
+    fn fake_runtime(minor: u32) -> Vec<u8> {
+        let mut fake = vec![0u8; 32];
+        fake[4..8].copy_from_slice(&0xFEEF_04BD_u32.to_le_bytes());
+        fake[12..16].copy_from_slice(&((1u32 << 16) | minor).to_le_bytes());
+        fake
+    }
+
+    #[test]
+    fn the_off_switch_parses_0_off_system_only() {
+        for value in ["0", "off", "system", " 0 ", " off "] {
+            assert!(agility_off(Some(value)), "{value:?}");
+        }
+        // Unset and anything else (1 included) keeps the staged runtime.
+        for value in [None, Some(""), Some("1"), Some("on"), Some("00"), Some("Off")] {
+            assert!(!agility_off(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn without_a_staged_runtime_windows_own_is_asked_for() {
+        assert_eq!(chosen_version(false, None), os_runtime());
+    }
+
+    #[test]
+    fn the_off_switch_takes_windows_own_even_with_a_staged_runtime() {
+        assert_eq!(chosen_version(true, Some(&fake_runtime(620))), os_runtime());
+        assert_eq!(chosen_version(true, None), os_runtime());
+    }
+
+    #[test]
+    fn a_staged_runtime_of_another_version_is_asked_for_as_it_is() {
+        // Asking 620 of a 1.618 or 1.614 file makes Windows refuse Direct3D 12
+        // altogether (0x887E0003): the file's own version is asked for.
+        assert_eq!(chosen_version(false, Some(&fake_runtime(620))), 620);
+        assert_eq!(chosen_version(false, Some(&fake_runtime(618))), 618);
+        assert_eq!(chosen_version(false, Some(&fake_runtime(614))), 614);
+        // A file that is no Agility runtime: Windows' own.
+        assert_eq!(chosen_version(false, Some(b"not a dll")), os_runtime());
+    }
+
+    #[test]
+    fn the_off_log_names_the_reason_and_what_is_lost() {
+        let text = off_message(614, "0");
+        assert!(text.contains("VICTORY_AGILITY=0"), "{text}");
+        assert!(text.contains("614"), "{text}");
+        assert!(text.contains("Shader Model 6.6"), "{text}");
     }
 }
