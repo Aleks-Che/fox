@@ -34,7 +34,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[derive(Parser)]
 #[command(
     name = "victory",
-    version,
+    version = concat!(env!("VICTORY_VERSION"), " (", env!("VICTORY_GIT_COMMIT"), ", ", env!("VICTORY_GIT_DATE"), ")"),
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {

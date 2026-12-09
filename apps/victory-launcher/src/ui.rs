@@ -167,6 +167,19 @@ const ID_BTN_RESET: i32 = 505;
 // Status panel
 const ID_STATUS_MAIN: i32 = 601;
 const ID_STATUS_HINT: i32 = 602;
+const ID_STATUS_VERSION: i32 = 603;
+
+/// Build identification: package version, git revision and its commit date,
+/// embedded by `build.rs`. Shown in the window title and the status panel so a
+/// deployed build can be told apart from another of the same version.
+fn version_string() -> String {
+    format!(
+        "v{} · {} · {}",
+        env!("VICTORY_VERSION"),
+        env!("VICTORY_GIT_COMMIT"),
+        env!("VICTORY_GIT_DATE")
+    )
+}
 
 struct AppState {
     launcher_dir: PathBuf,
@@ -1272,7 +1285,10 @@ pub fn run() {
     let pos_x = ((scr_w - win_w) / 2).max(20);
     let pos_y = ((scr_h - win_h) / 2).max(10);
 
-    let title = wide("VIctory Launcher — Мега-пак Волны 1–5A (Win10/11, DLSS / AMD FSR)");
+    let title = wide(&format!(
+        "VIctory Launcher — Мега-пак Волны 1–5A (Win10/11, DLSS / AMD FSR) · {}",
+        version_string()
+    ));
     let hwnd = unsafe {
         CreateWindowExW(
             ex_style,
@@ -1601,9 +1617,11 @@ pub fn run() {
     create_ctrl(hwnd, inst, "BUTTON", "Сброс", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 654, 642, 114, 32, ID_BTN_RESET, font_normal, dpi);
 
     // Always-visible Status panel
-    create_ctrl(hwnd, inst, "BUTTON", "Состояние", 0, BS_GROUPBOX as u32, 12, 688, 756, 76, 0, font_bold, dpi);
+    create_ctrl(hwnd, inst, "BUTTON", "Состояние", 0, BS_GROUPBOX as u32, 12, 688, 756, 84, 0, font_bold, dpi);
     let label_status_main = create_ctrl(hwnd, inst, "STATIC", "", 0, SS_LEFT, 24, 708, 732, 20, ID_STATUS_MAIN, font_bold, dpi);
     let label_status_hint = create_ctrl(hwnd, inst, "STATIC", "", 0, SS_LEFT, 24, 732, 732, 20, ID_STATUS_HINT, font_normal, dpi);
+    let label_status_version = create_ctrl(hwnd, inst, "STATIC", "", 0, SS_LEFT, 24, 752, 732, 16, ID_STATUS_VERSION, font_normal, dpi);
+    set_text(label_status_version, &format!("Версия: {}", version_string()));
 
     let mut state = Box::new(AppState {
         launcher_dir,

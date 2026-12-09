@@ -14,6 +14,7 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    embed_version();
     let is_windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     let is_msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     if is_windows && is_msvc {
@@ -29,5 +30,36 @@ fn main() {
         std::fs::write(&def, "EXPORTS\nD3D12SDKVersion DATA\nD3D12SDKPath DATA\n")
             .expect("write victory-exports.def");
         println!("cargo:rustc-link-arg-bin=victory={}", def.display());
+    }
+}
+
+/// Build identification for `victory --version`: package version plus the git
+/// revision and its commit date (same scheme as the launcher). The semantic
+/// version stays the workspace's so the shader-cache fingerprint does not move;
+/// the git revision tells two builds of the same version apart.
+fn embed_version() {
+    use std::process::Command;
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".into());
+    println!("cargo:rustc-env=VICTORY_VERSION={version}");
+    let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default())
+        .join("..")
+        .join("..");
+    let git = |args: &[&str]| -> Option<String> {
+        let out = Command::new("git").args(args).current_dir(&root).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+        (!s.is_empty()).then_some(s)
+    };
+    let commit = git(&["rev-parse", "--short=7", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    let date = git(&["log", "-1", "--format=%cs"]).unwrap_or_else(|| "unknown".into());
+    println!("cargo:rustc-env=VICTORY_GIT_COMMIT={commit}");
+    println!("cargo:rustc-env=VICTORY_GIT_DATE={date}");
+    for rel in [".git/HEAD", ".git/logs/HEAD"] {
+        let p = root.join(rel);
+        if p.exists() {
+            println!("cargo:rerun-if-changed={}", p.display());
+        }
     }
 }
