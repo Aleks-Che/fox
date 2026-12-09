@@ -41,6 +41,10 @@ pub(crate) const DRIVER_CACHE_PARTS: usize = 10;
 /// a run (or another tool) started meanwhile and one is the warm's own.
 const PROCESSES: usize = 8;
 
+/// NVIDIA's driver has no per-executable cache-part limit, so more processes
+/// may compile at once (the AMD-safe [`PROCESSES`] cap does not apply to it).
+const NVIDIA_PROCESSES: usize = 24;
+
 /// Counts other running processes with this executable's file name (AMD's
 /// driver cache parts are keyed per file name).
 /// PHASE2_HOOK: can delegate to `victory_hle::known_pipelines::others_of_this_executable()` once exposed.
@@ -88,11 +92,25 @@ fn others_of_this_executable() -> usize {
 /// The processes, and the threads in each, for `jobs` pipelines at once while
 /// `others` other processes of this executable run: `asked`
 /// (`VICTORY_WARM_PROCESSES`), else at most [`PROCESSES`] and no more than
-/// the driver's cache parts left (at least one).
+/// the driver's cache parts left (at least one). The AMD-safe path.
 fn processes_and_threads(jobs: usize, others: usize, asked: Option<usize>) -> (usize, usize) {
+    processes_and_threads_for(jobs, others, asked, false)
+}
+
+/// As [`processes_and_threads`], with the NVIDIA raise: on NVIDIA the driver
+/// keeps no per-executable cache parts, so up to [`NVIDIA_PROCESSES`] processes
+/// compile at once (the `others` headroom does not apply). AMD and unknown hosts
+/// keep the `<= 8` process invariant ([`PROCESSES`], [`DRIVER_CACHE_PARTS`]).
+fn processes_and_threads_for(jobs: usize, others: usize, asked: Option<usize>, nvidia: bool) -> (usize, usize) {
     let jobs = jobs.max(1);
     let processes = asked
-        .unwrap_or_else(|| DRIVER_CACHE_PARTS.saturating_sub(1 + others).min(PROCESSES))
+        .unwrap_or_else(|| {
+            if nvidia {
+                NVIDIA_PROCESSES
+            } else {
+                DRIVER_CACHE_PARTS.saturating_sub(1 + others).min(PROCESSES)
+            }
+        })
         .clamp(1, jobs);
     (processes, jobs.div_ceil(processes))
 }
@@ -143,13 +161,17 @@ pub fn run(
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    // NVIDIA has no driver-cache-part limit: more pipelines (and processes) at
+    // once. AMD and unknown hosts keep the conservative default and the <= 8
+    // process invariant (the driver throws its cache past 10 processes).
+    let nvidia = known::nvidia_host();
+    let jobs = jobs.unwrap_or(if nvidia { cores } else { cores * 2 / 3 }).max(1);
     let others = others_of_this_executable();
     let asked = std::env::var("VICTORY_WARM_PROCESSES")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok());
-    let (processes, threads) = processes_and_threads(jobs, others, asked);
-    if processes + 1 + others > DRIVER_CACHE_PARTS {
+    let (processes, threads) = processes_and_threads_for(jobs, others, asked, nvidia);
+    if !nvidia && processes + 1 + others > DRIVER_CACHE_PARTS {
         println!(
             "warning: {processes} processes with this one and {others} others of this program: past {DRIVER_CACHE_PARTS} at once, AMD's driver keeps what a process compiles where no run reads it"
         );
@@ -400,7 +422,7 @@ fn make(dir: &Path, these: &str, threads: usize) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::processes_and_threads;
+    use super::{NVIDIA_PROCESSES, PROCESSES, processes_and_threads, processes_and_threads_for};
 
     /// At most eight processes, fewer while others of this program run, as many
     /// at once as asked; `VICTORY_WARM_PROCESSES` wins.
@@ -412,5 +434,25 @@ mod tests {
         assert_eq!(processes_and_threads(4, 0, None), (4, 1));
         assert_eq!(processes_and_threads(21, 0, Some(21)), (21, 1));
         assert_eq!(processes_and_threads(0, 0, None), (1, 1));
+    }
+
+    /// The AMD-safe path keeps `<= 8` processes whatever the job count; the
+    /// NVIDIA raise lifts the cap (no driver-cache-part limit) but an explicit
+    /// `VICTORY_WARM_PROCESSES` still wins on both.
+    #[test]
+    fn only_nvidia_lifts_the_process_cap_amd_keeps_eight() {
+        // AMD / unknown: never past PROCESSES by default, even with many jobs.
+        assert_eq!(processes_and_threads_for(64, 0, None, false), (PROCESSES, 8));
+        assert_eq!(processes_and_threads_for(64, 3, None, false), (6, 11));
+        assert!(processes_and_threads_for(1000, 0, None, false).0 <= PROCESSES);
+        // NVIDIA: up to NVIDIA_PROCESSES, the `others` headroom does not apply.
+        assert_eq!(processes_and_threads_for(64, 0, None, true), (NVIDIA_PROCESSES, 3));
+        assert_eq!(processes_and_threads_for(64, 12, None, true), (NVIDIA_PROCESSES, 3));
+        assert_eq!(processes_and_threads_for(8, 0, None, true), (8, 1));
+        // An explicit count wins on both paths.
+        assert_eq!(processes_and_threads_for(64, 0, Some(3), true), (3, 22));
+        assert_eq!(processes_and_threads_for(64, 0, Some(3), false), (3, 22));
+        // The AMD invariant the existing test guards is the default path.
+        assert_eq!(processes_and_threads(64, 0, None), processes_and_threads_for(64, 0, None, false));
     }
 }

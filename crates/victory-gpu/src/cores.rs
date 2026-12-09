@@ -2,6 +2,21 @@
 //! of cores. `cpu_sets` and `keep_on_fast_cores` are fxceless/victory-fork's
 //! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this).
 
+/// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
+/// Used to cap the pipeline compiler worker count so concurrent driver
+/// compiles (~0.5 GB working set each) do not exhaust memory on 16-32 GiB PCs.
+pub(crate) fn total_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: `dwLength` is initialized to the struct's exact size.
+    let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    mem.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0 {
+        Some(mem.ullTotalPhys >> 30)
+    } else {
+        None
+    }
+}
+
 /// The system's processor sets of group 0: each one's id and its efficiency
 /// class (higher is faster).
 fn cpu_sets() -> Vec<(u32, u8)> {

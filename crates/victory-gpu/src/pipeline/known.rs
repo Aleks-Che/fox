@@ -482,6 +482,27 @@ pub fn made_for() -> String {
 /// GPL-3.0-or-later.
 pub const DRIVER_CACHE_PARTS: usize = 10;
 
+/// Whether the primary hardware adapter is NVIDIA's (PCI vendor 0x10DE).
+/// `victory warm` raises its process parallelism only on NVIDIA, keeping AMD's
+/// driver-cache-part limit ([`DRIVER_CACHE_PARTS`], at most 8 processes).
+/// Unknown, software or no adapter: false (the conservative AMD-safe path).
+pub fn nvidia_host() -> bool {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4};
+    // SAFETY: a DXGI factory and adapter description query; no device is made.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+            return false;
+        };
+        let Ok(adapter) = factory.EnumAdapters1(0) else {
+            return false;
+        };
+        let Ok(desc) = adapter.GetDesc1() else {
+            return false;
+        };
+        desc.VendorId == 0x10DE && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0
+    }
+}
+
 /// The other running processes with this program's file name (the driver's
 /// cache parts are per file name).
 pub fn others_of_this_executable() -> usize {

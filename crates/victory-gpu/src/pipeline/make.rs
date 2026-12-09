@@ -21,7 +21,7 @@
 //! before their first dispatch, outside that frame budget: a missed head
 //! blendshape mapping leaves subsequent head skinning without its inputs.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -65,6 +65,15 @@ pub(crate) struct Pending {
     required_initialization: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// Whether this is a quad-mask variant of another pipeline (the title's
+    /// dithered fade-in). A draw does not wait for such a variant by default
+    /// ([`quad_variant_waits`]); it is drawn with the base pipeline meanwhile.
+    /// NOTE: the variant *producer* (a mask pixel stage, `quad_mask_ps`) lives
+    /// in the shader translator and `pipeline/host.rs`/`draw.rs`, outside this
+    /// change's scope, so no pipeline is marked a variant yet; the wait policy
+    /// and prewarm below are wired for when it lands. Prewarm today warms the
+    /// eligible base pipelines that can take a variant ([`takes_quad_mask`]).
+    quad_variant: bool,
 }
 
 /// Per-pipeline wait/notify gate so finishing one pipeline wakes only threads
@@ -336,7 +345,65 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
     None
 }
 
+/// Parses `VICTORY_LEAVE_OUT` hashes (with an optional `0x`/`0X` prefix) into
+/// the valid 16-hex-digit shader hashes and the invalid non-empty entries.
+/// Invalid entries are returned so the caller can log and ignore them rather
+/// than fail: a typo in one hash must not disable the whole list.
+fn parse_leave_out(value: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let mut hashes = Vec::new();
+    let mut invalid = Vec::new();
+    for raw in value.unwrap_or_default().split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let hash = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token)
+            .to_ascii_lowercase();
+        if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !hashes.contains(&hash) {
+                hashes.push(hash);
+            }
+        } else {
+            invalid.push(token.to_owned());
+        }
+    }
+    (hashes, invalid)
+}
+
+/// Shader hashes whose pipelines are skipped via `VICTORY_LEAVE_OUT=<hash>[,...]`.
+/// Invalid non-empty entries are logged once and ignored (never fatal).
+fn leave_out_hashes() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        let value = std::env::var("VICTORY_LEAVE_OUT").ok();
+        let (hashes, invalid) = parse_leave_out(value.as_deref());
+        if !invalid.is_empty() {
+            tracing::warn!(
+                invalid = ?invalid,
+                valid = hashes.len(),
+                "VICTORY_LEAVE_OUT ignored invalid shader hash entries"
+            );
+        }
+        if !hashes.is_empty() {
+            tracing::info!(hashes = ?hashes, "VICTORY_LEAVE_OUT: pipelines of these shader hashes are left out");
+        }
+        hashes
+    })
+}
+
+/// Whether any of `shaders` carries a hash named in `hashes` ([`leave_out_hashes`]).
+fn named_in_leave_out(shaders: &[Arc<Shader>], hashes: &[String]) -> bool {
+    !hashes.is_empty() && shaders.iter().any(|s| hashes.contains(&s.hash))
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    if named_in_leave_out(shaders, leave_out_hashes()) {
+        tracing::info!(shaders = ?shaders, "pipeline left out: named in VICTORY_LEAVE_OUT");
+        return Some("named in VICTORY_LEAVE_OUT");
+    }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
         let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
@@ -448,6 +515,7 @@ impl Pending {
             used: AtomicBool::new(false),
             reported_pending: AtomicBool::new(false),
             created_at: Instant::now(),
+            quad_variant: false,
         }
     }
 
@@ -545,6 +613,16 @@ impl Pending {
             }
         }
         if finished {
+            // The warm manifest keeps this pipeline's library name against its
+            // key; `verify` checks the name it was described under against the
+            // entry an earlier run of this build left.
+            let name = super::library::take_last_name();
+            if super::manifest::mode() == super::manifest::Mode::Verify
+                && let Some(expected) = super::manifest::expected(&self.key)
+            {
+                super::manifest::verified(&self.key, &expected, name.as_deref());
+            }
+            super::manifest::note(&self.key, name);
             for s in &self.shaders {
                 s.let_dxil_go();
             }
@@ -755,6 +833,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let first_use = !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed);
     if first_use {
         super::library::note_used(&p.key);
+        // Only graphics pipelines a draw asked for go into the drawn hot subset.
+        if p.graphics.is_some() {
+            super::library::note_drawn(&p.key);
+        }
     }
     if p.made.get().is_none() && p.retry_waits() {
         return None;
@@ -808,6 +890,151 @@ fn compute_waits() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_COMPUTE_WAIT").is_none_or(|v| v != "0"))
 }
 
+/// Stop retaining previously-drawn graphics pipelines once Windows commit
+/// headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM. The same floor
+/// pauses quad-mask variant prewarm retention ([`super::make`]'s quad gate).
+const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
+/// How often the commit guard is re-sampled as pipelines are started early.
+const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
+static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
+static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
+static DRAWN_CHECKS: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_KEEP_DRAWN_PIPELINES`: off for `0|off|false|no` (trimmed, so `=0 `
+/// from a `.cmd` reads correctly); on otherwise.
+fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether `VICTORY_PRELOAD`'s value asks for a preload run: only `1` (or `on`,
+/// `true`, `yes`), case and surrounding whitespace ignored. Anything else,
+/// empty and `0 ` among them, is a normal run.
+fn preload_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// Whether the drawn-pipeline hot subset is kept resident: on unless
+/// `VICTORY_KEEP_DRAWN_PIPELINES=0`, and never for a preload run
+/// (`VICTORY_PRELOAD=1`), which leaves before any input.
+pub(crate) fn keep_drawn_pipelines_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let preload = preload_asked(std::env::var("VICTORY_PRELOAD").ok().as_deref());
+        !preload && parse_keep_drawn_pipelines(std::env::var("VICTORY_KEEP_DRAWN_PIPELINES").ok().as_deref())
+    })
+}
+
+/// Whether the commit headroom is below the drawn-retention floor.
+fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
+    headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
+}
+
+/// Re-samples the commit guard; once headroom is low, drawn-pipeline and
+/// quad-mask variant retention pauses for the run, warned of once. Reuses the
+/// residency commit sampling (`available_commit`/`commit_left`/`commit_growth`
+/// behind [`crate::residency::commit_close`], the same 4 GiB floor).
+fn refresh_drawn_commit_guard() {
+    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+        return;
+    }
+    if crate::residency::commit_close() {
+        DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
+        if commit_warn_once(&DRAWN_COMMIT_WARNED) {
+            tracing::warn!(
+                floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
+                "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
+            );
+        }
+    }
+}
+
+/// Whether this is the first low-commit notice: the warning is logged once.
+fn commit_warn_once(warned: &AtomicBool) -> bool {
+    !warned.swap(true, Ordering::Relaxed)
+}
+
+/// Whether the drawn hot subset stays resident: the feature is on, the commit
+/// guard has not tripped, and an earlier run drew with this pipeline.
+fn keeps_drawn_resident(enabled: bool, commit_low: bool, drawn_before: bool) -> bool {
+    enabled && !commit_low && drawn_before
+}
+
+/// Whether an earlier run's draw asked for the graphics pipeline with `key`
+/// (`drawn-pipelines.txt`). Read once; the commit guard is sampled here and on
+/// a stride as pipelines are started early ([`early`]).
+fn drawn_before(key: &str) -> bool {
+    static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
+    DRAWN
+        .get_or_init(|| {
+            refresh_drawn_commit_guard();
+            let drawn = super::library::drawn_keys();
+            if keep_drawn_pipelines_enabled() {
+                tracing::info!(
+                    count = drawn.len(),
+                    "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (VICTORY_KEEP_DRAWN_PIPELINES=0 to disable)"
+                );
+            }
+            drawn
+        })
+        .contains(key)
+}
+
+/// Whether a draw waits for its quad-mask variant being made
+/// (`VICTORY_QUAD_VARIANT_WAIT=1`, the earlier behaviour). By default it does
+/// not: a variant not made yet is made by the workers, and the draw covers the
+/// pixels the mask would leave out with the base pipeline for the frames until
+/// then. Waiting on the title thread cost 0.3-1.8 s per variant in one run.
+fn quad_variant_waits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_QUAD_VARIANT_WAIT").as_deref() == Ok("1");
+        if on {
+            tracing::info!("pipelines: draws wait for their quad mask variant being made (VICTORY_QUAD_VARIANT_WAIT)");
+        }
+        on
+    })
+}
+
+/// Whether to prewarm the quad-mask participants (`VICTORY_QUAD_PREWARM=1`,
+/// opt-in: guessing variants caused real creations on warm starts). Prewarmed
+/// pipelines are kept resident, paused below the 4 GiB commit floor (the same
+/// guard as drawn retention, [`DRAWN_LOW_COMMIT_HEADROOM_BYTES`]).
+fn quad_prewarm() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_QUAD_PREWARM").as_deref() == Ok("1");
+        if on {
+            tracing::info!("pipelines: quad mask participants are prewarmed at creation (VICTORY_QUAD_PREWARM)");
+        }
+        on
+    })
+}
+
+/// Whether a draw can set the quad sample mask with this pipeline (the title's
+/// dithered fade-in): depth-tested, a 32-bit depth format, triangles, one
+/// sample. Most pipelines of that kind never get a variant asked for, so this
+/// only gates the opt-in prewarm, never correctness.
+fn takes_quad_mask(g: &GraphicsState) -> bool {
+    g.depth.DepthEnable.as_bool()
+        && g.depth_format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT
+        && g.topology == windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+        && g.samples.Count == 1
+}
+
+/// Whether a draw skips waiting for its quad-mask variant: it is a variant and
+/// the wait is off (the default). The draw is drawn with the base pipeline
+/// meanwhile (the dithered fade-in frames are drawn "whole" until the workers
+/// have made the variant — a deliberate visual compromise, checked on the rig).
+fn quad_wait_skips(is_quad_variant: bool, waits: bool) -> bool {
+    is_quad_variant && !waits
+}
+
+/// Whether the opt-in prewarm starts this pipeline: prewarm is on, the commit
+/// guard has not tripped, and the pipeline can take a quad mask.
+fn quad_prewarm_admits(prewarm: bool, commit_low: bool, eligible: bool) -> bool {
+    prewarm && !commit_low && eligible
+}
+
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
@@ -842,7 +1069,36 @@ pub(crate) fn early(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
-    if !p.shaders.is_empty() && (p.scene_input || (early_list() && super::library::wanted_early(&p.key))) {
+    // Re-sample the commit guard on a stride so a later headroom drop pauses
+    // drawn retention even after the drawn set was first read.
+    if DRAWN_CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+        refresh_drawn_commit_guard();
+    }
+    let drawn_resident = p.graphics.is_some()
+        && keeps_drawn_resident(keep_drawn_pipelines_enabled(), DRAWN_COMMIT_LOW.load(Ordering::Relaxed), drawn_before(&p.key));
+    // Opt-in prewarm of the quad-mask participants: the eligible base pipelines
+    // are started at creation so their first fade-in draw does not wait, paused
+    // below the commit floor (the same guard as drawn retention).
+    let quad_prewarm_eligible = quad_prewarm_admits(
+        quad_prewarm(),
+        DRAWN_COMMIT_LOW.load(Ordering::Relaxed),
+        p.graphics.as_deref().is_some_and(takes_quad_mask),
+    );
+    // The warm manifest passes over an early-list pipeline whose blob is already
+    // on disk: its shaders are not translated at startup, the first draw loads
+    // it by name. The confirmed producers, the drawn hot subset and the prewarm
+    // participants stay resident regardless.
+    let early_warm = early_list() && super::library::wanted_early(&p.key);
+    if early_warm
+        && !p.scene_input
+        && !drawn_resident
+        && !quad_prewarm_eligible
+        && super::manifest::passes_over(&p.key)
+    {
+        super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if !p.shaders.is_empty() && (p.scene_input || drawn_resident || quad_prewarm_eligible || early_warm) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
@@ -881,6 +1137,11 @@ fn wait(p: &Pending, frame: u64) {
 fn wait_with(p: &Pending, frame: u64, kind: WaitKind) {
     #[cfg(feature = "tracy")]
     let _zone = victory_tracy::zone!("pipeline: wait in the frame's budget");
+    // A quad-mask variant is not waited for by default: the draw uses the base
+    // pipeline meanwhile, so the title thread is not blocked on its compile.
+    if quad_wait_skips(p.quad_variant, quad_variant_waits()) {
+        return;
+    }
     let (slot, budget, screen) = match kind {
         WaitKind::Draw => (0, wait_budget(), false),
         WaitKind::Screen => (1, screen_budget(), true),
@@ -1055,60 +1316,148 @@ fn start(p: &Arc<Pending>, priority: u8) {
 /// Workers that make passes over the screen alone, besides the others.
 const SCREEN_WORKERS: usize = 2;
 
-fn next(screens_only: bool) -> Arc<Pending> {
+/// Takes the next pipeline, or `None` for a hold worker whose timed wait
+/// elapsed (so it can re-check whether the menu hold has ended).
+fn next(screens_only: bool, hold_worker: bool) -> Option<Arc<Pending>> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(p) = queue.pop(screens_only, slow_limit()) {
-            return p;
+            return Some(p);
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        if hold_worker {
+            let (held, timeout) = AVAILABLE.wait_timeout(queue, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner());
+            queue = held;
+            if timeout.timed_out() {
+                return None;
+            }
+        } else {
+            queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+/// The most workers a PC's memory lets compile at once (each driver compile
+/// takes ~0.5 GB of working set). A PC sold with n GiB reports a little under
+/// it (31 for 32), so the boundaries are inclusive.
+fn memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 32 => 12,
+        Some(gb) if gb <= 64 => 16,
+        Some(_) => 24,
+        None => 8,
+    }
+}
+
+/// Default pipeline compiler worker count: three quarters of the logical
+/// processors, 2 to 24, capped by physical RAM ([`memory_cap`]) so concurrent
+/// driver compiles do not exhaust memory or thrash the pagefile on 16-32 GiB PCs.
+fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
+    let cpu_target = (logical * 3 / 4).clamp(2, 24);
+    cpu_target.min(memory_cap(ram_gib)).max(2)
+}
+
+/// How many workers make pipelines while the title is held at its menu (the
+/// first compilation, [`holding`]): one per logical processor, up to 24 and to
+/// what the memory lets, never fewer than the default ([`default_workers_for`]).
+fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
+    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+}
+
+/// `VICTORY_PRELOAD_THREADS`: `low` (a quarter, min 1), `medium` (a half, min 2),
+/// `high` (three quarters, clamp 2-24), `max` (all, clamp 2-32), or a number
+/// (clamp 1-32). An explicit value is not capped by RAM. `None` when unset or
+/// not understood (the RAM-aware default applies).
+fn parse_preload_threads(value: Option<&str>, logical: usize) -> Option<usize> {
+    match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("low") => Some((logical / 4).max(1)),
+        Some("medium" | "med") => Some((logical / 2).max(2)),
+        Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
+        Some("max" | "full") => Some(logical.clamp(2, 32)),
+        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
+        None => None,
     }
 }
 
 /// How many workers make pipelines: `asked` (`VICTORY_PIPELINE_WORKERS`, 1 to
-/// 64), else two thirds of the logical processors, 2 to 16.
+/// 64, not RAM-capped), else the RAM-aware default ([`default_workers_for`]).
 fn worker_count(asked: Option<usize>, processors: usize) -> usize {
-    worker_count_for(asked, processors, false)
+    worker_count_for(asked, processors, crate::cores::total_ram_gib())
 }
 
-fn worker_count_for(asked: Option<usize>, processors: usize, limited_ram: bool) -> usize {
+fn worker_count_for(asked: Option<usize>, processors: usize, ram_gib: Option<u64>) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
-        None if limited_ram => (processors * 3 / 4).clamp(2, 8),
-        None => (processors * 2 / 3).clamp(2, 16),
+        None => default_workers_for(processors, ram_gib),
     }
 }
 
-/// Starts the workers ([`worker_count`]) on first use.
+/// Whether the menu-hold workers run at normal priority instead of below normal
+/// (`VICTORY_PIPELINE_HOLD_PRIORITY=normal`; `below` or unset: below normal).
+fn hold_priority_normal() -> bool {
+    static NORMAL: OnceLock<bool> = OnceLock::new();
+    *NORMAL.get_or_init(|| {
+        std::env::var("VICTORY_PIPELINE_HOLD_PRIORITY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("normal"))
+    })
+}
+
+/// Whether the title is held at its menu for the first compilation: our
+/// first-start compile hold (`VICTORY_FIRST_HOLD`, [`super::hold_present`]).
+fn holding() -> bool {
+    super::hold_present()
+}
+
+/// Starts the workers on first use: the steady count plus the menu-hold workers
+/// ([`hold_workers_for`]), which leave once the hold ends. The hold workers run
+/// below normal priority ([`hold_priority_normal`]); the steady ones keep
+/// `VICTORY_PIPELINE_LOWEST`.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
-        let workers = worker_count_for(
-            std::env::var("VICTORY_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
-            std::thread::available_parallelism().map_or(2, |n| n.get()),
-            crate::residency::limited_host_ram(),
-        );
-        tracing::info!(workers, "pipeline workers");
+        let logical = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let ram_gib = crate::cores::total_ram_gib();
+        let asked = parse_preload_threads(std::env::var("VICTORY_PRELOAD_THREADS").ok().as_deref(), logical).or_else(|| {
+            std::env::var("VICTORY_PIPELINE_WORKERS").ok().and_then(|v| v.trim().parse().ok())
+        });
+        let (steady, while_held) = match asked {
+            Some(n) => (n, n),
+            None => (default_workers_for(logical, ram_gib), hold_workers_for(logical, ram_gib)),
+        };
+        tracing::info!(workers = steady, while_held, logical, ram_gib = ?ram_gib, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
-        for i in 0..workers + screens {
-            let screens_only = i >= workers;
+        for i in 0..while_held + screens {
+            let screens_only = i >= while_held;
+            let hold_worker = !screens_only && i >= steady;
             const PIPELINE_STACK: usize = 256 << 20;
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
                 .stack_size(PIPELINE_STACK)
                 .spawn(move || {
-                    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+                    let lowest = !screens_only && !hold_worker && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
                     // SAFETY: a plain call on our own thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;
-                        let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
+                        let priority = if hold_worker {
+                            if hold_priority_normal() { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL }
+                        } else if lowest {
+                            THREAD_PRIORITY_LOWEST
+                        } else {
+                            THREAD_PRIORITY_BELOW_NORMAL
+                        };
                         let _ = SetThreadPriority(GetCurrentThread(), priority);
                     }
+                    let mut saw_hold = false;
                     loop {
-                        let p = next(screens_only);
+                        if hold_worker {
+                            if holding() {
+                                saw_hold = true;
+                            } else if saw_hold {
+                                return; // the menu hold ended: this spare worker leaves
+                            }
+                        }
+                        let Some(p) = next(screens_only, hold_worker) else { continue };
                         p.make();
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1198,15 +1547,71 @@ mod tests {
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
-        assert_eq!(worker_count(None, 1), 2);
-        assert_eq!(worker_count(None, 24), 16);
-        assert_eq!(worker_count(None, 64), 16);
-        assert_eq!(worker_count(Some(0), 24), 1);
-        assert_eq!(worker_count(Some(20), 24), 20);
-        assert_eq!(worker_count_for(None, 8, true), 6);
-        assert_eq!(worker_count_for(None, 16, true), 8);
-        assert_eq!(worker_count_for(None, 24, true), 8);
-        assert_eq!(worker_count_for(Some(12), 8, true), 12);
+        // An explicit count is kept (1 to 64), never RAM-capped.
+        assert_eq!(worker_count_for(Some(0), 24, Some(8)), 1);
+        assert_eq!(worker_count_for(Some(20), 24, Some(8)), 20);
+        assert_eq!(worker_count_for(Some(12), 8, Some(4)), 12);
+        // The default is three quarters of the logical processors, 2 to 24,
+        // capped by RAM (well-provisioned machines here).
+        assert_eq!(worker_count_for(None, 1, Some(64)), 2);
+        assert_eq!(worker_count_for(None, 24, Some(128)), 18);
+        assert_eq!(worker_count_for(None, 64, Some(128)), 24);
+        assert_eq!(worker_count_for(None, 8, Some(16)), 4);
+        assert_eq!(worker_count_for(None, 16, Some(24)), 6);
+    }
+
+    #[test]
+    fn default_and_hold_workers_scale_with_cpu_and_ram() {
+        // memory_cap boundaries (a PC reports a little under its sold size).
+        assert_eq!(memory_cap(Some(8)), 4);
+        assert_eq!(memory_cap(Some(16)), 4);
+        assert_eq!(memory_cap(Some(24)), 6);
+        assert_eq!(memory_cap(Some(32)), 12);
+        assert_eq!(memory_cap(Some(64)), 16);
+        assert_eq!(memory_cap(Some(128)), 24);
+        assert_eq!(memory_cap(None), 8);
+        // default = 3/4 logical clamp 2..24, then RAM cap, floor 2.
+        assert_eq!(default_workers_for(1, None), 2);
+        assert_eq!(default_workers_for(8, Some(64)), 6);
+        assert_eq!(default_workers_for(32, Some(64)), 16);
+        assert_eq!(default_workers_for(32, Some(128)), 24);
+        assert_eq!(default_workers_for(32, None), 8);
+        assert_eq!(default_workers_for(4, Some(16)), 3);
+        // hold = 1 per logical clamp 2..24, RAM cap, never below the default.
+        assert_eq!(hold_workers_for(32, Some(64)), 16);
+        assert_eq!(hold_workers_for(32, Some(128)), 24);
+        assert_eq!(hold_workers_for(8, Some(16)), 4);
+        assert_eq!(hold_workers_for(2, Some(128)), 2);
+        assert_eq!(hold_workers_for(64, Some(128)), 24);
+        // The hold count is never below the default count.
+        for logical in [1, 2, 4, 8, 16, 24, 32, 64] {
+            for ram in [None, Some(8), Some(16), Some(24), Some(32), Some(64), Some(128)] {
+                assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram));
+            }
+        }
+    }
+
+    #[test]
+    fn preload_threads_named_modes_and_clamps() {
+        // low = quarter (min 1), medium = half (min 2), high = 3/4 clamp 2..24,
+        // max = all clamp 2..32, a number clamp 1..32; an explicit value is not
+        // RAM-capped (parse takes no RAM).
+        assert_eq!(parse_preload_threads(Some("low"), 32), Some(8));
+        assert_eq!(parse_preload_threads(Some("low"), 2), Some(1));
+        assert_eq!(parse_preload_threads(Some("medium"), 32), Some(16));
+        assert_eq!(parse_preload_threads(Some("med"), 3), Some(2));
+        assert_eq!(parse_preload_threads(Some("high"), 32), Some(24));
+        assert_eq!(parse_preload_threads(Some("high"), 1), Some(2));
+        assert_eq!(parse_preload_threads(Some("max"), 32), Some(32));
+        assert_eq!(parse_preload_threads(Some("full"), 64), Some(32));
+        assert_eq!(parse_preload_threads(Some("max"), 1), Some(2));
+        assert_eq!(parse_preload_threads(Some("12"), 32), Some(12));
+        assert_eq!(parse_preload_threads(Some("0"), 32), Some(1));
+        assert_eq!(parse_preload_threads(Some("99"), 32), Some(32));
+        assert_eq!(parse_preload_threads(Some(" HIGH "), 16), Some(12));
+        assert_eq!(parse_preload_threads(None, 32), None);
+        assert_eq!(parse_preload_threads(Some("bogus"), 32), None);
+        assert_eq!(parse_preload_threads(Some(""), 32), None);
     }
 
     #[test]
@@ -1647,5 +2052,137 @@ mod tests {
             Some(OsStr::new("1")),
         );
         assert!(!with_bvh.skip_dead && !with_bvh.skip_gather_copy && !with_bvh.skip_const_gi && !with_bvh.skip_screen_probes);
+    }
+
+    #[test]
+    fn leave_out_parses_hashes_prefixes_junk_and_spaces() {
+        // Empty / unset: nothing valid, nothing invalid.
+        assert_eq!(parse_leave_out(None), (Vec::new(), Vec::new()));
+        assert_eq!(parse_leave_out(Some("")), (Vec::new(), Vec::new()));
+        assert_eq!(parse_leave_out(Some(" , ,")), (Vec::new(), Vec::new()));
+        // One and several, with surrounding spaces.
+        let one = "0123456789abcdef".to_owned();
+        assert_eq!(parse_leave_out(Some(" 0123456789abcdef ")), (vec![one.clone()], Vec::new()));
+        let two = "fedcba9876543210".to_owned();
+        assert_eq!(
+            parse_leave_out(Some("0123456789abcdef, fedcba9876543210")),
+            (vec![one.clone(), two.clone()], Vec::new())
+        );
+        // Optional 0x / 0X prefix, upper-case normalised, duplicates collapsed.
+        assert_eq!(
+            parse_leave_out(Some("0x0123456789ABCDEF,0X0123456789abcdef")),
+            (vec![one.clone()], Vec::new())
+        );
+        // Junk entries are returned as invalid (logged and ignored), valid ones kept.
+        let (valid, invalid) = parse_leave_out(Some("0123456789abcdef,zzz,0123456789abcde,0123456789abcdef00,gggggggggggggggg"));
+        assert_eq!(valid, vec![one]);
+        assert_eq!(invalid, ["zzz", "0123456789abcde", "0123456789abcdef00", "gggggggggggggggg"]);
+    }
+
+    #[test]
+    fn a_pipeline_named_in_leave_out_is_skipped_and_the_others_are_not() {
+        let named = super::super::shader("pixel", b"leave-out named shader");
+        let other = super::super::shader("pixel", b"leave-out other shader");
+        let hashes = vec![named.hash.clone()];
+        assert!(named_in_leave_out(std::slice::from_ref(&named), &hashes));
+        assert!(!named_in_leave_out(std::slice::from_ref(&other), &hashes));
+        assert!(!named_in_leave_out(&[named.clone(), other.clone()], &[]), "an empty list leaves every pipeline alone");
+
+        // The named pipeline is left out: no host pipeline is made, its draws are
+        // counted, and it is never queued; the other pipeline is unaffected.
+        let mut skipped = Pending::new(vec![named.clone()], None);
+        skipped.left_out = named_in_leave_out(&skipped.shaders, &hashes).then_some("named in VICTORY_LEAVE_OUT");
+        assert_eq!(skipped.left_out, Some("named in VICTORY_LEAVE_OUT"));
+        let skipped = Arc::new(skipped);
+        let before = LEFT_OUT.load(Ordering::Relaxed);
+        assert!(ready(&skipped).is_none());
+        assert!(!now(&skipped));
+        assert_eq!(skipped.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(skipped.made.get().is_none(), "a skipped pipeline never makes a PSO");
+        assert!(LEFT_OUT.load(Ordering::Relaxed) > before);
+
+        let untouched = Arc::new(Pending::new(vec![other], None));
+        assert!(untouched.left_out.is_none(), "a pipeline not named is left out by nothing here");
+    }
+
+    #[test]
+    fn keep_drawn_parses_off_words_with_trim_and_preload_disables_it() {
+        for off in ["0", "off", "OFF", " false ", "no", "No", "0 ", "0\r"] {
+            assert!(!parse_keep_drawn_pipelines(Some(off)), "{off:?}");
+        }
+        for on in [None, Some("1"), Some(""), Some("on"), Some("true"), Some("yes"), Some("2")] {
+            assert!(parse_keep_drawn_pipelines(on), "{on:?}");
+        }
+        // A preload run leaves before any input: the feature is off for it.
+        for preload in ["1", "on", "TRUE", " yes ", "1 "] {
+            assert!(preload_asked(Some(preload)), "{preload:?}");
+        }
+        for normal in [None, Some("0"), Some("0 "), Some(""), Some("off"), Some("2")] {
+            assert!(!preload_asked(normal), "{normal:?}");
+        }
+    }
+
+    #[test]
+    fn drawn_retention_pauses_below_the_commit_floor_and_warns_once() {
+        let gib = 1u64 << 30;
+        assert!(drawn_commit_headroom_low(0));
+        assert!(drawn_commit_headroom_low(4 * gib - 1));
+        assert!(!drawn_commit_headroom_low(4 * gib));
+        assert!(!drawn_commit_headroom_low(64 * gib));
+        // Retention needs the feature on, the guard not tripped, and an earlier draw.
+        assert!(keeps_drawn_resident(true, false, true));
+        assert!(!keeps_drawn_resident(true, true, true), "low commit pauses retention");
+        assert!(!keeps_drawn_resident(false, false, true), "the feature is off");
+        assert!(!keeps_drawn_resident(true, false, false), "no earlier draw");
+        // The warning is logged once.
+        let warned = AtomicBool::new(false);
+        assert!(commit_warn_once(&warned));
+        assert!(!commit_warn_once(&warned));
+        assert!(!commit_warn_once(&warned));
+    }
+
+    #[test]
+    fn quad_mask_eligibility_is_depth_tested_single_sample_triangles() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT};
+        let eligible = || {
+            let mut g = GraphicsState::default();
+            g.depth.DepthEnable = true.into();
+            g.depth_format = DXGI_FORMAT_D32_FLOAT;
+            g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            g.samples.Count = 1;
+            g
+        };
+        assert!(takes_quad_mask(&eligible()));
+        let mut g = eligible();
+        g.depth.DepthEnable = false.into();
+        assert!(!takes_quad_mask(&g), "depth test off");
+        let mut g = eligible();
+        g.depth_format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        assert!(!takes_quad_mask(&g), "another depth format");
+        let mut g = eligible();
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+        assert!(!takes_quad_mask(&g), "not triangles");
+        let mut g = eligible();
+        g.samples.Count = 2;
+        assert!(!takes_quad_mask(&g), "more than one sample");
+        assert!(!takes_quad_mask(&GraphicsState::default()), "the default state takes no quad mask");
+    }
+
+    #[test]
+    fn a_quad_variant_is_not_waited_for_by_default_and_prewarm_pauses_low_commit() {
+        // Default (waits off): a variant does not block the draw; with the wait
+        // on it does; a non-variant is never skipped by this rule.
+        assert!(quad_wait_skips(true, false));
+        assert!(!quad_wait_skips(true, true));
+        assert!(!quad_wait_skips(false, false));
+        assert!(!quad_wait_skips(false, true));
+        // Prewarm needs the flag on, the guard not tripped, and an eligible pipeline.
+        assert!(quad_prewarm_admits(true, false, true));
+        assert!(!quad_prewarm_admits(true, true, true), "low commit pauses prewarm retention");
+        assert!(!quad_prewarm_admits(false, false, true), "prewarm is opt-in");
+        assert!(!quad_prewarm_admits(true, false, false), "not a quad mask participant");
     }
 }

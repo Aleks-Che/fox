@@ -276,6 +276,39 @@ thread_local! {
     /// Whether the pipeline this thread makes has static samplers
     /// ([`with_static_samplers`]).
     static STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The library name of the pipeline [`pipeline`] was last asked for on this
+    /// thread, taken by `make` to note it in the warm manifest
+    /// ([`super::manifest`]). `None` until asked for another, or when the
+    /// library was bypassed (no persisted blob to name).
+    static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The library name [`pipeline`] was last asked for on this thread, taken (so
+/// `None` until it is asked for another): what the warm manifest keeps against
+/// a title pipeline's key.
+pub(crate) fn take_last_name() -> Option<String> {
+    LAST_NAME.with(|name| name.borrow_mut().take())
+}
+
+/// The folder the warm manifest is kept in: beside the library's blobs (the
+/// adapter-scoped cache dir), or the shared pipelines folder. `None` without a
+/// library folder.
+pub(crate) fn manifest_dir() -> Option<PathBuf> {
+    library().and_then(|l| l.cache.clone()).or_else(folder)
+}
+
+/// Whether the library's blob file is on disk (the warm manifest passes a
+/// pipeline over only when its persisted form is there to load). Read once:
+/// the file's presence at the start is what the early pass decides by.
+pub(crate) fn blob_on_disk() -> bool {
+    static ON_DISK: OnceLock<bool> = OnceLock::new();
+    *ON_DISK.get_or_init(|| {
+        manifest_dir().is_some_and(|dir| {
+            [LIBRARY_FILE, NEXT_FILE].iter().any(|f| {
+                std::fs::metadata(dir.join(f)).is_ok_and(|m| m.is_file() && m.len() > 0)
+            })
+        })
+    })
 }
 
 /// The pipelines this thread makes while the guard lives have static samplers
@@ -756,10 +789,13 @@ pub(crate) fn pipeline(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
+    LAST_NAME.with(|n| *n.borrow_mut() = None);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
     };
+    // The warm manifest keeps this name against the title pipeline's key.
+    LAST_NAME.with(|n| *n.borrow_mut() = Some(name.to_owned()));
     let began = std::time::Instant::now();
     let loaded = {
         let _all = one_call();
@@ -1204,14 +1240,22 @@ pub(crate) fn save(now: bool) {
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
     match written {
-        Ok(()) => tracing::info!(
-            bytes,
-            early = used.len(),
-            made = MADE.load(Ordering::Relaxed),
-            loaded = LOADED.load(Ordering::Relaxed),
-            started_early = EARLY.load(Ordering::Relaxed),
-            "host pipeline library saved"
-        ),
+        Ok(()) => {
+            flush_drawn(dir);
+            if let Some(result) = super::manifest::flush()
+                && let Err(e) = result
+            {
+                tracing::warn!(error = %e, "the warm manifest was not written");
+            }
+            tracing::info!(
+                bytes,
+                early = used.len(),
+                made = MADE.load(Ordering::Relaxed),
+                loaded = LOADED.load(Ordering::Relaxed),
+                started_early = EARLY.load(Ordering::Relaxed),
+                "host pipeline library saved"
+            )
+        }
         Err(e) => {
             USED_CHANGED.store(true, Ordering::Relaxed);
             tracing::warn!(error = %e, "host pipeline library not saved");
@@ -1532,6 +1576,125 @@ pub(crate) fn note_used(key: &str) {
     }
 }
 
+/// The graphics pipelines a draw actually asked for, a line each (`drawn-pipelines.txt`).
+/// From the second start this hot subset is started at creation and kept resident
+/// in system RAM ([`super::make`]'s drawn gate). Append-only, with external-change
+/// detection; only graphics pipelines are ever noted ([`note_drawn`]).
+const DRAWN_FILE: &str = "drawn-pipelines.txt";
+
+/// This run's drawn notes and the file boundary as last indexed/written.
+struct Drawn {
+    /// Keys known (read from disk plus this run's), for deduplication.
+    drawn: HashSet<String>,
+    /// This run's new keys, not yet written.
+    fresh_drawn: Vec<String>,
+    /// The file's length up to its last whole line, as last indexed or written.
+    drawn_whole: u64,
+}
+
+static DRAWN: Mutex<Option<Drawn>> = Mutex::new(None);
+
+/// A draw asked for the graphics pipeline with `key` (called at most once per
+/// pipeline per run from `make::ready`). Recorded only while the feature is on
+/// (`VICTORY_KEEP_DRAWN_PIPELINES`, off for a preload run): with it off nothing
+/// is noted and no file is written, as before.
+pub(crate) fn note_drawn(key: &str) {
+    if !super::make::keep_drawn_pipelines_enabled() {
+        return;
+    }
+    let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+    let drawn = drawn.get_or_insert_with(|| Drawn { drawn: HashSet::new(), fresh_drawn: Vec::new(), drawn_whole: 0 });
+    if note_drawn_into(drawn, key) {
+        USED_CHANGED.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Notes `key` in `drawn` once: true if it is new this run (added to `fresh_drawn`).
+fn note_drawn_into(drawn: &mut Drawn, key: &str) -> bool {
+    if drawn.drawn.insert(key.to_owned()) {
+        drawn.fresh_drawn.push(key.to_owned());
+        true
+    } else {
+        false
+    }
+}
+
+/// The keys of the graphics pipelines draws of earlier runs asked for
+/// ([`DRAWN_FILE`]), read once for the drawn gate (`make::drawn_before`).
+pub(crate) fn drawn_keys() -> HashSet<String> {
+    DIR.get()
+        .and_then(|d| std::fs::read(d.join(DRAWN_FILE)).ok())
+        .map_or_else(HashSet::new, |bytes| drawn_index(&bytes).0)
+}
+
+/// `make::key_of` emits 32 hex digits. Only a short hex suffix is a torn key.
+/// Preserve complete keys without LF and leave unfamiliar records intact.
+fn drawn_index(bytes: &[u8]) -> (HashSet<String>, usize) {
+    let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let tail = &bytes[start..];
+    let partial = !tail.is_empty() && tail.len() < 32 && tail.iter().all(u8::is_ascii_hexdigit);
+    let whole = if partial { start } else { bytes.len() };
+    let keys = bytes[..whole]
+        .split(|&b| b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    (keys, whole)
+}
+
+/// Appends this run's fresh drawn keys to `path`, re-indexing first if the file
+/// changed under us (`file.metadata()?.len() != drawn_whole`): an external edit
+/// is never clobbered, the index starts anew from what is there. A torn last
+/// line is trimmed (refusing if the file changed while reading); a whole file
+/// without a trailing LF gets one before the append.
+fn append_drawn(path: &Path, state: &mut Drawn) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    if file.metadata()?.len() != state.drawn_whole {
+        let bytes = std::fs::read(path)?;
+        let (keys, whole) = drawn_index(&bytes);
+        let mut end = whole as u64;
+        if whole != bytes.len() {
+            // Windows append handles cannot truncate. Refuse to trim a file
+            // that changed while we were reading it.
+            let repair = std::fs::OpenOptions::new().write(true).open(path)?;
+            if repair.metadata()?.len() != bytes.len() as u64 {
+                return Err(std::io::Error::other("drawn pipeline history changed during recovery"));
+            }
+            repair.set_len(end)?;
+        } else if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            file.write_all(b"\n")?;
+            end += 1;
+        }
+        state.drawn = keys;
+        state.drawn_whole = end;
+    }
+    state.fresh_drawn.retain(|key| !state.drawn.contains(key));
+    let batch: String = state.fresh_drawn.iter().map(|key| format!("{key}\n")).collect();
+    file.write_all(batch.as_bytes())?;
+    state.drawn_whole += batch.len() as u64;
+    for key in state.fresh_drawn.drain(..) {
+        state.drawn.insert(key);
+    }
+    Ok(())
+}
+
+/// Writes this run's fresh drawn keys ([`append_drawn`]) beside the early list.
+/// A failed write keeps them for the next save.
+fn flush_drawn(dir: &Path) {
+    let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(state) = drawn.as_mut() else { return };
+    if state.fresh_drawn.is_empty() {
+        return;
+    }
+    if let Err(e) = append_drawn(&dir.join(DRAWN_FILE), state) {
+        USED_CHANGED.store(true, Ordering::Relaxed);
+        tracing::warn!(error = %e, "the drawn pipeline history was not written");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1844,5 +2007,68 @@ mod tests {
     fn zeroed_returns_none_for_impossible_size() {
         assert!(zeroed(usize::MAX).is_none());
         assert_eq!(zeroed(16), Some(vec![0u8; 16]));
+    }
+
+    fn drawn_state() -> Drawn {
+        Drawn { drawn: HashSet::new(), fresh_drawn: Vec::new(), drawn_whole: 0 }
+    }
+
+    #[test]
+    fn note_drawn_deduplicates_and_lists_the_fresh_once() {
+        let mut state = drawn_state();
+        assert!(note_drawn_into(&mut state, "aa"));
+        assert!(note_drawn_into(&mut state, "bb"));
+        assert!(!note_drawn_into(&mut state, "aa"), "a key already noted is not fresh again");
+        assert_eq!(state.fresh_drawn, ["aa", "bb"]);
+        assert_eq!(state.drawn.len(), 2);
+    }
+
+    #[test]
+    fn drawn_index_keeps_whole_keys_and_drops_a_torn_hex_tail() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let whole = format!("{key}\n{key}\n");
+        let (keys, end) = drawn_index(whole.as_bytes());
+        assert_eq!(keys.len(), 1);
+        assert_eq!(end, whole.len());
+        // A torn short hex suffix is dropped; the whole lines before it stay.
+        let torn = format!("{whole}0123456789abcde");
+        let (keys, end) = drawn_index(torn.as_bytes());
+        assert_eq!(keys.len(), 1);
+        assert_eq!(end, whole.len());
+        // A full-length line without LF is whole (not torn).
+        let no_lf = format!("{whole}{key}");
+        let (keys, end) = drawn_index(no_lf.as_bytes());
+        assert_eq!(keys.len(), 1);
+        assert_eq!(end, no_lf.len());
+    }
+
+    #[test]
+    fn append_drawn_starts_anew_when_the_file_changed_under_us() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DRAWN_FILE);
+        let key = "0123456789abcdef0123456789abcdef";
+        let other = "fedcba9876543210fedcba9876543210";
+        let third = "00112233445566778899aabbccddeeff";
+        let mut state = drawn_state();
+        state.fresh_drawn.push(key.to_owned());
+        append_drawn(&path, &mut state).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{key}\n"));
+        assert!(state.fresh_drawn.is_empty());
+        assert_eq!(state.drawn_whole, 33);
+
+        // An external edit (another run / the user) changes the length: the next
+        // append re-indexes from what is there and never clobbers it.
+        std::fs::write(&path, format!("{other}\n{third}\n")).unwrap();
+        state.fresh_drawn.push(key.to_owned());
+        append_drawn(&path, &mut state).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{other}\n{third}\n{key}\n"));
+        assert!(state.drawn.contains(other) && state.drawn.contains(third), "the external keys are kept in the index");
+
+        // A torn tail is trimmed before appending, and a duplicate is not written again.
+        std::fs::write(&path, format!("{other}\n0123456789abcde")).unwrap();
+        state.fresh_drawn.push(key.to_owned());
+        state.fresh_drawn.push(other.to_owned());
+        append_drawn(&path, &mut state).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{other}\n{key}\n"));
     }
 }
