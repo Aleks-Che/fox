@@ -5,7 +5,7 @@ use crate::native::{
 };
 use crate::{io, ir, resource, spill, structure};
 
-const S_ENDPGM: u32 = 0xBF81_0000;
+pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
 
 thread_local! {
     pub(super) static INSPECT_OFFSETS: std::cell::Cell<Option<fn(&super::super::bitcode::Module)>> =
@@ -367,7 +367,7 @@ fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
 
 /// Lowers a compute program with the root parameters `layout` (in user
 /// SGPRs from s0 on) and the used resources `used`.
-fn lower_with(
+pub(super) fn lower_with(
     words: &[u32],
     layout: Vec<RootParam>,
     used: Vec<UsedResource>,
@@ -548,6 +548,36 @@ fn scalar_table_load_uses_the_base_index_and_computed_soffset() {
             user_data: 0,
             slot: 0,
         }],
+    )
+    .unwrap();
+    assert!(INSPECT_OFFSETS.get().is_none());
+}
+
+/// A scalar load at an offset of 4k+2 reads the dword the console reads:
+/// the final address loses its two low bits (RDNA2 ISA 7).
+#[test]
+fn scalar_load_clears_the_two_low_address_bits() {
+    let words = [
+        0xF400_0180,
+        0xFA00_0012, // s_load_dword s6, s[0:1], 0x12
+        0xBF8C_007F, // s_waitcnt lgkmcnt(0)
+        0x7E02_0206, // v_mov_b32 v1, s6
+        0xD834_0000,
+        0x0000_0100, // ds_write_b32 v0, v1
+        S_ENDPGM,
+    ];
+    INSPECT_OFFSETS.set(Some(|m| {
+        let loads: Vec<_> = m.call_args("dx.op.rawBufferLoad.f32").collect();
+        // The first read is the page directory's; the last one is the title's data.
+        assert!(m.clears_low_bits(loads.last().unwrap()[2]));
+    }));
+    lower_with(
+        &words,
+        vec![RootParam {
+            sgprs: 2,
+            ..root(RootType::Constants, 0, 0)
+        }],
+        vec![],
     )
     .unwrap();
     assert!(INSPECT_OFFSETS.get().is_none());
@@ -833,7 +863,7 @@ fn a_descriptor_selected_by_scc_picks_its_heap_index() {
 }
 
 /// Tables of 2D textures at s0 and samplers at s1.
-fn texture_tables() -> (Vec<RootParam>, Vec<UsedResource>) {
+pub(super) fn texture_tables() -> (Vec<RootParam>, Vec<UsedResource>) {
     let range = |kind, user_data, slot| UsedResource {
         kind,
         root: RootType::Table,
@@ -1140,4 +1170,349 @@ fn divergent_broadcast_quad_read_is_guarded() {
     let x = l.s.m.i32(7);
     l.quad_read(x, [0, 1, 2, 3]);
     assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
+}
+
+/// A sample whose packed offset comes from s2 (a root constant), or from
+/// an instruction literal for the pixel shader's immediate-offset path.
+fn lower_sample_offsets(dim: u32, a16: bool, pixel: bool, offset: Option<u32>) {
+    let mut words = vec![
+        0xBE84_0300, 0xBE85_0380,
+        0xBE86_0301, 0xBE87_0380,
+        0xF40C_0202, 0xFA00_0000,
+        0xF408_0403, 0xFA00_0000,
+        0xF408_0502, 0xFA00_0040,
+    ];
+    match offset {
+        Some(word) => words.extend([0x7E00_02FF, word]),
+        None => words.push(0x7E00_0202),
+    }
+    for reg in 1..=3u32 {
+        let coords = if a16 { 0x3800_3800 } else { 0.5f32.to_bits() };
+        words.extend([0x7E00_02FF | reg << 17, coords]);
+    }
+    let opcode = if pixel { 0x30 } else { 0x37 };
+    words.extend([
+        0xF000_0100 | opcode << 18 | dim << 3,
+        0x0082_0A00 | u32::from(a16) << 30,
+        0xE070_0000, 0x8005_0A00,
+        S_ENDPGM,
+    ]);
+    let (mut layout, used) = texture_and_uav_tables();
+    layout.push(root(RootType::Constants, 2, 2));
+    if !pixel {
+        lower_with(&words, layout, used).unwrap();
+    } else {
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 16,
+            layout,
+            used,
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower(&Parts {
+            native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
+        }).unwrap();
+    }
+    assert!(INSPECT_OFFSETS.get().is_none());
+}
+
+fn inspect_computed_sample_offsets(m: &super::super::bitcode::Module, spatial: usize) {
+    let samples: Vec<_> = m.call_args("dx.op.sampleLevel.f32").collect();
+    assert_eq!(samples.len(), 1);
+    let args = samples[0];
+    for (packed, expected) in [
+        (0x0000_0000, [0, 0, 0]),
+        (0x003F_201F, [31, -32, -1]),
+        (0x001F_3F20, [-32, -1, 31]),
+        (0x0020_1F3F, [-1, 31, -32]),
+        (0xFFFD_C2DD, [29, 2, -3]),
+    ] {
+        for (axis, &want) in expected.iter().enumerate().take(spatial) {
+            assert_eq!(
+                m.address_value(args[7 + axis], &[0, 0, packed]),
+                Some(want as u32), "offset axis {axis}, packed {packed:#010x}",
+            );
+        }
+        for &unused in &args[7 + spatial..10] {
+            assert!(matches!(unused, super::super::bitcode::V::Const(_)));
+            assert_eq!(m.int_value(unused), None);
+        }
+    }
+}
+
+#[test]
+fn computed_3d_sample_offsets_keep_all_three_signed_fields() {
+    for a16 in [false, true] {
+        INSPECT_OFFSETS.set(Some(|m| inspect_computed_sample_offsets(m, 3)));
+        lower_sample_offsets(2, a16, false, None);
+    }
+}
+
+#[test]
+fn sample_offsets_do_not_apply_to_array_slices() {
+    for a16 in [false, true] {
+        INSPECT_OFFSETS.set(Some(|m| inspect_computed_sample_offsets(m, 1)));
+        lower_sample_offsets(4, a16, false, None);
+        INSPECT_OFFSETS.set(Some(|m| inspect_computed_sample_offsets(m, 2)));
+        lower_sample_offsets(5, a16, false, None);
+    }
+}
+
+#[test]
+fn pixel_3d_sample_offsets_make_all_three_in_range_fields_immediate() {
+    for a16 in [false, true] {
+        INSPECT_OFFSETS.set(Some(|m| {
+            let samples: Vec<_> = m.call_args("dx.op.sample.f32").collect();
+            assert_eq!(samples.len(), 1);
+            let offsets: Vec<_> = samples[0][7..10].iter().map(|&v| m.int_value(v)).collect();
+            assert_eq!(offsets, [Some(-3), Some(2), Some(-1)]);
+        }));
+        lower_sample_offsets(2, a16, true, Some(0x003F_023D));
+    }
+}
+
+#[test]
+fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
+    use super::Lower;
+    use crate::emit::bitcode::pred;
+
+    let words = [0x7E02_0281, S_ENDPGM];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code,
+    };
+    let p = ir::build(&native.code, false, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let bad = std::collections::HashMap::new();
+    let mut l = Lower::new(&parts, &bad);
+
+    let sample = l.s.m.f32(1.5f32.to_bits());
+    let zero = l.s.m.f32(0);
+    let max = l.s.m.f32(super::HDR_MAX.to_bits());
+
+    let preds_before = l.s.m.cmp_preds().len();
+    let scrubbed = l.scrub_nan_value(sample);
+    let scrub_preds = &l.s.m.cmp_preds()[preds_before..];
+    assert!(
+        !scrub_preds.contains(&pred::UGE),
+        "scrub_nan must not rely on FP fcmp uge (fast-math foldable)"
+    );
+    assert!(
+        scrub_preds.contains(&pred::IUGE),
+        "scrub_nan must compare masked exponent bits via integer IUGE"
+    );
+    assert!(
+        matches!(l.s.m.select_operands(scrubbed), Some((_, t, f)) if t == zero && f == sample),
+        "scrub_nan must select 0.0 on NaN/Inf"
+    );
+
+    let preds_before_clamp = l.s.m.cmp_preds().len();
+    let clamped = l.clamp_hdr_value(sample);
+    let clamp_preds = &l.s.m.cmp_preds()[preds_before_clamp..];
+    assert!(
+        clamp_preds.contains(&pred::IUGT),
+        "clamp_hdr must detect NaN via bitwise IUGT"
+    );
+    assert!(
+        matches!(l.s.m.select_operands(clamped), Some((_, t, _)) if t == zero && t != max),
+        "clamp_hdr must replace NaN with 0.0, not +65024.0"
+    );
+}
+
+/// A dynamically indexed constant table read via `s_getpc_b64` emits a root SRV
+/// at `SLOT_CODE_TABLE` and populates `Lowered::code_table` with the trailing
+/// constant dwords instead of embedding a large private array.
+#[test]
+fn dynamic_code_table_uses_root_srv_and_populates_table_dwords() {
+    let mut words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0 (UAV)
+        0xBE86_1F00, // s_getpc_b64 s[6:7] (returns PC + 4 = 16)
+        0x8F0C_8200, // s_lshl_b32 s12, s0, 2 (dynamic index * 4)
+        0x8006_0C06, // s_add_u32 s6, s6, s12
+        0x8207_8007, // s_addc_u32 s7, s7, 0
+        0xF400_0383,
+        0xFA00_0024, // s_load_dword s14, s[6:7], 0x24 (table starts at byte 52, right after S_ENDPGM)
+        0x7E00_020E, // v_mov_b32 v0, s14
+        0xE070_0000,
+        0x8002_0000, // buffer_store_dword v0, off, s[8:11], 0
+        S_ENDPGM,
+    ];
+    let table_words = [0x1122_3344u32, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00];
+    words.extend_from_slice(&table_words);
+    let lowered = lower_with(
+        &words,
+        vec![
+            RootParam {
+                sgprs: 4,
+                ..root(RootType::Constants, 0, 0)
+            },
+            root(RootType::Table, 4, 1),
+        ],
+        vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+    )
+    .expect("dynamic code table lowers");
+    assert!(
+        lowered.root_srvs.contains(&super::super::SLOT_CODE_TABLE),
+        "expected SLOT_CODE_TABLE in root_srvs: {:?}",
+        lowered.root_srvs
+    );
+    assert_eq!(lowered.code_table, table_words);
+}
+
+/// PR #479 Fix 3: `ir::without_skips` must keep an `s_cbranch_execz` guard around
+/// `v_writelane_b32` (scalar-like instruction that executes even when EXEC == 0 on RDNA2),
+/// and lowering must wrap the lane index modulo wave width.
+#[test]
+fn writelane_preserves_empty_branch_skip_in_without_skips_and_lowers() {
+    let words = [
+        0x7D84_0080u32, // v_cmp_eq_u32 vcc_lo, 0, v0
+        0xBE8C_3C6A,    // s_and_saveexec_b32 s12, vcc_lo
+        0xBF88_0002,    // s_cbranch_execz +2 (skip v_writelane_b32)
+        0xD761_0001,
+        0x0001_0000,    // v_writelane_b32 v1, s0, 0
+        0xBEFE_030C,    // s_mov_b32 exec_lo, s12
+        0xE070_0000,
+        0x8002_0100,    // buffer_store_dword v1, off, s[8:11], 0
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, false, 8).unwrap();
+    assert!(
+        ir::without_skips(&p, false).is_none(),
+        "without_skips must not drop s_cbranch_execz guarding v_writelane_b32"
+    );
+    assert!(
+        ir::without_skips(&p, true).is_none(),
+        "deep without_skips must not drop s_cbranch_execz guarding v_writelane_b32"
+    );
+}
+
+/// `UNFOLDED_BY_DEFAULT` skips wave64->wave32 folding on `lightAtlas` containers
+/// (`ptfx_CS_lightAtlas_Sprite` / `_Trail`) unless overridden by `VICTORY_WAVE_FOLDED_SKIP`.
+#[test]
+fn light_atlas_containers_skip_folding_by_default() {
+    use crate::dxbc::{Container, FourCC, build};
+    let atlas_bytes = build(&[(FourCC::STAT, b"ptfx_CS_lightAtlas_Sprite\0")]);
+    let atlas = Container::parse(&atlas_bytes).unwrap();
+    let other_bytes = build(&[(FourCC::STAT, b"CS_ShadowRender\0")]);
+    let other = Container::parse(&other_bytes).unwrap();
+    if std::env::var_os("VICTORY_WAVE_FOLDED_SKIP").is_none()
+        && std::env::var_os("VICTORY_WAVE_FOLDED_ONLY").is_none()
+    {
+        assert!(!super::super::fold_named(&atlas));
+        assert!(super::super::fold_named(&other));
+    }
+}
+
+/// `VICTORY_INT_NATIVE` (default on) emits native DXIL `IMin`/`IMax`/`UMin`/`UMax`/`IBfe`/`UBfe`
+/// intrinsics instead of multi-instruction compare/select or shift sequences.
+#[test]
+fn int_native_emits_dxil_min_max_and_bfe_intrinsics() {
+    assert!(super::int_native());
+    let words = [
+        0xBE85_0380u32, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000,    // s_load_dwordx4 s[8:11], s[4:5], 0 (UAV)
+        0x7E02_0200,    // v_mov_b32 v1, s0
+        0x7E04_0201,    // v_mov_b32 v2, s1
+        0x7E06_0202,    // v_mov_b32 v3, s2
+        0x2202_0501,    // v_min_i32 v1, v1, v2
+        0x2802_0701,    // v_max_u32 v1, v1, v3
+        0xD548_0001,
+        0x040A_0501,    // v_bfe_u32 v1, v1, v2, v3
+        0xD549_0001,
+        0x040A_0501,    // v_bfe_i32 v1, v1, v2, v3
+        0xE070_0000,
+        0x8002_0100,    // buffer_store_dword v1, off, s[8:11], 0
+        S_ENDPGM,
+    ];
+    INSPECT_OFFSETS.set(Some(|m| {
+        assert!(m.has_function("dx.op.binary.i32"), "expected DXIL binary.i32 (IMin/UMax)");
+        assert!(m.has_function("dx.op.tertiary.i32"), "expected DXIL tertiary.i32 (IBfe/UBfe)");
+    }));
+    lower_with(
+        &words,
+        vec![
+            RootParam {
+                sgprs: 4,
+                ..root(RootType::Constants, 0, 0)
+            },
+            root(RootType::Table, 4, 1),
+        ],
+        vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+    )
+    .expect("int_native lowers");
+    assert!(INSPECT_OFFSETS.get().is_none());
+}
+
+/// `VICTORY_HOST_FLOAT` defaults to `HOST_FLOAT_ALL` (without `FRACT`) and
+/// `set_host_nvidia` switches `host_rdna()` / `atomic_sub_loops()` cleanly.
+#[test]
+fn host_float_excludes_fract_and_includes_nvidia_safe_bits() {
+    use super::super::{HOST_FLOAT_ALL, HOST_FLOAT_DEFAULT, host_float, rdna};
+    assert_eq!(HOST_FLOAT_DEFAULT, HOST_FLOAT_ALL);
+    assert_eq!(HOST_FLOAT_ALL & rdna::FRACT, 0, "FRACT must never be enabled in HOST_FLOAT_ALL");
+    assert_ne!(HOST_FLOAT_ALL & rdna::MAX_MIN, 0);
+    assert_ne!(HOST_FLOAT_ALL & rdna::LEGACY, 0);
+    assert_ne!(HOST_FLOAT_ALL & rdna::MED3, 0);
+    assert_ne!(HOST_FLOAT_ALL & rdna::ZERO_SIGN, 0);
+    if std::env::var_os("VICTORY_HOST_FLOAT").is_none() {
+        assert_eq!(host_float(), HOST_FLOAT_ALL);
+    }
 }

@@ -78,6 +78,12 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     let _ = dir;
 }
 
+/// The active build's stamped shader cache folder name (`t-<16hex>`).
+#[cfg(windows)]
+pub fn translator_stamp() -> String {
+    victory_gpu::translator_stamp()
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "d3d12x",

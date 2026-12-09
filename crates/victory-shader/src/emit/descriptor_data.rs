@@ -2,7 +2,7 @@
 
 use super::{
     Attr, Bin, Fields, Inst, Lower, Operand, Reg, ResourceType, Role, RootType, Site, Source, Tag,
-    UsedResource, V, Val, Value, Why,
+    Term, UsedResource, V, Val, Value, Why, null_view, pred,
 };
 
 impl<'a> Lower<'a> {
@@ -406,7 +406,7 @@ impl<'a> Lower<'a> {
         let words: Vec<(u32, V)> = match image {
             Some(kind) => {
                 let one = self.s.m.i32(1);
-                let w = field(self, 0);
+                let raw_w = field(self, 0);
                 let (height, depth) = match kind {
                     1 => (one, one),
                     2 => (field(self, 1), one),
@@ -416,7 +416,7 @@ impl<'a> Lower<'a> {
                 let levels = if uav { one } else { field(self, 3) };
                 let less = |l: &mut Self, x: V| l.s.m.bin(c, Bin::Sub, x, one);
                 let (w, height, depth, levels) = (
-                    less(self, w),
+                    less(self, raw_w),
                     less(self, height),
                     less(self, depth),
                     less(self, levels),
@@ -438,6 +438,24 @@ impl<'a> Lower<'a> {
                 let base = k(self, 0xFAC | ty << 28);
                 let last = self.s.m.bin(c, Bin::Shl, levels, k16);
                 let d3 = self.s.m.bin(c, Bin::Or, base, last);
+                // Tell a null view (all 0) from a bound one: a bound view gets a
+                // format mark (bit 20) in dword 1 beside its width bits, and a
+                // null view (host width 0) gets 0 in all four.
+                // `VICTORY_NULL_VIEW=0`: as before. Part of the translation.
+                let (d1, d2, d3, depth) = if null_view() {
+                    let zero = k(self, 0);
+                    let bound = self.s.m.cmp(c, pred::NE, raw_w, zero);
+                    let mark = k(self, 1 << 20);
+                    let d1 = self.s.m.bin(c, Bin::Or, d1, mark);
+                    (
+                        self.s.m.select(c, bound, d1, zero),
+                        self.s.m.select(c, bound, d2, zero),
+                        self.s.m.select(c, bound, d3, zero),
+                        self.s.m.select(c, bound, depth, zero),
+                    )
+                } else {
+                    (d1, d2, d3, depth)
+                };
                 vec![(1, d1), (2, d2), (3, d3), (4, depth)]
             }
             None => {
@@ -490,6 +508,19 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+        }
+        // AMD's DXIL compiler (`amdxc64.dll`, RDNA 4) can crash when a raw
+        // buffer size query and the following indexed load share a block.
+        // Keep the load in a new block (`dims_tests.rs`).
+        if props.0 & 0xff == 11
+            && use_at.is_some()
+            && inst
+                .write(Reg::S(code + first + 2))
+                .is_some_and(|v| self.read_as_number(v))
+        {
+            let next = self.s.m.new_block();
+            self.s.m.terminate(self.cur, Term::Br(next));
+            self.cur = next;
         }
         Ok(())
     }

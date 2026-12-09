@@ -376,6 +376,68 @@ impl Host {
         }
     }
 
+    #[cfg(test)]
+    fn check_sm66(device: ID3D12Device) -> Result<Self, String> {
+        let highest = shader_model(&device).map_err(err)?;
+        if highest.0 < D3D_SHADER_MODEL_6_6.0 {
+            return Err(format!("the device supports SM {:#x} only", highest.0));
+        }
+        Ok(Host { device })
+    }
+
+    /// Every SM 6.6 hardware adapter and WARP, with its name.
+    #[cfg(test)]
+    pub fn adapters() -> Vec<(String, Self)> {
+        let mut out = Vec::new();
+        if std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1") {
+            if let Ok(h) = Self::new(true) {
+                out.push(("WARP".into(), h));
+            }
+            return out;
+        }
+        // SAFETY: plain DXGI/D3D12 enumeration with valid out pointers.
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            else {
+                return out;
+            };
+            let mut i = 0;
+            while let Ok(adapter) = factory.EnumAdapters1(i) {
+                i += 1;
+                let Ok(desc) = adapter.GetDesc1() else {
+                    continue;
+                };
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+                    || desc.DedicatedVideoMemory == 0
+                {
+                    continue;
+                }
+                let len = desc
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..len]);
+                let mut device: Option<ID3D12Device> = None;
+                let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device);
+                let host = device.and_then(|dev| Self::check_sm66(dev).ok()).or_else(|| {
+                    let ag = agility_factory()?;
+                    let mut ag_dev: Option<ID3D12Device> = None;
+                    ag.CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut ag_dev)
+                        .ok()?;
+                    Self::check_sm66(ag_dev?).ok()
+                });
+                if let Some(host) = host {
+                    out.push((name, host));
+                }
+            }
+            if let Ok(host) = Self::new(true) {
+                out.push(("WARP".into(), host));
+            }
+        }
+        out
+    }
+
     /// The root signature translated shaders expect: user data per stage
     /// at `b0`, immediate samplers per stage at `s<n>`, heaps directly
     /// indexed.
@@ -459,7 +521,7 @@ impl Host {
                     AddressU: u,
                     AddressV: v,
                     AddressW: w,
-                    MipLODBias: d.mip_lod_bias,
+                    MipLODBias: d.mip_lod_bias_for_host(),
                     MaxAnisotropy: d.max_anisotropy,
                     ComparisonFunc: D3D12_COMPARISON_FUNC(d.comparison as i32),
                     BorderColor: D3D12_STATIC_BORDER_COLOR(d.border as i32),
@@ -872,6 +934,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
         root_indexed_views: Vec::new(),
+        code_table: Vec::new(),
     }
 }
 
@@ -1114,12 +1177,19 @@ impl Host {
             list.SetGraphicsRootSignature(root);
             for (param, arg) in &d.roots {
                 match arg {
-                    Root::Constants(data) => list.SetGraphicsRoot32BitConstants(
-                        *param,
-                        data.len() as u32,
-                        data.as_ptr().cast(),
-                        0,
-                    ),
+                    Root::Constants(data) => {
+                        let words = if data.is_empty() {
+                            &[0u32][..]
+                        } else {
+                            data.as_slice()
+                        };
+                        list.SetGraphicsRoot32BitConstants(
+                            *param,
+                            words.len() as u32,
+                            words.as_ptr().cast(),
+                            0,
+                        );
+                    }
                     Root::Table { sampler, index } => {
                         let (heap, size) = if *sampler {
                             (&sampler_heap, sampler_size)
@@ -1259,6 +1329,8 @@ pub enum View<'a> {
     Texture(u32, u32, &'a [[f32; 4]]),
     /// An RGBA32F cube SRV (face size, mip count, texels in D3D subresource order).
     Cube(u32, u16, &'a [[f32; 4]]),
+    /// An RGBA32F cube-array SRV (face size, cubes, texels per cube as `Cube`).
+    CubeArray(u32, u32, &'a [[f32; 4]]),
     /// An RGBA32F 3D texture SRV (width, height, depth, texels x fastest).
     Texture3D(u32, u32, u32, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
@@ -1313,6 +1385,16 @@ impl Host {
         root: &ID3D12RootSignature,
         pso: &ID3D12PipelineState,
         d: &Dispatch,
+    ) -> Result<Vec<Vec<u32>>, String> {
+        self.dispatch_measured(root, pso, d, None)
+    }
+
+    pub fn dispatch_measured(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+        elapsed: Option<&mut std::time::Duration>,
     ) -> Result<Vec<Vec<u32>>, String> {
         let dev = &self.device;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
@@ -1482,10 +1564,43 @@ impl Host {
                         dev.CreateShaderResourceView(&tex, None, at);
                         keep.push(tex);
                     }
-                    View::Texture(..) | View::Cube(..) => {
-                        let (w, h, mut texels, faces, mips) = match *v {
-                            View::Texture(w, h, t) => (w, h, t, 1, 1),
-                            View::Cube(n, mips, t) => (n, n, t, 6, mips),
+                    View::Texture(..) | View::Cube(..) | View::CubeArray(..) => {
+                        let cube_srv = |mips: u16| {
+                            Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    TextureCube: D3D12_TEXCUBE_SRV {
+                                        MipLevels: u32::from(mips),
+                                        ..Default::default()
+                                    },
+                                },
+                            })
+                        };
+                        let (w, h, mut texels, faces, mips, srv) = match *v {
+                            View::Texture(w, h, t) => (w, h, t, 1, 1, None),
+                            View::Cube(n, mips, t) => (n, n, t, 6, mips, cube_srv(mips)),
+                            View::CubeArray(n, cubes, t) => (
+                                n,
+                                n,
+                                t,
+                                6 * cubes,
+                                1,
+                                Some(D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                    ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                                    Shader4ComponentMapping:
+                                        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                        TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                                            MipLevels: 1,
+                                            NumCubes: cubes,
+                                            ..Default::default()
+                                        },
+                                    },
+                                }),
+                            ),
                             _ => unreachable!(),
                         };
                         let mut desc = texture(w, h, D3D12_RESOURCE_FLAG_NONE);
@@ -1535,20 +1650,9 @@ impl Host {
                             D3D12_RESOURCE_STATE_COPY_DEST,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         )]);
-                        let cube = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
-                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
-                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                                TextureCube: D3D12_TEXCUBE_SRV {
-                                    MipLevels: u32::from(mips),
-                                    ..Default::default()
-                                },
-                            },
-                        };
                         dev.CreateShaderResourceView(
                             &tex,
-                            (faces == 6).then_some(&cube as *const _),
+                            srv.as_ref().map(std::ptr::from_ref),
                             at,
                         );
                         keep.push(tex);
@@ -1733,12 +1837,19 @@ impl Host {
             list.SetComputeRootSignature(root);
             for (param, arg) in &d.roots {
                 match arg {
-                    Root::Constants(data) => list.SetComputeRoot32BitConstants(
-                        *param,
-                        data.len() as u32,
-                        data.as_ptr().cast(),
-                        0,
-                    ),
+                    Root::Constants(data) => {
+                        let words = if data.is_empty() {
+                            &[0u32][..]
+                        } else {
+                            data.as_slice()
+                        };
+                        list.SetComputeRoot32BitConstants(
+                            *param,
+                            words.len() as u32,
+                            words.as_ptr().cast(),
+                            0,
+                        );
+                    }
                     Root::Table { sampler, index } => {
                         let (h, size) = if *sampler {
                             (&samplers, sampler_size)
@@ -1786,7 +1897,34 @@ impl Host {
                 }
             }
             let [x, y, z] = d.groups;
+            let timing = if elapsed.is_some() {
+                let mut heap: Option<ID3D12QueryHeap> = None;
+                dev.CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: 2,
+                        ..Default::default()
+                    },
+                    &mut heap,
+                )
+                .map_err(err)?;
+                let heap = heap.ok_or("missing timestamp heap")?;
+                let readback = make(
+                    D3D12_HEAP_TYPE_READBACK,
+                    &buffer(16, D3D12_RESOURCE_FLAG_NONE),
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )?;
+                let frequency = queue.GetTimestampFrequency().map_err(err)?;
+                list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                Some((heap, readback, frequency))
+            } else {
+                None
+            };
             list.Dispatch(x, y, z);
+            if let Some((heap, readback, _)) = &timing {
+                list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, readback, 0);
+            }
             for (r, size, n, rb) in &uavs {
                 // (Buffers were promoted from the common state by the dispatch.)
                 list.ResourceBarrier(&[transition(
@@ -1817,6 +1955,15 @@ impl Host {
                 std::thread::yield_now();
             }
             let mut out = Vec::new();
+            if let (Some((_, readback, frequency)), Some(elapsed)) = (timing, elapsed) {
+                let mut mapped = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut mapped)).map_err(err)?;
+                let [start, end] = *mapped.cast::<[u64; 2]>();
+                readback.Unmap(0, None);
+                *elapsed = std::time::Duration::from_secs_f64(
+                    end.wrapping_sub(start) as f64 / frequency as f64,
+                );
+            }
             for (_, size, n, rb) in &uavs {
                 let mut p = std::ptr::null_mut();
                 rb.Map(0, None, Some(&mut p)).map_err(err)?;
@@ -1842,5 +1989,81 @@ impl Host {
             drop(keep);
             Ok(out)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Empty root-constant slices (`Vec::new()`, whose pointer is dangling `0x4`)
+    /// bind a single zero dword so the `user_data_dwords().max(1)` slot declared
+    /// by `root_signature_for` stays defined without dereferencing `0x4` on NVIDIA.
+    #[test]
+    fn empty_root_constants_bind_zero_in_draw_and_dispatch() {
+        let mut cs = super::super::shader::Shader::new(false);
+        cs.threads = Some([1, 1, 1]);
+        cs.m.terminate(cs.entry, super::super::bitcode::Term::Ret);
+        let cs = HostShader {
+            stage: crate::native::HwStage::Cs,
+            dxil: cs.finish(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            code_table: Vec::new(),
+        };
+        let ps = stub_ps();
+        let vs = stub_vs(&ps).expect("stub_vs");
+        let _one = super::super::valu_tests::ONE_AT_A_TIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(host) = Host::new(warp) else {
+                eprintln!("no SM 6.6 {label} device; skipped");
+                continue;
+            };
+            let (c_root, c_pso) = host.compute_pipeline(&cs).expect("compute pipeline");
+            let out = host
+                .dispatch(
+                    &c_root,
+                    &c_pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(Vec::new()))],
+                        views: &[],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label} dispatch: {e}"));
+            assert!(out.is_empty(), "{label}");
+
+            let (g_root, g_pso) = host.pipeline(&vs, &ps).expect("graphics pipeline");
+            let texels = host
+                .draw(
+                    &g_root,
+                    &g_pso,
+                    &Draw {
+                        roots: vec![
+                            (0, Root::Constants(Vec::new())),
+                            (1, Root::Constants(Vec::new())),
+                        ],
+                        textures: &[],
+                        samplers: &[],
+                        vertices: &[],
+                        stride: 0,
+                        size: (1, 1),
+                        mesh_groups: 0,
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label} draw: {e}"));
+            assert_eq!(texels.len(), 1, "{label}");
+            ran += 1;
+        }
+        assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
     }
 }

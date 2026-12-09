@@ -696,6 +696,50 @@ fn dump_input(index: u32, context: Context) {
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
 }
 
+/// Parses `VICTORY_XMA_PRIORITY`: a thread priority from `-2` to `2` (`2`,
+/// highest, unless set; `none` leaves the thread at its default priority).
+fn parse_decoder_priority(asked: Option<&str>) -> Option<i32> {
+    match asked.map(str::trim) {
+        Some("none") => None,
+        Some(v) => Some(v.parse::<i32>().map_or(2, |p| p.clamp(-2, 2))),
+        None => Some(2),
+    }
+}
+
+/// The decoding thread's priority (`VICTORY_XMA_PRIORITY`, a thread priority
+/// from -2 to 2; 2, highest, unless set; `none`: left as it is, normal, as
+/// before).
+///
+/// Why: a ring of output blocks lasts tens of milliseconds, and the thread
+/// that fills it ran at normal priority, below the layer's own helpers, which
+/// spin while a submission is prepared. On a busy CPU a ring could run dry
+/// before the decoder had its turn (audio crackle in gameplay). The work is
+/// tiny (well under a millisecond per pass), so running above helpers takes
+/// little from them.
+fn decoder_priority() {
+    let asked = std::env::var("VICTORY_XMA_PRIORITY").ok();
+    let Some(priority) = parse_decoder_priority(asked.as_deref()) else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        // SAFETY: this thread's own handle.
+        let set = unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                priority,
+            )
+        } != 0;
+        tracing::info!(
+            priority,
+            set,
+            "the audio decoding thread's priority (VICTORY_XMA_PRIORITY; none: normal, as before)"
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = priority;
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from.
 fn wake_decoder() {
@@ -705,6 +749,7 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    decoder_priority();
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
@@ -1440,5 +1485,17 @@ mod tests {
         assert_eq!((m.message_count)(acp), 1, "disconnected");
         (m.release)(acp);
         assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+    }
+
+    #[test]
+    fn decoder_priority_defaults_to_highest_and_honours_none_and_clamping() {
+        assert_eq!(parse_decoder_priority(None), Some(2));
+        assert_eq!(parse_decoder_priority(Some("none")), None);
+        assert_eq!(parse_decoder_priority(Some(" none ")), None);
+        assert_eq!(parse_decoder_priority(Some("0")), Some(0));
+        assert_eq!(parse_decoder_priority(Some("-1")), Some(-1));
+        assert_eq!(parse_decoder_priority(Some("-9")), Some(-2));
+        assert_eq!(parse_decoder_priority(Some("9")), Some(2));
+        assert_eq!(parse_decoder_priority(Some("bad")), Some(2));
     }
 }

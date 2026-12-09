@@ -57,9 +57,22 @@ fn threads() -> usize {
 }
 
 /// Whether views of the title's pages are written through one of ours.
-fn beside_on() -> bool {
+pub(crate) fn beside_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_BESIDE").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static WATCH_LANDING_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn watch_landing_calls() -> u64 {
+    WATCH_LANDING_CALLS.with(std::cell::Cell::get)
+}
+#[cfg(test)]
+pub(crate) fn reset_watch_landing_calls() {
+    WATCH_LANDING_CALLS.with(|c| c.set(0));
 }
 
 /// Whether pieces an earlier fetch holds as they are now are left out
@@ -412,16 +425,18 @@ pub(crate) fn ordered(pieces: &[Piece]) -> Vec<(usize, usize, usize)> {
     let mut order: Vec<usize> = (0..pieces.len()).collect();
     order.sort_by_key(|&i| pieces[i].1 / BLOCK);
     let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(order.len());
+    let mut sorted: Vec<usize> = Vec::new();
     for group in order.chunk_by(|&a, &b| pieces[a].1 / BLOCK == pieces[b].1 / BLOCK) {
         let alone = group.len() > 1 && group.iter().all(|&i| pieces[i].0 == pieces[group[0]].0);
         if !alone {
             out.extend(group.iter().map(|&i| (i, pieces[i].1, pieces[i].2)));
             continue;
         }
-        let mut sorted = group.to_vec();
+        sorted.clear();
+        sorted.extend_from_slice(group);
         sorted.sort_by_key(|&i| pieces[i].1);
         let begun = out.len();
-        for i in sorted {
+        for &i in &sorted {
             let (_, at, len) = pieces[i];
             match out[begun..].last_mut() {
                 Some(last) if at <= last.1 + last.2 => {
@@ -436,14 +451,23 @@ pub(crate) fn ordered(pieces: &[Piece]) -> Vec<(usize, usize, usize)> {
     out
 }
 
-/// Pieces (title address, bytes; in [`ordered`]'s order) as jobs: runs of
-/// about [`JOB`] bytes that end where a block ends.
-pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
+/// Pieces (title address, bytes; in [`ordered`]'s order) as jobs for `workers`
+/// threads: runs that end where a block ends.
+pub(crate) fn jobs_for(pieces: &[(usize, usize)], workers: usize) -> Vec<std::ops::Range<usize>> {
+    if pieces.is_empty() {
+        return Vec::new();
+    }
+    let target = if workers <= 1 {
+        usize::MAX
+    } else {
+        let total: usize = pieces.iter().map(|&(_, len)| len).sum();
+        (total / (workers * 2)).max(JOB)
+    };
     let mut out: Vec<std::ops::Range<usize>> = Vec::new();
     let (mut from, mut bytes) = (0, 0);
     for (i, &(at, len)) in pieces.iter().enumerate() {
         let new_block = i == 0 || pieces[i - 1].0 / BLOCK != at / BLOCK;
-        if bytes >= JOB && new_block {
+        if bytes >= target && new_block {
             out.push(from..i);
             (from, bytes) = (i, 0);
         }
@@ -453,6 +477,12 @@ pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
         out.push(from..pieces.len());
     }
     out
+}
+
+/// Pieces (title address, bytes; in [`ordered`]'s order) as jobs: runs of
+/// at least [`JOB`] bytes (scaled to [`threads`]) that end where a block ends.
+pub(crate) fn jobs(pieces: &[(usize, usize)]) -> Vec<std::ops::Range<usize>> {
+    jobs_for(pieces, threads())
 }
 
 /// What earlier fetches brought, for as long as a flight they ran behind
@@ -561,6 +591,31 @@ fn taken() -> bool {
 static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Notes {
+    /// Runs `f` with a thread-local `Notes` buffer, preserving its allocated
+    /// capacity across calls and clearing all entries (including raw pointers)
+    /// before returning or unwinding.
+    #[allow(dead_code)]
+    pub(crate) fn with_reused<R>(f: impl FnOnce(&mut Notes) -> R) -> R {
+        thread_local! {
+            static NOTES: std::cell::RefCell<Notes> = const {
+                std::cell::RefCell::new(Notes { pages: Vec::new(), spans: Vec::new(), landed: Vec::new() })
+            };
+        }
+        struct Clear<'a>(&'a mut Notes);
+        impl Drop for Clear<'_> {
+            fn drop(&mut self) {
+                self.0.pages.clear();
+                self.0.spans.clear();
+                self.0.landed.clear();
+            }
+        }
+        NOTES.with(|cell| {
+            let mut notes = cell.borrow_mut();
+            let guard = Clear(&mut notes);
+            f(guard.0)
+        })
+    }
+
     /// At the end of a job: what it wrote beside the guards is noted.
     pub(crate) fn flush(&mut self) {
         if self.pages.is_empty() {
@@ -610,70 +665,255 @@ pub(crate) unsafe fn piece(
     unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
 }
 
-/// [`piece`], and whether a view of ours is looked for.
-///
-/// # Safety
-/// [`piece`]'s.
-unsafe fn piece_at(
+/// Coalesces `[from, to)` spans whose 4 KiB pages touch or overlap.
+pub(crate) fn coalesce_guard_spans(spans: &mut Vec<(usize, usize)>) {
+    if spans.len() <= 1 {
+        return;
+    }
+    if !spans.windows(2).all(|w| w[0].0 <= w[1].0) {
+        spans.sort_unstable_by_key(|&(from, _)| from);
+    }
+    let mut write = 0usize;
+    for read in 1..spans.len() {
+        let (from, to) = spans[read];
+        let last_to = &mut spans[write].1;
+        if *last_to > 0 && from / PAGE <= (*last_to - 1) / PAGE + 1 {
+            *last_to = (*last_to).max(to);
+        } else {
+            write += 1;
+            spans[write] = (from, to);
+        }
+    }
+    spans.truncate(write + 1);
+}
+
+const STAT_KEYS: [usize; 9] = [
+    stat::PIECES,
+    stat::BESIDE,
+    stat::DIRECT,
+    stat::NEW_PIECES,
+    stat::PAGES,
+    stat::NEW_PAGES,
+    stat::NEW_BLOCKS,
+    stat::DWORDS,
+    stat::MISSING,
+];
+
+fn flush_stats(s: &mut [u64; 11]) {
+    for (i, &key) in STAT_KEYS.iter().enumerate() {
+        if s[i] != 0 {
+            count(key, s[i]);
+        }
+    }
+    if s[9] != 0 {
+        crate::shadow::PUT[0].fetch_add(s[9], Ordering::Relaxed);
+    }
+    if s[10] != 0 {
+        crate::shadow::PUT[2].fetch_add(s[10], Ordering::Relaxed);
+    }
+    *s = [0; 11];
+}
+
+struct DirectPiece {
+    title: usize,
+    now: *const u8,
+    held: *mut u8,
+    parts: std::ops::Range<usize>,
+    differing: u32,
+    take: bool,
+    tag: usize,
+}
+
+/// Thread-local batching state for landing pieces, coalescing `beside.is_none()`
+/// guard-opening spans and flushing stats once.
+pub(crate) struct Batch {
+    parts: Vec<(usize, usize)>,
+    direct: Vec<DirectPiece>,
+    guard_spans: Vec<(usize, usize)>,
+    stats: [u64; 11],
+}
+
+impl Batch {
+    const fn new() -> Self {
+        Self { parts: Vec::new(), direct: Vec::new(), guard_spans: Vec::new(), stats: [0; 11] }
+    }
+
+    fn clear(&mut self) {
+        self.direct.clear();
+        self.parts.clear();
+        self.guard_spans.clear();
+        self.stats = [0; 11];
+    }
+
+    /// Queues or lands one piece; direct (`beside.is_none()`) pieces are scanned
+    /// now and coalesced in [`Batch::flush`]. `on_merged(tag, bytes)` runs once per piece.
+    ///
+    /// # Safety
+    /// Same as [`piece`], and `now`/`held` must stay valid until [`Batch::flush`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn push(
+        &mut self,
+        title: usize,
+        now: *const u8,
+        held: *mut u8,
+        parts: &[(usize, usize)],
+        take: bool,
+        notes: &mut Notes,
+        beside_flag: bool,
+        copy: *const crate::shadow::Shadow,
+        tag: usize,
+        on_merged: &mut impl FnMut(usize, u64),
+    ) {
+        let filtered = crate::dxr::exclude_answers(title, parts);
+        let parts = filtered.as_deref().unwrap_or(parts);
+        let Some(end) = parts.last().map(|p| p.1) else {
+            on_merged(tag, 0);
+            return;
+        };
+        // From here until the piece is put the runtime changes no mapping: our
+        // view's address stays where the title sees `title`. Not waited for: if
+        // a change is under way, what the record of the views says now does
+        // ([`anytime`]), or the title's own address.
+        let mut reading = beside_flag.then(crate::watch::title_memory_reading_now).flatten();
+        let mut beside_addr = if reading.is_some() || beside_flag && anytime() {
+            crate::inplace::beside(title, end)
+        } else {
+            None
+        };
+        if beside_addr.is_some() && !self.direct.is_empty() {
+            // Never hold a `MAPPING` read guard across `watch::landing` / `again_after_change`.
+            drop(reading);
+            self.flush_direct(on_merged);
+            reading = beside_flag.then(crate::watch::title_memory_reading_now).flatten();
+            beside_addr = if reading.is_some() || beside_flag && anytime() {
+                crate::inplace::beside(title, end)
+            } else {
+                None
+            };
+        }
+        if let Some(into) = beside_addr {
+            self.stats[0] += 1;
+            self.stats[1] += 1;
+            let since = crate::watch::changes();
+            // SAFETY: caller's; `reading` (if `Some`) keeps mappings stable during the merge.
+            let bytes = unsafe {
+                merge_pages(title, now, held, parts, u32::MAX, take, into, since, Some(notes), copy, &mut self.stats)
+            };
+            drop(reading);
+            on_merged(tag, bytes);
+            return;
+        }
+        drop(reading);
+        self.stats[0] += 1;
+        self.stats[2] += 1;
+        let base = title / PAGE;
+        let (mut differing, mut page_count) = (0u32, 0u64);
+        for_pages(title, parts, |from, n| {
+            page_count += 1;
+            // SAFETY: caller's.
+            if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
+                let idx = (title + from) / PAGE - base;
+                debug_assert!(idx < 32);
+                differing |= 1u32 << idx;
+            }
+        });
+        if differing == 0 {
+            self.stats[4] += page_count;
+            on_merged(tag, 0);
+            return;
+        }
+        let (first, last) = (differing.trailing_zeros() as usize, 31 - differing.leading_zeros() as usize);
+        let span_from = ((base + first) * PAGE).max(title);
+        let span_to = ((base + last + 1) * PAGE).min(title + end);
+        let start = self.parts.len();
+        self.parts.extend_from_slice(parts);
+        self.guard_spans.push((span_from, span_to));
+        self.direct.push(DirectPiece { title, now, held, parts: start..self.parts.len(), differing, take, tag });
+    }
+
+    fn flush_direct(&mut self, on_merged: &mut impl FnMut(usize, u64)) {
+        if self.direct.is_empty() {
+            return;
+        }
+        coalesce_guard_spans(&mut self.guard_spans);
+        let opening = std::time::Instant::now();
+        for &(from, to) in &self.guard_spans {
+            #[cfg(test)]
+            WATCH_LANDING_CALLS.with(|c| c.set(c.get() + 1));
+            crate::watch::landing(from, to - from);
+        }
+        spent(stat::NOTES, opening);
+        let since = crate::watch::changes();
+        for p in &self.direct {
+            // SAFETY: caller's; pointers remain valid until `flush` returns.
+            let bytes = unsafe {
+                merge_pages(
+                    p.title,
+                    p.now,
+                    p.held,
+                    &self.parts[p.parts.clone()],
+                    p.differing,
+                    p.take,
+                    p.title,
+                    since,
+                    None,
+                    std::ptr::null(),
+                    &mut self.stats,
+                )
+            };
+            on_merged(p.tag, bytes);
+        }
+        self.direct.clear();
+        self.parts.clear();
+        self.guard_spans.clear();
+    }
+
+    pub(crate) fn flush(&mut self, on_merged: &mut impl FnMut(usize, u64)) {
+        self.flush_direct(on_merged);
+        flush_stats(&mut self.stats);
+    }
+}
+
+pub(crate) fn with_batch<R>(f: impl FnOnce(&mut Batch) -> R) -> R {
+    thread_local! {
+        static BATCH: std::cell::RefCell<Batch> = const { std::cell::RefCell::new(Batch::new()) };
+    }
+    struct Clear<'a>(&'a mut Batch);
+    impl Drop for Clear<'_> {
+        fn drop(&mut self) {
+            self.0.clear();
+        }
+    }
+    BATCH.with(|cell| f(Clear(&mut cell.borrow_mut()).0))
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn merge_pages(
     title: usize,
     now: *const u8,
     held: *mut u8,
     parts: &[(usize, usize)],
+    differing: u32,
     take: bool,
-    notes: &mut Notes,
-    beside: bool,
+    into: usize,
+    since: u64,
+    mut notes: Option<&mut Notes>,
     copy: *const crate::shadow::Shadow,
+    stats: &mut [u64; 11],
 ) -> u64 {
-    let filtered = crate::dxr::exclude_answers(title, parts);
-    let parts = filtered.as_deref().unwrap_or(parts);
-    let Some(end) = parts.last().map(|p| p.1) else {
-        return 0;
-    };
-    // From here until the piece is put the runtime changes no mapping: our
-    // view's address stays where the title sees `title`. Not waited for: if
-    // a change is under way, what the record of the views says now does
-    // ([`anytime`]), or the title's own address.
-    let reading = beside.then(crate::watch::title_memory_reading_now).flatten();
-    let beside = if reading.is_some() || beside && anytime() { crate::inplace::beside(title, end) } else { None };
-    count(stat::PIECES, 1);
-    count(if beside.is_some() { stat::BESIDE } else { stat::DIRECT }, 1);
-    // The pages that differ, before any is written: none, and the guard
-    // stays; else it is opened once for the piece.
-    let mut differing = [true; BLOCK / PAGE + 1];
     let base = title / PAGE;
-    if beside.is_none() {
-        drop(reading);
-        differing.fill(false);
-        for_pages(title, parts, |from, n| {
-            // SAFETY: the caller's.
-            if unsafe { crate::safecopy::differ(now.add(from), held.add(from), n) } {
-                differing[(title + from) / PAGE - base] = true;
-            }
-        });
-        let Some(first) = differing.iter().position(|&d| d) else {
-            for_pages(title, parts, |_, _| count(stat::PAGES, 1));
-            return 0;
-        };
-        let last = differing.iter().rposition(|&d| d).unwrap_or(first);
-        let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
-        let opening = std::time::Instant::now();
-        crate::watch::landing(from, to - from);
-        spent(stat::NOTES, opening);
-    }
-    let into = beside.unwrap_or(title);
-    let since = crate::watch::changes();
-    let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
+    let beside = notes.is_some();
+    let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut span: Option<(usize, usize)> = None;
     for_pages(title, parts, |from, n| {
         pages += 1;
-        if !differing[(title + from) / PAGE - base] {
+        if (differing & (1u32 << ((title + from) / PAGE - base))) == 0 {
             return;
         }
-        // SAFETY: the caller's; title memory, by an address that shows it
-        // (`beside`) or the title's own.
+        // SAFETY: caller's; title memory, by an address that shows it (`beside`) or the title's own.
         let merge = |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take) };
-        let mut done = merge(take && beside.is_some());
-        if !done.there && beside.is_none() {
+        let mut done = merge(take && beside);
+        if !done.there && !beside {
             // Away only while the runtime changes a mapping beside it: the
             // rest of it when that is done. What is still not there then is
             // taken as the caller says.
@@ -696,7 +936,7 @@ unsafe fn piece_at(
         missing += u64::from(!done.there);
         if done.new > 0 {
             new_pages += 1;
-            if beside.is_some() {
+            if let Some(notes) = notes.as_deref_mut() {
                 let page = (title + from) / PAGE;
                 // (Two parts in one page.)
                 if notes.pages.last() != Some(&page) {
@@ -707,22 +947,47 @@ unsafe fn piece_at(
             }
         }
     });
-    if let Some((from, to)) = span {
+    if let (Some((from, to)), Some(notes)) = (span, notes) {
         notes.spans.push((from, to - from));
         // Not through a copy that is not to be noted, if that is asked: the
         // block then has two.
         let through = if missing == 0 { copy } else { std::ptr::null() };
         notes.landed.push((title / BLOCK, through));
     }
-    count(stat::NEW_PIECES, u64::from(new_pages > 0));
-    count(stat::PAGES, pages);
-    count(stat::NEW_PAGES, new_pages);
-    count(stat::NEW_BLOCKS, blocks);
-    count(stat::DWORDS, dwords);
-    count(stat::MISSING, missing);
-    crate::shadow::PUT[0].fetch_add(u64::from(dwords > 0), Ordering::Relaxed);
-    crate::shadow::PUT[2].fetch_add(dwords * 4, Ordering::Relaxed);
+    stats[3] += u64::from(new_pages > 0);
+    stats[4] += pages;
+    stats[5] += new_pages;
+    stats[6] += blocks;
+    stats[7] += dwords;
+    stats[8] += missing;
+    stats[9] += u64::from(dwords > 0);
+    stats[10] += dwords * 4;
     dwords * 4
+}
+
+/// [`piece`], and whether a view of ours is looked for.
+///
+/// # Safety
+/// [`piece`]'s.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn piece_at(
+    title: usize,
+    now: *const u8,
+    held: *mut u8,
+    parts: &[(usize, usize)],
+    take: bool,
+    notes: &mut Notes,
+    beside: bool,
+    copy: *const crate::shadow::Shadow,
+) -> u64 {
+    with_batch(|batch| {
+        let mut put = 0u64;
+        let mut on_merged = |_, bytes| put = bytes;
+        // SAFETY: caller's.
+        unsafe { batch.push(title, now, held, parts, take, notes, beside, copy, 0, &mut on_merged) };
+        batch.flush(&mut on_merged);
+        put
+    })
 }
 
 /// `parts` of a piece that begins at `title`, cut where 4 KiB pages of title
@@ -740,3 +1005,149 @@ fn for_pages(title: usize, parts: &[(usize, usize)], mut f: impl FnMut(usize, us
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_guard_spans_merges_contiguous_pages_and_preserves_gaps() {
+        let mut empty: Vec<(usize, usize)> = Vec::new();
+        coalesce_guard_spans(&mut empty);
+        assert!(empty.is_empty());
+
+        let mut single = vec![(0x1000, 0x2000)];
+        coalesce_guard_spans(&mut single);
+        assert_eq!(single, vec![(0x1000, 0x2000)]);
+
+        let mut spans = vec![(0x5000, 0x6000), (0x1000, 0x1F00), (0x2080, 0x3000), (0x3000, 0x4000), (0x1200, 0x2800)];
+        coalesce_guard_spans(&mut spans);
+        assert_eq!(spans, vec![(0x1000, 0x4000), (0x5000, 0x6000)]);
+    }
+
+    #[test]
+    fn jobs_for_scales_with_workers_and_preserves_block_boundaries() {
+        assert!(jobs_for(&[], 4).is_empty());
+        let pieces: Vec<(usize, usize)> = (0..128).map(|b| (b * BLOCK + 16, BLOCK - 32)).collect();
+        let single = jobs_for(&pieces, 1);
+        assert_eq!((single.len(), single.first()), (1, Some(&(0..128))));
+        let multi = jobs_for(&pieces, 4);
+        assert!(multi.len() >= 2 && multi.len() <= 16);
+        assert_eq!(multi.iter().cloned().flatten().collect::<Vec<_>>(), (0..128).collect::<Vec<_>>());
+        assert!(multi.windows(2).all(|w| pieces[w[0].end - 1].0 / BLOCK != pieces[w[1].start].0 / BLOCK));
+    }
+
+    #[test]
+    fn batch_direct_coalesces_watch_landing_calls_and_matches_piece_by_piece() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        assert!(crate::safecopy::on());
+
+        const BLOCKS: usize = 6;
+        const LEN: usize = BLOCKS * BLOCK;
+        // SAFETY: plain allocations of our own.
+        let (a, b) = unsafe {
+            (
+                VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize,
+                VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize,
+            )
+        };
+        assert!(a != 0 && b != 0);
+
+        let mut seed = 0x5150_7777_u64;
+        let mut next = || -> usize {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 8) as usize
+        };
+        let base: Vec<u8> = (0..LEN).map(|_| next() as u8).collect();
+        let mut there = base.clone();
+        for i in (0..LEN).step_by(97) {
+            there[i] ^= 0x3C;
+        }
+        let piece_specs = [
+            (0usize, vec![(0, BLOCK)]),
+            (BLOCK, vec![(0, BLOCK)]),
+            (2 * BLOCK, vec![(0, BLOCK)]),
+            (3 * BLOCK + 12, vec![(0, 200), (300, BLOCK - 20)]),
+            (4 * BLOCK, vec![(0, BLOCK)]),
+            (5 * BLOCK + 4, vec![(0, BLOCK - 12)]),
+        ];
+        let mut now = base.clone();
+        for (block, (off, parts)) in piece_specs.iter().enumerate().filter(|(b, _)| *b != 2) {
+            for &(p0, p1) in parts {
+                let mut p = p0;
+                while p < p1 {
+                    now[off + p] ^= 0xA5;
+                    p += PAGE;
+                }
+                now[off + p1 - 1] ^= 0xA5;
+            }
+            if block == 3 {
+                now[3 * BLOCK + BLOCK - 24] ^= 0xA5;
+            }
+        }
+        // SAFETY: inside `a` and `b` allocations.
+        unsafe {
+            std::ptr::copy_nonoverlapping(there.as_ptr(), a as *mut u8, LEN);
+            std::ptr::copy_nonoverlapping(there.as_ptr(), b as *mut u8, LEN);
+        }
+
+        let (mut held_a, mut held_b) = (base.clone(), base);
+        let mut notes_a = Notes::default();
+        for (idx, (off, parts)) in piece_specs.iter().enumerate() {
+            // SAFETY: inside allocations.
+            unsafe {
+                piece_at(
+                    a + off,
+                    now.as_ptr().add(*off),
+                    held_a.as_mut_ptr().add(*off),
+                    parts,
+                    idx % 2 == 0,
+                    &mut notes_a,
+                    false,
+                    std::ptr::null(),
+                );
+            }
+        }
+        notes_a.flush();
+
+        reset_watch_landing_calls();
+        Notes::with_reused(|notes_b| {
+            with_batch(|batch| {
+                let mut on = |_, _| {};
+                for (idx, (off, parts)) in piece_specs.iter().enumerate() {
+                    // SAFETY: inside allocations.
+                    unsafe {
+                        batch.push(
+                            b + off,
+                            now.as_ptr().add(*off),
+                            held_b.as_mut_ptr().add(*off),
+                            parts,
+                            idx % 2 == 0,
+                            notes_b,
+                            false,
+                            std::ptr::null(),
+                            idx,
+                            &mut on,
+                        );
+                    }
+                }
+                batch.flush(&mut on);
+            });
+            notes_b.flush();
+        });
+
+        assert_eq!(watch_landing_calls(), 2);
+        assert_eq!(held_a, held_b);
+        // SAFETY: inside `a` and `b` allocations.
+        unsafe {
+            assert_eq!(std::slice::from_raw_parts(a as *const u8, LEN), std::slice::from_raw_parts(b as *const u8, LEN));
+            assert!(crate::watch::landed_lately(b, PAGE, 1));
+            assert!(!crate::watch::landed_lately(b + 2 * BLOCK, BLOCK, 1));
+            assert!(crate::watch::landed_lately(b + 3 * BLOCK, PAGE, 1));
+            VirtualFree(a as _, 0, MEM_RELEASE);
+            VirtualFree(b as _, 0, MEM_RELEASE);
+        }
+    }
+}

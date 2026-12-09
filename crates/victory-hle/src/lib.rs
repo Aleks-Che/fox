@@ -32,6 +32,8 @@ pub use victory_gpu::dxr;
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
 #[cfg(windows)]
+pub use victory_gpu::reserve_upload_space;
+#[cfg(windows)]
 pub use victory_gpu::streamline;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};

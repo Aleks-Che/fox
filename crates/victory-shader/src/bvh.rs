@@ -129,9 +129,33 @@ pub fn intersect(words: &[u32; 28], kind: u32, ray: &Ray, sort: bool) -> [u32; 4
         k @ 0..=3 => triangle(&triangle_vertices(words, k), ray).map(f32::to_bits),
         // An instance or a procedural node: the hardware answers -1 in all
         // four dwords (AMD GPURT IntersectCommon.hlsl: "User defined node.
-        // HW returns -1"); the traversal handles the node itself.
-        _ => [u32::MAX; 4],
+        // HW returns -1") when structures are built, or a miss otherwise.
+        _ => user_node(),
     }
+}
+
+/// What the instruction returns for an instance or a procedural node (kinds 6 and 7): all ones in
+/// the four dwords, as the hardware answers (AMD GPURT IntersectCommon.hlsl: "User defined node.
+/// HW returns -1"); a traversal tells such a node by that answer and handles it itself (an
+/// instance: the ray goes into the object's own structure). Only with the builder on
+/// (`VICTORY_BVH_BUILDER=1`); otherwise, and with `VICTORY_USER_NODE=miss`, a triangle miss.
+/// Part of the translation (the shader cache keys on both).
+pub fn user_node() -> [u32; 4] {
+    static ANSWER: std::sync::OnceLock<[u32; 4]> = std::sync::OnceLock::new();
+    *ANSWER.get_or_init(|| {
+        user_node_for(
+            std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"),
+            std::env::var("VICTORY_USER_NODE").is_ok_and(|v| v.trim() == "miss"),
+        )
+    })
+}
+
+/// [`user_node`] with the builder on or off (`built`) and `VICTORY_USER_NODE=miss` (`miss`). Only
+/// with the builder on: without it the structures a walk reads are not built, and a node read from
+/// that memory answered as an instance would send the walk on through pointers read from it,
+/// perhaps without end; a miss ends the walk there.
+pub fn user_node_for(built: bool, miss: bool) -> [u32; 4] {
+    if built && !miss { [u32::MAX; 4] } else { MISS.map(f32::to_bits) }
 }
 
 /// A box node's four child pointers.
@@ -673,8 +697,12 @@ pub(crate) mod tests {
         let node = triangles(&TRIANGLE, 9);
         let ray = Ray::new([0.0; 3], [0.0, 0.0, 1.0], 100.0);
         for k in [6, 7] {
-            assert_eq!(intersect(&node, k, &ray, true), [u32::MAX; 4]);
+            assert_eq!(intersect(&node, k, &ray, true), user_node());
         }
+        // All ones with the builder on; a miss without it, or when asked.
+        assert_eq!(user_node_for(true, false), [u32::MAX; 4]);
+        assert_eq!(user_node_for(false, false), MISS.map(f32::to_bits));
+        assert_eq!(user_node_for(true, true), MISS.map(f32::to_bits));
     }
 
     #[test]

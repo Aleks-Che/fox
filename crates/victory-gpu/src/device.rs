@@ -324,6 +324,22 @@ extern "system" fn check_feature_support(
     }
 }
 
+/// `D3D12_FEATURE_DATA_FORMAT_INFO`'s plane count: two for depth with
+/// stencil and the two-plane video formats, one for any other format.
+#[cfg(windows)]
+pub(crate) fn planes(format: u32) -> Option<u32> {
+    match format {
+        0 => None,
+        // R32G8X24_TYPELESS, D32_FLOAT_S8X24_UINT, R32_FLOAT_X8X24_TYPELESS,
+        // X32_TYPELESS_G8X24_UINT, R24G8_TYPELESS, D24_UNORM_S8_UINT,
+        // R24_UNORM_X8_TYPELESS, X24_TYPELESS_G8_UINT; NV12, P010, P016,
+        // 420_OPAQUE, NV11, P208.
+        19..=22 | 44..=47 | 103..=106 | 110 | 130 => Some(2),
+        f if f < 0x1_0000 => Some(1),
+        _ => None,
+    }
+}
+
 fn feature_levels(data: *mut c_void) -> HRESULT {
     // SAFETY: the caller checked size and non-null.
     let query = unsafe { &mut *data.cast::<FeatureLevels>() };

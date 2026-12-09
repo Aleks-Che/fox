@@ -127,6 +127,17 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// description for every target, each target gets its own copy so the
 /// others keep theirs.
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
+    // `VICTORY_ALPHA_TO_COVERAGE=0`: disable alpha-to-coverage for diagnostic comparison
+    // (1-sample MSAA thresholds alpha at 0.5 on PC whereas console dithers).
+    if blend.AlphaToCoverageEnable.as_bool() {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("a pipeline asks for alpha to coverage"));
+        if std::env::var_os("VICTORY_ALPHA_TO_COVERAGE").is_some_and(|v| v == "0") {
+            let mut off = *blend;
+            off.AlphaToCoverageEnable = false.into();
+            return host_blend(&off, targets);
+        }
+    }
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
     let blends = |i: usize| {
@@ -228,11 +239,17 @@ impl GraphicsState {
                 }
                 15 => {
                     self.targets = data.cast::<D3D12_RT_FORMAT_ARRAY>().read_unaligned();
-                    for f in &mut self.targets.RTFormats {
+                    let count =
+                        (self.targets.NumRenderTargets as usize).min(self.targets.RTFormats.len());
+                    self.targets.NumRenderTargets = count as u32;
+                    for f in &mut self.targets.RTFormats[..count] {
                         f.0 = crate::resource::target_format(crate::resource::pc_format(
                             f.0 as u32,
                         )) as i32;
                     }
+                    // D3D12 rejects pipelines with non-unknown formats past `NumRenderTargets`
+                    // (`E_INVALIDARG`), and `describe` hashes all 8 slots into the cache key.
+                    self.targets.RTFormats[count..].fill(DXGI_FORMAT_UNKNOWN);
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
@@ -366,11 +383,68 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// GPU address of the host copy of this stage's constant table
+    /// (`victory_shader::emit::SLOT_CODE_TABLE`), 0 when it reads none.
+    pub(crate) code_table: u64,
     /// Precomputed: whether this stage binds `SLOT_MEMORY`.
     pub(crate) uses_memory: bool,
     /// Precomputed bitmask of title root slots `< 128` that carry a
     /// `USER_VIEW_BIAS` user-data word (avoids per-draw linear scans).
     pub(crate) biased_srvs: u128,
+}
+
+/// Host copies of translated shaders' constant tables
+/// (`victory_shader::emit::SLOT_CODE_TABLE`): 4 MiB-chunked upload buffers the
+/// tables are written into once, deduplicated across pipelines and kept for
+/// the life of the process. Returns the table's GPU address.
+fn code_table_address(host: &crate::host::Host, words: &[u32]) -> Option<u64> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    const CHUNK: u64 = 4 << 20;
+    struct Pool {
+        /// Buffers made, kept alive.
+        chunks: Vec<ID3D12Resource>,
+        /// Current chunk's mapping and GPU address at its free tail, and bytes left.
+        at: *mut u8,
+        gpu: u64,
+        left: u64,
+        by: HashMap<Vec<u32>, u64>,
+    }
+    // SAFETY: the mapping is only written under the lock.
+    unsafe impl Send for Pool {}
+    static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = guard.get_or_insert_with(|| Pool {
+        chunks: Vec::new(),
+        at: std::ptr::null_mut(),
+        gpu: 0,
+        left: 0,
+        by: HashMap::new(),
+    });
+    if let Some(&gpu) = pool.by.get(words) {
+        return Some(gpu);
+    }
+    let bytes = (words.len() as u64 * 4).next_multiple_of(256);
+    if bytes > pool.left {
+        let size = bytes.max(CHUNK);
+        let (buffer, at) = host.upload_buffer(size)?;
+        // SAFETY: a buffer just made.
+        pool.gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        pool.at = at;
+        pool.left = size;
+        pool.chunks.push(buffer);
+        tracing::debug!(chunks = pool.chunks.len(), "constant-table buffer made");
+    }
+    // SAFETY: `left` bytes are mapped at `at`, and `bytes` of them are taken.
+    unsafe {
+        std::ptr::copy_nonoverlapping(words.as_ptr(), pool.at.cast::<u32>(), words.len());
+        pool.at = pool.at.add(bytes as usize);
+    }
+    let gpu = pool.gpu;
+    pool.gpu += bytes;
+    pool.left -= bytes;
+    pool.by.insert(words.to_vec(), gpu);
+    Some(gpu)
 }
 
 impl Stage {
@@ -439,6 +513,16 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        let made = Self::make(shaders, g);
+        // Made: with `VICTORY_DROP_DXIL=1` its shaders' host code goes until
+        // a pipeline of them is made again (read back from the shader cache).
+        if made.is_some() {
+            shaders.iter().for_each(|s| s.let_dxil_go());
+        }
+        made
+    }
+
+    fn make(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
@@ -477,6 +561,11 @@ impl HostPipeline {
             s.translated()?;
         }
         let host = host()?;
+        // `VICTORY_PIPELINE_JOURNAL=1`: noted while it is made; refused if
+        // making it ended an earlier run (`super::journal`).
+        let key = stages.iter().map(|(s, _)| s.hash.as_str()).collect::<Vec<_>>().join("+");
+        let detail = stages.iter().map(|(s, _)| s.stage).collect::<Vec<_>>().join("+");
+        let _pending = super::journal::enter(&key, &detail)?;
         let aniso_point_mip_supported = host.aniso_point_mip_supported();
 
         // The root signature the translated shaders' bindings define.
@@ -502,9 +591,13 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                code_table: 0,
                 uses_memory: t.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY),
                 biased_srvs,
             };
+            if !t.code_table.is_empty() {
+                stage.code_table = code_table_address(host, &t.code_table)?;
+            }
             let dwords = t.user_data_dwords();
             if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
@@ -541,17 +634,20 @@ impl HostPipeline {
                     let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
                     // Ours, not the title's, stay root descriptors: the
                     // table of strides, the directory of title memory by
-                    // address and its fault notes.
+                    // address, its fault notes, the constant table, and
+                    // wave64 LDS lockstep spill scratch.
                     let ours = if uav {
                         slot == victory_shader::emit::SLOT_FAULTS
                             || slot == victory_shader::emit::SLOT_MEET
                             || slot == victory_shader::emit::SLOT_PAIR_MISSES
                             || slot == victory_shader::emit::SLOT_SAMPLED
+                            || slot == victory_shader::emit::SLOT_WAVE_SCRATCH
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
                             || slot == victory_shader::emit::SLOT_VIEW_ADDRESSES
                             || slot == victory_shader::emit::SLOT_MEMORY
+                            || slot == victory_shader::emit::SLOT_CODE_TABLE
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV)
                         && !ours
@@ -592,8 +688,8 @@ impl HostPipeline {
                     let flags = if !uav && ours {
                         // Host-managed metadata SRVs (`SLOT_STRIDES`,
                         // `SLOT_TABLE_STRIDES`, `SLOT_VIEW_ADDRESSES`,
-                        // `SLOT_MEMORY`) are updated only before submission,
-                        // never written during draw/dispatch execution.
+                        // `SLOT_MEMORY`, `SLOT_CODE_TABLE`) are updated only
+                        // before submission, never written during execution.
                         D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                     } else {
                         D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
@@ -618,7 +714,7 @@ impl HostPipeline {
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
                     AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
                     AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
-                    MipLODBias: s.mip_lod_bias,
+                    MipLODBias: s.mip_lod_bias_for_host(),
                     MaxAnisotropy: s.max_anisotropy,
                     ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
                     BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
@@ -641,11 +737,11 @@ impl HostPipeline {
         // Skip the pipeline library when the root signature uses static samplers
         // (their NVIDIA driver table indices can differ across processes).
         let _samplers = super::library::with_static_samplers(!samplers.is_empty());
+        // Hold each stage's DXIL alive through PSO creation so `VICTORY_DROP_DXIL=1`
+        // can reload from the shader cache and release it right after.
+        let codes: Vec<Option<Arc<Vec<u8>>>> = stages.iter().map(|(s, _)| s.dxil()).collect();
         let code_slice = |i: usize| -> &[u8] {
-            stages
-                .get(i)
-                .and_then(|(s, _)| s.translated())
-                .map_or(&[], |t| t.host.dxil.as_slice())
+            codes.get(i).and_then(Option::as_ref).map_or(&[], |c| c.as_slice())
         };
         let code = |i: usize| {
             let bytes = code_slice(i);
@@ -716,7 +812,12 @@ impl HostPipeline {
         } else {
             false
         };
-        let state = g.describe();
+        let mut state = g.describe();
+        if g.blend.AlphaToCoverageEnable.as_bool()
+            && std::env::var_os("VICTORY_ALPHA_TO_COVERAGE").is_some_and(|v| v == "0")
+        {
+            state.push_str(" alpha-to-coverage-off");
+        }
         if mesh.is_some() {
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
@@ -767,9 +868,12 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|(s, _)| s.translated());
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let vs = code_slice(0);
+            if vs.is_empty() {
+                return None;
+            }
+            let ps = code_slice(1);
+            match victory_shader::emit::rect_list_gs(vs, (!ps.is_empty()).then_some(ps)) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
@@ -1616,5 +1720,77 @@ mod tests {
             element(DXGI_FORMAT_R32_FLOAT, D3D12_APPEND_ALIGNED_ELEMENT),
         ];
         let _ = offsets(&inputs);
+    }
+
+    #[test]
+    fn out_of_range_static_sampler_mip_lod_bias_serializes_for_host() {
+        use victory_shader::emit::StaticSampler;
+
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU here
+        };
+        let aniso_point_mip = host.aniso_point_mip_supported();
+        let raw_samplers = [
+            StaticSampler::from_words([0x3088, 0x00FF_F000, 0x1400_2800, 0x8000_0000]), // -24.0
+            StaticSampler::from_words([0x3088, 0x00FF_F000, 0x1400_2000, 0x8000_0000]), // -32.0
+            StaticSampler::from_words([0x3088, 0x00FF_F000, 0x1400_1800, 0x8000_0000]), // +24.0
+            StaticSampler::from_words([0x3088, 0x00FF_F000, 0x1400_1FFF, 0x8000_0000]), // +31.996
+        ];
+        let clamped: Vec<D3D12_STATIC_SAMPLER_DESC> = raw_samplers
+            .iter()
+            .enumerate()
+            .map(|(n, s)| {
+                let bias = s.mip_lod_bias_for_host();
+                assert!(
+                    (D3D12_MIP_LOD_BIAS_MIN..=D3D12_MIP_LOD_BIAS_MAX).contains(&bias),
+                    "clamped bias {bias} outside D3D12 bounds"
+                );
+                D3D12_STATIC_SAMPLER_DESC {
+                    Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip) as i32),
+                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+                    MipLODBias: bias,
+                    MaxAnisotropy: s.max_anisotropy,
+                    ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+                    BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+                    MinLOD: s.min_lod,
+                    MaxLOD: s.max_lod,
+                    ShaderRegister: n as u32,
+                    RegisterSpace: SAMPLER_SPACE,
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                }
+            })
+            .collect();
+        let serialize_check = |samplers: &[D3D12_STATIC_SAMPLER_DESC]| -> windows::core::Result<()> {
+            if root_signature(&host.device, &[], &[], true).is_ok() {
+                root_signature(&host.device, &[], samplers, true).map(|_| ())
+            } else {
+                // Inbox Win10 System32 d3d12.dll (without Agility SDK in the test binary)
+                // rejects SM 6.6 HEAP_DIRECTLY_INDEXED flags; still validate static sampler
+                // serialization and bounds checking directly with Version 1.1.
+                let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                    Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+                    Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                        Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                            NumParameters: 0,
+                            pParameters: std::ptr::null(),
+                            NumStaticSamplers: samplers.len() as u32,
+                            pStaticSamplers: samplers.as_ptr(),
+                            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                        },
+                    },
+                };
+                let mut blob: Option<ID3DBlob> = None;
+                // SAFETY: `desc` points at live `samplers` slice.
+                unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, None) }
+            }
+        };
+        serialize_check(&clamped).expect("clamped static samplers serialize");
+
+        // Confirm D3D12 itself rejects the unclamped -24.0 value.
+        let mut unclamped = clamped[0];
+        unclamped.MipLODBias = raw_samplers[0].mip_lod_bias;
+        assert!(serialize_check(&[unclamped]).is_err());
     }
 }

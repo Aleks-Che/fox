@@ -1,8 +1,11 @@
 //! `gameinput.dll`: input devices from the host. Gamepads come from XInput
-//! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
-//! and runs device callbacks on connect and disconnect.
+//! (host slots 0-3) and from Sony pads on raw HID (DualShock 4, DualSense,
+//! DualSense Edge: [`hid`], in the slots XInput leaves free;
+//! `VICTORY_HID_PADS=0`: XInput only); while none is connected, the keyboard
+//! drives one stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device
+//! of its own too (event-driven Raw Input by default; `VICTORY_RAW_KEYS=0`
+//! reverts to polling). A poll thread turns host state into readings (a new
+//! one per change) and runs device callbacks on connect and disconnect.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -20,6 +23,8 @@ use std::time::{Duration, Instant};
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
+
+mod hid;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -93,6 +98,174 @@ struct PadState {
     right_y: f32,
 }
 
+/// The pads' readings written to a file, and played back from one, for test
+/// runs nobody sits at: `VICTORY_INPUT_RECORD=<file>` writes every change of
+/// a pad's reading with the milliseconds since the first poll;
+/// `VICTORY_INPUT_REPLAY=<file>` gives the title those readings at those
+/// times instead of the pads'. A line is `ms slot -` (no pad) or
+/// `ms slot buttons lt rt lx ly rx ry`, all in hex (the floats' bits). In a
+/// replayed file a line `wait` holds the readings until the file
+/// `<file>.go` exists; the times after it count from that moment.
+mod padtape {
+    use super::{PADS, PadState};
+    use std::io::Write;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    pub(super) type Pads = [Option<PadState>; PADS];
+
+    pub(super) struct Record {
+        file: std::fs::File,
+        last: Option<Pads>,
+    }
+
+    pub(super) struct Replay {
+        /// `None`: a `wait` line.
+        steps: Vec<Option<(u64, usize, Option<PadState>)>>,
+        at: usize,
+        now: Pads,
+        /// The milliseconds the times of the steps count from.
+        from: u64,
+        go: std::path::PathBuf,
+        asked: u64,
+    }
+
+    fn start() -> Instant {
+        static START: OnceLock<Instant> = OnceLock::new();
+        *START.get_or_init(Instant::now)
+    }
+
+    pub(super) fn parse_line(text: &str) -> Option<(u64, usize, Option<PadState>)> {
+        let mut words = text.split_whitespace();
+        let ms = u64::from_str_radix(words.next()?, 16).ok()?;
+        let slot = usize::from_str_radix(words.next()?, 16)
+            .ok()
+            .filter(|&s| s < PADS)?;
+        let rest: Vec<u32> = words
+            .map_while(|w| u32::from_str_radix(w, 16).ok())
+            .collect();
+        let pad = (rest.len() == 7).then(|| PadState {
+            buttons: rest[0],
+            left_trigger: f32::from_bits(rest[1]),
+            right_trigger: f32::from_bits(rest[2]),
+            left_x: f32::from_bits(rest[3]),
+            left_y: f32::from_bits(rest[4]),
+            right_x: f32::from_bits(rest[5]),
+            right_y: f32::from_bits(rest[6]),
+        });
+        Some((ms, slot, pad))
+    }
+
+    impl Replay {
+        pub(super) fn from_text(text: &str, go: std::path::PathBuf) -> Self {
+            let steps: Vec<_> = text
+                .lines()
+                .filter_map(|l| {
+                    if l.trim() == "wait" {
+                        Some(None)
+                    } else {
+                        parse_line(l).map(Some)
+                    }
+                })
+                .collect();
+            Replay {
+                steps,
+                at: 0,
+                now: [None; PADS],
+                from: 0,
+                go,
+                asked: 0,
+            }
+        }
+
+        pub(super) fn step(&mut self, ms: u64) -> Pads {
+            while let Some(&step) = self.steps.get(self.at) {
+                match step {
+                    None => {
+                        // Asked four times a second at most.
+                        if ms < self.asked.saturating_add(250) && self.asked != 0 {
+                            break;
+                        }
+                        self.asked = ms;
+                        if !self.go.exists() {
+                            break;
+                        }
+                        self.from = ms;
+                    }
+                    Some((at, slot, pad)) => {
+                        if at > ms.saturating_sub(self.from) {
+                            break;
+                        }
+                        self.now[slot] = pad;
+                    }
+                }
+                self.at += 1;
+            }
+            self.now
+        }
+    }
+
+    impl Record {
+        pub(super) fn new(file: std::fs::File) -> Self {
+            Record { file, last: None }
+        }
+
+        pub(super) fn write_changes(&mut self, ms: u64, pads: &Pads) {
+            for slot in 0..PADS {
+                if self.last.is_some_and(|last| last[slot] == pads[slot]) {
+                    continue;
+                }
+                let _ = match pads[slot] {
+                    None => writeln!(self.file, "{ms:x} {slot:x} -"),
+                    Some(p) => writeln!(
+                        self.file,
+                        "{ms:x} {slot:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x}",
+                        p.buttons,
+                        p.left_trigger.to_bits(),
+                        p.right_trigger.to_bits(),
+                        p.left_x.to_bits(),
+                        p.left_y.to_bits(),
+                        p.right_x.to_bits(),
+                        p.right_y.to_bits(),
+                    ),
+                };
+            }
+            self.last = Some(*pads);
+        }
+    }
+
+    pub(super) fn apply(pads: &mut Pads) {
+        static REPLAY: OnceLock<Option<Mutex<Replay>>> = OnceLock::new();
+        static RECORD: OnceLock<Option<Mutex<Record>>> = OnceLock::new();
+        let replay = REPLAY.get_or_init(|| {
+            let path = std::env::var_os("VICTORY_INPUT_REPLAY").filter(|v| !v.is_empty())?;
+            let text = std::fs::read_to_string(&path).ok()?;
+            let mut go = path.clone();
+            go.push(".go");
+            let r = Replay::from_text(&text, go.into());
+            tracing::info!(steps = r.steps.len(), "input replayed from VICTORY_INPUT_REPLAY");
+            Some(Mutex::new(r))
+        });
+        if let Some(replay) = replay {
+            let ms = start().elapsed().as_millis() as u64;
+            let mut r = replay.lock().unwrap_or_else(|e| e.into_inner());
+            *pads = r.step(ms);
+            return;
+        }
+        let record = RECORD.get_or_init(|| {
+            let path = std::env::var_os("VICTORY_INPUT_RECORD").filter(|v| !v.is_empty())?;
+            let file = std::fs::File::create(path).ok()?;
+            tracing::info!("input recorded to VICTORY_INPUT_RECORD");
+            Some(Mutex::new(Record { file, last: None }))
+        });
+        if let Some(record) = record {
+            let ms = start().elapsed().as_millis() as u64;
+            let mut r = record.lock().unwrap_or_else(|e| e.into_inner());
+            r.write_changes(ms, pads);
+        }
+    }
+}
+
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -113,28 +286,265 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// The mouse, as `c` says to read it; nothing while the title's window
+    /// lacks focus.
+    fn mouse(&mut self, _c: &Controls) -> Mouse {
+        Mouse::default()
+    }
 }
 
-fn fallback(keys: &[KeyState]) -> PadState {
-    let on = |vk: u8| {
-        if keys.iter().any(|k| k.virtual_key == vk) {
-            1.0
-        } else {
-            0.0
+/// The stand-in pad's functions as the controls file names them, in its
+/// order: what each does on the pad, and its keys by default (two per
+/// function: virtual keys, 0 for none; 0x01, 0x02, 0x04, 0x05 and 0x06 are
+/// the mouse's left, right, middle and side buttons).
+const FUNCTIONS: [(&str, Does, [u8; 2]); 24] = [
+    ("menu", Does::Button(MENU), [0x1B, 0]),
+    ("view", Does::Button(VIEW), [0x09, 0]),
+    ("a", Does::Button(A), [0x0D, 0x20]),
+    ("b", Does::Button(B), [0x08, 0]),
+    ("x", Does::Button(X), [b'X', 0]),
+    ("y", Does::Button(Y), [b'Y', 0]),
+    ("up", Does::Button(UP), [0x26, 0]),
+    ("down", Does::Button(DOWN), [0x28, 0]),
+    ("left", Does::Button(LEFT), [0x25, 0]),
+    ("right", Does::Button(RIGHT), [0x27, 0]),
+    ("lb", Does::Button(LEFT_SHOULDER), [b'Q', 0]),
+    ("rb", Does::Button(RIGHT_SHOULDER), [b'E', 0]),
+    ("ls", Does::Button(LEFT_STICK), [b'F', 0x10]),
+    ("rs", Does::Button(RIGHT_STICK), [b'H', 0x04]),
+    ("lt", Does::LeftTrigger, [b'Z', 0x02]),
+    ("rt", Does::RightTrigger, [b'C', 0x01]),
+    ("move_up", Does::Left(0, 1), [b'W', 0]),
+    ("move_down", Does::Left(0, -1), [b'S', 0]),
+    ("move_left", Does::Left(-1, 0), [b'A', 0]),
+    ("move_right", Does::Left(1, 0), [b'D', 0]),
+    ("look_up", Does::Right(0, 1), [b'I', 0]),
+    ("look_down", Does::Right(0, -1), [b'K', 0]),
+    ("look_left", Does::Right(-1, 0), [b'J', 0]),
+    ("look_right", Does::Right(1, 0), [b'L', 0]),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Does {
+    Button(u32),
+    LeftTrigger,
+    RightTrigger,
+    /// A stick direction (x, y; up positive).
+    Left(i8, i8),
+    Right(i8, i8),
+}
+
+/// The keyboard and mouse controls (`VICTORY_CONTROLS_FILE`, read again when
+/// it changes): keys per pad function, and the mouse moving the right stick.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Controls {
+    keys: [[u8; 2]; 24],
+    /// The mouse turns the camera (the right stick), and the cursor is
+    /// hidden and kept in the window while the title is in front.
+    pub(crate) mouse: bool,
+    /// Mouse counts a second that push the stick all the way, at 1.0: 1200.
+    sensitivity: f32,
+    invert_y: bool,
+    /// The least deflection the stick is given when the mouse moves at all:
+    /// a title ignores small ones (its own dead zone).
+    deadzone: f32,
+    /// The response curve: the stick's travel past the dead zone is the
+    /// mouse's share of [`Controls::full_at`] to this power (`curve <x>`, 0.3
+    /// to 3; 1, the default, is a straight line; above 1, slow movement aims
+    /// finer and fast movement still reaches the edge).
+    curve: f32,
+    /// Mouse counts a second, at sensitivity 1, that push the stick all the
+    /// way (`full_at <n>`, 200 to 20000; 1200 by default).
+    full_at: f32,
+}
+
+impl Default for Controls {
+    fn default() -> Self {
+        Controls {
+            keys: FUNCTIONS.map(|(_, _, keys)| keys),
+            mouse: true,
+            sensitivity: 1.0,
+            invert_y: false,
+            deadzone: 0.2,
+            curve: 1.0,
+            full_at: 1200.0,
         }
-    };
-    PadState {
-        buttons: FALLBACK_BUTTONS
-            .iter()
-            .filter(|(vk, _)| on(*vk) != 0.0)
-            .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: on(b'Z'),
-        right_trigger: on(b'C'),
-        left_x: on(b'D') - on(b'A'),
-        left_y: on(b'W') - on(b'S'),
-        right_x: on(b'L') - on(b'J'),
-        right_y: on(b'I') - on(b'K'),
     }
+}
+
+impl Controls {
+    /// Lines `<function> <key> [<key>]` (keys in hex), and `mouse 0|1`,
+    /// `sensitivity <x>`, `invert_y 0|1`, `deadzone <x>`, `curve <x>`,
+    /// `full_at <n>`. What is not there keeps its default.
+    fn parse(text: &str) -> Controls {
+        let mut c = Controls::default();
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            let Some(name) = words.next() else { continue };
+            let number =
+                |w: Option<&str>| w.and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite());
+            match name {
+                "mouse" => c.mouse = words.next() != Some("0"),
+                "invert_y" => c.invert_y = words.next() == Some("1"),
+                "sensitivity" => {
+                    c.sensitivity = number(words.next()).map_or(c.sensitivity, |v| v.clamp(0.05, 20.0))
+                }
+                "deadzone" => {
+                    c.deadzone = number(words.next()).map_or(c.deadzone, |v| v.clamp(0.0, 0.9))
+                }
+                "curve" => c.curve = number(words.next()).map_or(c.curve, |v| v.clamp(0.3, 3.0)),
+                "full_at" => {
+                    c.full_at = number(words.next()).map_or(c.full_at, |v| v.clamp(200.0, 20000.0))
+                }
+                _ => {
+                    if let Some(i) = FUNCTIONS.iter().position(|(n, ..)| *n == name) {
+                        let mut keys = [0u8; 2];
+                        for (key, word) in keys.iter_mut().zip(words) {
+                            *key = u8::from_str_radix(word, 16).unwrap_or(0);
+                        }
+                        c.keys[i] = keys;
+                    }
+                }
+            }
+        }
+        c
+    }
+}
+
+/// The controls in effect: the file's, looked at again every half second.
+pub(crate) fn controls() -> Controls {
+    struct Read {
+        looked: Option<Instant>,
+        stamp: Option<std::time::SystemTime>,
+        controls: Controls,
+    }
+    static READ: Mutex<Read> = Mutex::new(Read {
+        looked: None,
+        stamp: None,
+        controls: Controls {
+            keys: [[0; 2]; 24],
+            mouse: true,
+            sensitivity: 1.0,
+            invert_y: false,
+            deadzone: 0.2,
+            curve: 1.0,
+            full_at: 1200.0,
+        },
+    });
+    let mut read = lock(&READ);
+    if read
+        .looked
+        .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+    {
+        let first = read.looked.is_none();
+        read.looked = Some(Instant::now());
+        let path = std::env::var_os("VICTORY_CONTROLS_FILE");
+        let stamp = path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+        if first || stamp != read.stamp {
+            read.stamp = stamp;
+            read.controls = match path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+                Some(text) => Controls::parse(&text),
+                None => Controls::default(),
+            };
+            if !first {
+                tracing::info!("controls read again from VICTORY_CONTROLS_FILE");
+            }
+        }
+    }
+    read.controls.clone()
+}
+
+/// Whether window-level mouse capture/hiding for mouse-to-right-stick look is
+/// active: enabled when `VICTORY_CONTROLS_FILE` is set (and `mouse` is not `0`)
+/// or `VICTORY_MOUSE_LOOK=1`.
+#[cfg(windows)]
+pub(crate) fn mouse_look_active() -> bool {
+    let opted_in = std::env::var_os("VICTORY_CONTROLS_FILE").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("VICTORY_MOUSE_LOOK").is_some_and(|v| v == "1");
+    opted_in && controls().mouse
+}
+
+/// The mouse as the stand-in pad sees it: buttons held, and the right
+/// stick it moves.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Mouse {
+    buttons: Vec<u8>,
+    x: f32,
+    y: f32,
+}
+
+/// Mouse movement the title's window was told of since the last poll
+/// (raw input, `lifecycle`).
+#[cfg(windows)]
+static MOUSE_MOVED: [std::sync::atomic::AtomicI32; 2] =
+    [const { std::sync::atomic::AtomicI32::new(0) }; 2];
+
+#[cfg(windows)]
+pub(crate) fn mouse_moved(dx: i32, dy: i32) {
+    MOUSE_MOVED[0].fetch_add(dx, Ordering::Relaxed);
+    MOUSE_MOVED[1].fetch_add(dy, Ordering::Relaxed);
+}
+
+/// Mouse velocity (counts a second, smoothed over about 25 ms) to a stick:
+/// at least `deadzone` when it moves at all, all the way at `full_at` counts
+/// a second over `sensitivity`, along `curve` (1: a straight line).
+#[cfg(any(windows, test))]
+fn mouse_stick(vx: f32, vy: f32, c: &Controls) -> (f32, f32) {
+    let speed = vx.hypot(vy);
+    let push = speed * c.sensitivity / c.full_at;
+    if push < 0.01 {
+        return (0.0, 0.0);
+    }
+    let shaped = if c.curve == 1.0 {
+        push.min(1.0)
+    } else {
+        push.min(1.0).powf(c.curve)
+    };
+    let m = c.deadzone + (1.0 - c.deadzone) * shaped;
+    let flip = if c.invert_y { 1.0 } else { -1.0 };
+    (m * vx / speed, flip * m * vy / speed)
+}
+
+fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
+    let has = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
+    // Shift, Ctrl and Alt as either of their keys; mouse buttons from the mouse.
+    let down = |vk: u8| match vk {
+        0 => false,
+        0x01..=0x06 => mouse.buttons.contains(&vk),
+        0x10 => has(0xA0) || has(0xA1),
+        0x11 => has(0xA2) || has(0xA3),
+        0x12 => has(0xA4) || has(0xA5),
+        _ => has(vk),
+    };
+    let mut pad = PadState::default();
+    for (i, (_, does, _)) in FUNCTIONS.iter().enumerate() {
+        if !c.keys[i].iter().any(|&vk| down(vk)) {
+            continue;
+        }
+        match *does {
+            Does::Button(bit) => pad.buttons |= bit,
+            Does::LeftTrigger => pad.left_trigger = 1.0,
+            Does::RightTrigger => pad.right_trigger = 1.0,
+            Does::Left(x, y) => {
+                pad.left_x += f32::from(x);
+                pad.left_y += f32::from(y);
+            }
+            Does::Right(x, y) => {
+                pad.right_x += f32::from(x);
+                pad.right_y += f32::from(y);
+            }
+        }
+    }
+    let clamp = |v: f32| v.clamp(-1.0, 1.0);
+    (pad.left_x, pad.left_y) = (clamp(pad.left_x), clamp(pad.left_y));
+    (pad.right_x, pad.right_y) = (clamp(pad.right_x), clamp(pad.right_y));
+    // The mouse's stick where it is pushed further than the keys'.
+    if mouse.x.hypot(mouse.y) > pad.right_x.hypot(pad.right_y) {
+        (pad.right_x, pad.right_y) = (mouse.x, mouse.y);
+    }
+    pad
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -430,12 +840,16 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let c = controls();
+        let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
-            let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            padtape::apply(&mut pads);
+            (pads, source.keys(), source.mouse(&c))
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        let events = self
+            .state()
+            .poll(&self.devices, self.one_pad, pads, keys, &mouse, &c);
         self.deliver(events);
     }
 
@@ -481,11 +895,16 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        mouse: &Mouse,
+        c: &Controls,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads
+                .into_iter()
+                .flatten()
+                .fold(fallback_with(&keys, mouse, c), merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -494,7 +913,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(fallback_with(&keys, mouse, c)));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1177,21 +1596,52 @@ mod host {
 
     #[derive(Default)]
     pub(super) struct Host {
+        /// Slots last reported empty by XInput and the deadline to probe them again.
         empty_until: [Option<Instant>; PADS],
+        /// The mouse's velocity (counts a second) and when it was last read.
+        mouse: (f32, f32, Option<Instant>),
+        /// Sony pads on raw HID, in the slots XInput leaves free.
+        hid: hid::devices::Pads,
+        /// Event-driven Raw Input keyboard tracker (with automatic polling fallback).
+        keyboard: keyboard::Keyboard,
+    }
+
+    impl Host {
+        /// A Sony pad in `slot`, when XInput has none there and
+        /// `VICTORY_HID_PADS` allows them.
+        fn hid_pad(&mut self, slot: usize) -> Option<PadState> {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*ON.get_or_init(|| std::env::var_os("VICTORY_HID_PADS").is_none_or(|v| v != "0")) {
+                return None;
+            }
+            let mut pad = self.hid.pad(slot)?;
+            if slot == 0 {
+                for vk in scripted() {
+                    if let Some(&(_, button)) =
+                        super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk)
+                    {
+                        pad.buttons |= button;
+                    }
+                }
+            }
+            Some(pad)
+        }
     }
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
-                return None;
+                return self.hid_pad(slot);
             }
             let mut state = XINPUT_STATE::default();
             // SAFETY: room for the state.
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
-                return None;
+                return self.hid_pad(slot);
             }
-            self.empty_until[slot] = None;
+            if self.empty_until[slot].take().is_some() {
+                self.hid.release_slot(slot);
+            }
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
             // The scripted keys (`VICTORY_KEYS`) also press the first
@@ -1200,7 +1650,9 @@ mod host {
             // to the pad (the title's start screen) saw nothing.
             if slot == 0 {
                 for vk in scripted() {
-                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
+                    if let Some(&(_, button)) =
+                        super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk)
+                    {
                         pad.buttons |= button;
                     }
                 }
@@ -1210,15 +1662,10 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             let mut down = scripted();
-            if focused() {
-                // Left/right modifier keys only, as devices report them; no
-                // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
-                    // SAFETY: plain queries.
-                    .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect();
-                down.extend(held);
+            for vk in self.keyboard.held(focused()) {
+                if !down.contains(&vk) {
+                    down.push(vk);
+                }
             }
             down.into_iter()
                 .map(|vk| KeyState {
@@ -1232,7 +1679,48 @@ mod host {
                 .collect()
         }
 
+        fn mouse(&mut self, c: &Controls) -> Mouse {
+            use std::sync::atomic::Ordering::Relaxed;
+            let (dx, dy) = (
+                MOUSE_MOVED[0].swap(0, Relaxed),
+                MOUSE_MOVED[1].swap(0, Relaxed),
+            );
+            let now = Instant::now();
+            let dt = self
+                .mouse
+                .2
+                .map_or(0.008, |t| now.duration_since(t).as_secs_f32())
+                .clamp(0.001, 0.1);
+            self.mouse.2 = Some(now);
+            if !focused() {
+                self.mouse.0 = 0.0;
+                self.mouse.1 = 0.0;
+                return Mouse::default();
+            }
+            let buttons = [0x01_u8, 0x02, 0x04, 0x05, 0x06]
+                .into_iter()
+                // SAFETY: plain queries.
+                .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+                .collect();
+            if !c.mouse {
+                return Mouse {
+                    buttons,
+                    ..Default::default()
+                };
+            }
+            // Smoothed over about 25 ms: the title reads the pad once a frame.
+            let a = (dt / 0.025).min(1.0);
+            self.mouse.0 += (dx as f32 / dt - self.mouse.0) * a;
+            self.mouse.1 += (dy as f32 / dt - self.mouse.1) * a;
+            let (x, y) = mouse_stick(self.mouse.0, self.mouse.1, c);
+            Mouse { buttons, x, y }
+        }
+
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            if self.empty_until[slot].is_some() {
+                self.hid.rumble(slot, (low >> 8) as u8, (high >> 8) as u8);
+                return;
+            }
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
                 wRightMotorSpeed: high,
@@ -1242,30 +1730,38 @@ mod host {
         }
     }
 
+    /// A scripted key's virtual key: a letter, a digit, or `Enter`, `Esc`,
+    /// `Tab`, `Back`, `Up`, `Down`, `Left`, `Right`.
+    fn key_code(name: &str) -> Option<u8> {
+        Some(match name.trim() {
+            "Enter" => 0x0D,
+            "Esc" => 0x1B,
+            "Tab" => 0x09,
+            "Back" => 0x08,
+            "Up" => 0x26,
+            "Down" => 0x28,
+            "Left" => 0x25,
+            "Right" => 0x27,
+            k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
+                k.as_bytes()[0].to_ascii_uppercase()
+            }
+            _ => return None,
+        })
+    }
+
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
     /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
-    /// time), with or without focus. A key is a
-    /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
-    /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
+    /// time), with or without focus. Keys as [`key_code`] names them (the
+    /// stand-in pad's table maps them to buttons). Also supports
+    /// `VICTORY_KEYS_UNTIL=<file>` (stops scripted keys once that file exists)
+    /// and [`live`] (`VICTORY_KEYS_FILE`).
     fn scripted() -> Vec<u8> {
+        use std::sync::atomic::Ordering::Relaxed;
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
             let keys = list.split(',').filter_map(|entry| {
                 let (at, key) = entry.split_once(':')?;
-                let vk = match key.trim() {
-                    "Enter" => 0x0D,
-                    "Esc" => 0x1B,
-                    "Tab" => 0x09,
-                    "Back" => 0x08,
-                    "Up" => 0x26,
-                    "Down" => 0x28,
-                    "Left" => 0x25,
-                    "Right" => 0x27,
-                    k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
-                        k.as_bytes()[0].to_ascii_uppercase()
-                    }
-                    _ => return None,
-                };
+                let vk = key_code(key)?;
                 let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
                 let (from, to) = match at.split_once('-') {
                     Some((from, to)) => (time(from)?, time(to)?),
@@ -1275,12 +1771,436 @@ mod host {
             });
             (Instant::now(), keys.collect())
         });
+        static UNTIL: LazyLock<Option<std::path::PathBuf>> = LazyLock::new(|| {
+            std::env::var_os("VICTORY_KEYS_UNTIL")
+                .filter(|v| !v.is_empty())
+                .map(Into::into)
+        });
+        static OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let (start, keys) = &*SCRIPT;
-        let now = start.elapsed();
-        keys.iter()
-            .filter(|&&(from, to, _)| (from..to).contains(&now))
-            .map(|&(_, _, vk)| vk)
-            .collect()
+        let mut down: Vec<u8> = if keys.is_empty() || OVER.load(Relaxed) {
+            Vec::new()
+        } else {
+            let now = start.elapsed();
+            let due: Vec<u8> = keys
+                .iter()
+                .filter(|&&(from, to, _)| (from..to).contains(&now))
+                .map(|&(_, _, vk)| vk)
+                .collect();
+            if !due.is_empty() && UNTIL.as_ref().is_some_and(|file| file.exists()) {
+                OVER.store(true, Relaxed);
+                tracing::info!(
+                    "VICTORY_KEYS: the file of VICTORY_KEYS_UNTIL is there, no more scripted keys"
+                );
+                Vec::new()
+            } else {
+                due
+            }
+        };
+        for vk in live() {
+            if !down.contains(&vk) {
+                down.push(vk);
+            }
+        }
+        down
+    }
+
+    /// A key [`live`] holds: from `from` for `hold`.
+    struct LiveKey {
+        from: Instant,
+        hold: Duration,
+        vk: u8,
+    }
+
+    /// One line of `VICTORY_KEYS_FILE`: `<key> [<hold s> [<after s>]]`, held
+    /// 0.2 s by default, starting `after` seconds after it is read (0 by
+    /// default). `None` for a line that says nothing of the kind.
+    fn live_line(line: &str, read: Instant) -> Option<LiveKey> {
+        let mut words = line.split_whitespace();
+        let vk = key_code(words.next()?)?;
+        let mut seconds = || {
+            words
+                .next()
+                .and_then(|w| w.parse::<f64>().ok())
+                .and_then(|s| Duration::try_from_secs_f64(s).ok())
+        };
+        let hold = seconds()
+            .unwrap_or(Duration::from_millis(200))
+            .min(Duration::from_secs(60));
+        let after = seconds().unwrap_or_default().min(Duration::from_secs(600));
+        Some(LiveKey {
+            from: read + after,
+            hold,
+            vk,
+        })
+    }
+
+    /// Debugging aid for a driver outside the process:
+    /// `VICTORY_KEYS_FILE=<file>`, a text file the driver appends lines to
+    /// while the title runs, each `<key> [<hold seconds> [<after seconds>]]`.
+    fn live() -> Vec<u8> {
+        use std::io::{Read, Seek, SeekFrom};
+        use std::sync::Mutex;
+        static KEYS: Mutex<Vec<LiveKey>> = Mutex::new(Vec::new());
+        static STARTED: std::sync::Once = std::sync::Once::new();
+        STARTED.call_once(|| {
+            let Some(path) = std::env::var_os("VICTORY_KEYS_FILE") else {
+                return;
+            };
+            tracing::info!(
+                file = %std::path::Path::new(&path).display(),
+                "keys are read from a file as it grows (VICTORY_KEYS_FILE)"
+            );
+            let _ = std::thread::Builder::new()
+                .name("victory-keys-file".into())
+                .spawn(move || {
+                    let mut at = std::fs::metadata(&path).map_or(0, |m| m.len());
+                    let mut rest = String::new();
+                    loop {
+                        std::thread::sleep(Duration::from_millis(50));
+                        let Ok(mut file) = std::fs::File::open(&path) else {
+                            continue;
+                        };
+                        let len = file.metadata().map_or(0, |m| m.len());
+                        if len < at {
+                            at = 0;
+                            rest.clear();
+                        }
+                        if len == at || file.seek(SeekFrom::Start(at)).is_err() {
+                            continue;
+                        }
+                        let mut bytes = Vec::new();
+                        let Ok(n) = file.read_to_end(&mut bytes) else {
+                            continue;
+                        };
+                        at += n as u64;
+                        rest.push_str(&String::from_utf8_lossy(&bytes));
+                        let read = Instant::now();
+                        let Some(end) = rest.rfind('\n') else {
+                            continue;
+                        };
+                        let lines: String = rest.drain(..=end).collect();
+                        let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+                        for line in lines.lines().filter(|l| !l.trim().is_empty()) {
+                            match live_line(line, read) {
+                                Some(key) => keys.push(key),
+                                None => tracing::warn!(line, "VICTORY_KEYS_FILE: not a key line"),
+                            }
+                        }
+                    }
+                });
+        });
+        let now = Instant::now();
+        let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        keys.retain(|k| now < k.from + k.hold);
+        keys.iter().filter(|k| k.from <= now).map(|k| k.vk).collect()
+    }
+
+    /// The keyboard's keys held, from the keyboard's raw input
+    /// (`VICTORY_RAW_KEYS=0`: every key asked at every poll, as before).
+    ///
+    /// Asking Windows about each of 240 keys every 8 ms was 30,000 calls a
+    /// second (~0.4 core). Raw input tells of each press and release; at each
+    /// poll only the keys held are asked about (a release raw input missed
+    /// does not stick), and every [`FULL_EVERY`] polls, and when focus comes
+    /// back, all of them. A key held that raw input never told of, three such
+    /// times in a row: raw input is off for the rest of the run.
+    mod keyboard {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        use windows_sys::Win32::UI::Input::{
+            GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RID_INPUT,
+            RIDEV_INPUTSINK, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG, PM_REMOVE,
+            PeekMessageW, RI_KEY_BREAK, RI_KEY_E0, WM_INPUT,
+        };
+
+        /// Polls between askings about every key.
+        const FULL_EVERY: u32 = 32;
+
+        /// A key the title is told of: left/right modifier keys only, as
+        /// devices report them; no mouse buttons (below 0x08).
+        pub(super) fn counted(vk: u8) -> bool {
+            (0x08..=0xFE).contains(&vk) && !(0x10..=0x12).contains(&vk)
+        }
+
+        fn down(vk: u8) -> bool {
+            // SAFETY: a plain query.
+            unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+        }
+
+        /// Every key the title is told of that is down, asked one by one.
+        fn all_down() -> Vec<u8> {
+            (0..=0xFF_u8).filter(|&vk| counted(vk) && down(vk)).collect()
+        }
+
+        /// The key of a raw keyboard report: shift, control and alt by side.
+        pub(super) fn sided(vkey: u16, make: u16, flags: u32) -> Option<u8> {
+            let e0 = flags & RI_KEY_E0 != 0;
+            let vk = match vkey {
+                0x10 if make == 0x36 => 0xA1,
+                0x10 => 0xA0,
+                0x11 if e0 => 0xA3,
+                0x11 => 0xA2,
+                0x12 if e0 => 0xA5,
+                0x12 => 0xA4,
+                other => u8::try_from(other).ok()?,
+            };
+            counted(vk).then_some(vk)
+        }
+
+        /// A message-only window of the polling thread's, given the
+        /// keyboard's raw input even while another window has focus.
+        struct Raw {
+            window: usize,
+            thread: std::thread::ThreadId,
+        }
+
+        impl Drop for Raw {
+            fn drop(&mut self) {
+                if self.window != 0 && std::thread::current().id() == self.thread {
+                    // SAFETY: our own message-only window, destroyed on its creating thread.
+                    unsafe { DestroyWindow(self.window as HWND) };
+                }
+            }
+        }
+
+        impl Raw {
+            fn new() -> Option<Raw> {
+                let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+                // SAFETY: a system class; a message-only window with no
+                // procedure of ours.
+                let window: HWND = unsafe {
+                    CreateWindowExW(
+                        0,
+                        class.as_ptr(),
+                        std::ptr::null(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                    )
+                };
+                if window.is_null() {
+                    return None;
+                }
+                let device = RAWINPUTDEVICE {
+                    usUsagePage: 1,
+                    usUsage: 6,
+                    dwFlags: RIDEV_INPUTSINK,
+                    hwndTarget: window,
+                };
+                // SAFETY: one device description.
+                if unsafe {
+                    RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32)
+                } == 0
+                {
+                    // SAFETY: the window we just created on this thread.
+                    unsafe { DestroyWindow(window) };
+                    return None;
+                }
+                Some(Raw {
+                    window: window as usize,
+                    thread: std::thread::current().id(),
+                })
+            }
+
+            /// Takes the reports that came, into `held`.
+            fn drain(&self, held: &mut [bool; 256]) {
+                // SAFETY: zeroed is a valid MSG.
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                // SAFETY: our window, on its thread.
+                while unsafe {
+                    PeekMessageW(&mut msg, self.window as HWND, WM_INPUT, WM_INPUT, PM_REMOVE)
+                } != 0
+                {
+                    let mut input = RAWINPUT::default();
+                    let mut size = size_of::<RAWINPUT>() as u32;
+                    // SAFETY: the report the message names, into room for one.
+                    let got = unsafe {
+                        GetRawInputData(
+                            msg.lParam as HRAWINPUT,
+                            RID_INPUT,
+                            (&raw mut input).cast(),
+                            &mut size,
+                            size_of::<RAWINPUTHEADER>() as u32,
+                        )
+                    };
+                    if got != u32::MAX && input.header.dwType == RIM_TYPEKEYBOARD {
+                        // SAFETY: a keyboard report.
+                        let k = unsafe { input.data.keyboard };
+                        let flags = u32::from(k.Flags);
+                        if let Some(vk) = sided(k.VKey, k.MakeCode, flags) {
+                            held[usize::from(vk)] = flags & RI_KEY_BREAK == 0;
+                        }
+                    }
+                    // The system's cleanup of the report.
+                    // SAFETY: the message just taken.
+                    unsafe { DispatchMessageW(&msg) };
+                }
+            }
+        }
+
+        pub(in super::super) struct Keyboard {
+            raw: Option<Raw>,
+            tried: bool,
+            held: [bool; 256],
+            was_focused: bool,
+            polls: u32,
+            /// Full askings in a row that found a key raw input missed.
+            missed: u32,
+        }
+
+        impl Default for Keyboard {
+            fn default() -> Keyboard {
+                Keyboard {
+                    raw: None,
+                    tried: false,
+                    held: [false; 256],
+                    was_focused: false,
+                    polls: 0,
+                    missed: 0,
+                }
+            }
+        }
+
+        fn raw_on() -> bool {
+            std::env::var_os("VICTORY_RAW_KEYS").is_none_or(|v| v != "0")
+        }
+
+        /// Raw input reaches the window: a press and release of F24 sent.
+        #[test]
+        #[ignore = "sends a key press (F24) to the desktop"]
+        fn raw_input_tells_of_a_key_sent() {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+            };
+            let raw = Raw::new().expect("a raw input window");
+            let key = |flags| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0x87,
+                        wScan: 0,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            let mut held = [false; 256];
+            // SAFETY: one input description.
+            unsafe { SendInput(1, &key(0), size_of::<INPUT>() as i32) };
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            raw.drain(&mut held);
+            assert!(held[0x87], "the press was told");
+            // SAFETY: as above.
+            unsafe { SendInput(1, &key(KEYEVENTF_KEYUP), size_of::<INPUT>() as i32) };
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            raw.drain(&mut held);
+            assert!(!held[0x87], "the release was told");
+        }
+
+        impl Keyboard {
+            /// The keys held; none without focus.
+            pub(in super::super) fn held(&mut self, focused: bool) -> Vec<u8> {
+                // Made on the thread that polls: the first poll is the
+                // starter's, the rest the polling thread's.
+                let here = std::thread::current().id();
+                if raw_on()
+                    && (!self.tried || self.raw.as_ref().is_some_and(|r| r.thread != here))
+                {
+                    self.tried = true;
+                    self.raw = Raw::new();
+                    self.was_focused = false;
+                    if self.raw.is_none() {
+                        tracing::info!("keyboard: no raw input, every key asked at every poll");
+                    }
+                }
+                let Some(raw) = &self.raw else {
+                    return if focused { all_down() } else { Vec::new() };
+                };
+                raw.drain(&mut self.held);
+                if !focused {
+                    self.was_focused = false;
+                    return Vec::new();
+                }
+                self.polls = self.polls.wrapping_add(1);
+                if !self.was_focused || self.polls.is_multiple_of(FULL_EVERY) {
+                    let all = all_down();
+                    if self.was_focused && all.iter().any(|&vk| !self.held[usize::from(vk)]) {
+                        self.missed += 1;
+                        if self.missed >= 3 {
+                            tracing::warn!(
+                                "keyboard: raw input missed keys; every key asked at every poll from now on"
+                            );
+                            self.raw = None;
+                        }
+                    } else {
+                        self.missed = 0;
+                    }
+                    self.held = [false; 256];
+                    for &vk in &all {
+                        self.held[usize::from(vk)] = true;
+                    }
+                    self.was_focused = true;
+                    return all;
+                }
+                // Asked about: a release raw input missed does not stick.
+                (0..=0xFF_u8)
+                    .filter(|&vk| {
+                        let i = usize::from(vk);
+                        if self.held[i] && !down(vk) {
+                            self.held[i] = false;
+                        }
+                        self.held[i] && counted(vk)
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    #[test]
+    fn raw_keys_name_shift_control_and_alt_by_side() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::RI_KEY_E0;
+        assert_eq!(keyboard::sided(0x10, 0x2A, 0), Some(0xA0));
+        assert_eq!(keyboard::sided(0x10, 0x36, 0), Some(0xA1));
+        assert_eq!(keyboard::sided(0x11, 0x1D, 0), Some(0xA2));
+        assert_eq!(keyboard::sided(0x11, 0x1D, RI_KEY_E0), Some(0xA3));
+        assert_eq!(keyboard::sided(0x12, 0x38, 0), Some(0xA4));
+        assert_eq!(keyboard::sided(0x12, 0x38, RI_KEY_E0), Some(0xA5));
+        assert_eq!(keyboard::sided(0x41, 0x1E, 0), Some(0x41));
+        // A report's fake key, and mouse buttons: not keys.
+        assert_eq!(keyboard::sided(0xFF, 0, 0), None);
+        assert_eq!(keyboard::sided(0x01, 0, 0), None);
+    }
+
+    #[test]
+    fn live_key_lines() {
+        let t = Instant::now();
+        let k = live_line("Enter", t).unwrap();
+        assert_eq!((k.vk, k.from, k.hold), (0x0D, t, Duration::from_millis(200)));
+        let k = live_line("  w 3  ", t).unwrap();
+        assert_eq!((k.vk, k.hold), (b'W', Duration::from_secs(3)));
+        let k = live_line("Up 0.5 2", t).unwrap();
+        assert_eq!(
+            (k.vk, k.from, k.hold),
+            (0x26, t + Duration::from_secs(2), Duration::from_millis(500))
+        );
+        assert_eq!(live_line("S 999", t).unwrap().hold, Duration::from_secs(60));
+        assert_eq!(
+            live_line("D x", t).unwrap().hold,
+            Duration::from_millis(200)
+        );
+        assert!(live_line("Shift", t).is_none());
+        assert!(live_line("", t).is_none());
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
@@ -1535,6 +2455,133 @@ mod tests {
         let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(rest), PadState::default());
         release(rest);
+    }
+
+    #[test]
+    fn the_controls_file_rebinds_keys_and_sets_the_mouse() {
+        let c = Controls::parse(
+            "a 20\nrt 43 2\nmouse 0\nsensitivity 2.5\ninvert_y 1\nmove_up 57 26\nnonsense 1\n",
+        );
+        let i = |name: &str| FUNCTIONS.iter().position(|(n, ..)| *n == name).unwrap();
+        assert_eq!(c.keys[i("a")], [0x20, 0]);
+        assert_eq!(c.keys[i("rt")], [0x43, 0x02]);
+        assert_eq!(c.keys[i("move_up")], [b'W', 0x26]);
+        assert_eq!(
+            c.keys[i("b")],
+            [0x08, 0],
+            "what is not in the file keeps its default"
+        );
+        assert!(!c.mouse && c.invert_y && c.sensitivity == 2.5);
+        // Space presses A now, Enter no longer; the right mouse button pulls
+        // the right trigger; Shift is either Shift key.
+        let mouse = Mouse {
+            buttons: vec![0x02],
+            ..Default::default()
+        };
+        let p = fallback_with(&[key(0x20), key(0x26)], &mouse, &c);
+        // (Up stays the d-pad's too.)
+        assert_eq!((p.buttons, p.right_trigger, p.left_y), (A | UP, 1.0, 1.0));
+        assert_eq!(fallback_with(&[key(0x0D)], &Mouse::default(), &c).buttons, 0);
+        let shift = Controls::parse("ls 10");
+        assert_eq!(
+            fallback_with(&[key(0xA1)], &Mouse::default(), &shift).buttons,
+            LEFT_STICK
+        );
+    }
+
+    #[test]
+    fn the_mouse_moves_the_right_stick_past_the_dead_zone() {
+        let c = Controls::default();
+        assert_eq!(mouse_stick(0.0, 0.0, &c), (0.0, 0.0));
+        // Slow movement still gets past the title's dead zone.
+        let (x, y) = mouse_stick(60.0, 0.0, &c);
+        assert!(x > c.deadzone && x < 0.3 && y == 0.0, "{x}");
+        // Fast movement pushes it all the way; down on the mouse is down on the stick.
+        let (x, y) = mouse_stick(0.0, 5000.0, &c);
+        assert!(x == 0.0 && (y + 1.0).abs() < 1e-6, "{y}");
+        let inverted = Controls {
+            invert_y: true,
+            ..Controls::default()
+        };
+        assert!(mouse_stick(0.0, 5000.0, &inverted).1 > 0.99);
+        // A curve above 1: slow movement deflects less, full movement still all the way;
+        // a later cap point: the same speed deflects less.
+        let curved = Controls {
+            curve: 2.0,
+            ..Controls::default()
+        };
+        assert!(mouse_stick(300.0, 0.0, &curved).0 < mouse_stick(300.0, 0.0, &c).0);
+        assert!((mouse_stick(5000.0, 0.0, &curved).0 - 1.0).abs() < 1e-6);
+        let later = Controls {
+            full_at: 4800.0,
+            ..Controls::default()
+        };
+        assert!(mouse_stick(1200.0, 0.0, &later).0 < 0.99);
+        let parsed = Controls::parse("curve 1.5\nfull_at 3000\n");
+        assert!(parsed.curve == 1.5 && parsed.full_at == 3000.0);
+        // A moving mouse beats keys held for the right stick, a still one does not.
+        let held = [key(b'L')];
+        assert_eq!(fallback_with(&held, &Mouse::default(), &c).right_x, 1.0);
+        let moving = Mouse {
+            x: 0.0,
+            y: -1.0,
+            ..Default::default()
+        };
+        let still = fallback_with(&held, &moving, &c);
+        assert_eq!(
+            (still.right_x, still.right_y),
+            (1.0, 0.0),
+            "equal pushes keep the keys'"
+        );
+        let fast = Mouse {
+            x: -0.6,
+            y: -0.9,
+            ..Default::default()
+        };
+        let p = fallback_with(&held, &fast, &c);
+        assert_eq!((p.right_x, p.right_y), (-0.6, -0.9));
+    }
+
+    #[test]
+    fn padtape_records_and_replays_exact_pad_readings_and_wait_barrier() {
+        let dir = tempfile::tempdir().unwrap();
+        let tape = dir.path().join("pads.tape");
+        let go = dir.path().join("pads.tape.go");
+        let sample = PadState {
+            buttons: A | LEFT_SHOULDER,
+            left_trigger: 0.25,
+            right_trigger: 0.75,
+            left_x: -0.5,
+            left_y: 0.875,
+            right_x: 0.125,
+            right_y: -0.625,
+        };
+        {
+            let file = std::fs::File::create(&tape).unwrap();
+            let mut rec = padtape::Record::new(file);
+            let mut pads = [None; PADS];
+            pads[0] = Some(sample);
+            rec.write_changes(0x10, &pads);
+            // Unchanged poll writes nothing duplicate.
+            rec.write_changes(0x20, &pads);
+            pads[0] = None;
+            rec.write_changes(0x40, &pads);
+        }
+        let recorded = std::fs::read_to_string(&tape).unwrap();
+        let script = format!("wait\n{recorded}");
+        let mut replay = padtape::Replay::from_text(&script, go.clone());
+        // Before `.go` exists, `wait` holds everything at neutral.
+        assert_eq!(replay.step(0), [None; PADS]);
+        assert_eq!(replay.step(500), [None; PADS]);
+        std::fs::write(&go, b"").unwrap();
+        // Next check after 250 ms passes `wait` and sets `from = 800`.
+        assert_eq!(replay.step(800), [None; PADS]);
+        // At 800 + 0x10, slot 0 has the exact recorded reading.
+        let at_press = replay.step(800 + 0x10);
+        assert_eq!(at_press[0], Some(sample));
+        // At 800 + 0x40, slot 0 disconnects again.
+        let at_release = replay.step(800 + 0x40);
+        assert_eq!(at_release[0], None);
     }
 
     #[test]

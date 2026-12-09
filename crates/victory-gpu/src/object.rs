@@ -78,6 +78,49 @@ pub(crate) fn add_ref_alive(this: This) -> bool {
     refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then(|| n + 1)).is_ok()
 }
 
+/// Keep-alives of ours on boxed objects, beside the count the title sees
+/// (which is part of the console's object header and stays exactly the
+/// title's): by address, how many, and whether the title's last reference
+/// went meanwhile (the object is then freed by the last keep-alive's end).
+static KEPT: Mutex<BTreeMap<usize, (u32, bool)>> = Mutex::new(BTreeMap::new());
+
+/// A keep-alive of ours on `this` (a boxed `T` made by [`hand_out`]) while
+/// the title still holds it: `false` if its count is 0 (being released).
+/// The title's count is not touched, so `AddRef` and `Release` answer as
+/// before. Ended with [`unkeep::<T>`]. After VIctory-NVIDIA 74d6f24 / MiniVI
+/// e447cc180 (fxceless fork PR #1336), which took a title reference instead.
+#[allow(dead_code)]
+pub(crate) fn keep(this: This) -> bool {
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    // (Under `KEPT`: a release that takes the count to 0 looks here first.)
+    // SAFETY: `this` is one of our objects, not freed yet.
+    if unsafe { &*this }.refs.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    kept.entry(this as usize).or_insert((0, false)).0 += 1;
+    true
+}
+
+/// Ends a [`keep`]; the last one frees the object if the title let go of
+/// it meanwhile.
+#[allow(dead_code)]
+pub(crate) fn unkeep<T>(this: This) {
+    let free = {
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = kept.get_mut(&(this as usize)) else { return };
+        entry.0 -= 1;
+        if entry.0 > 0 {
+            return;
+        }
+        let released = entry.1;
+        kept.remove(&(this as usize));
+        released
+    };
+    if free {
+        free_boxed::<T>(this);
+    }
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;
@@ -143,23 +186,37 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
-            let address = this as usize;
-            let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
+            // A keep-alive of ours ([`keep`]): freed when it ends.
             {
-                let mut data = private_data();
-                // An object's IDs are contiguous in key order. Seek directly to
-                // them so releases don't visit private data held by other objects.
-                while let Some((&key, _)) = data.range(keys.clone()).next() {
-                    data.remove(&key);
+                let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = kept.get_mut(&(this as usize)) {
+                    entry.1 = true;
+                    return 0;
                 }
             }
-            // SAFETY: that was the last reference to a `Box<T>`.
-            drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
+            free_boxed::<T>(this);
             0
         }
         Ok(n) => n - 1,
         Err(_) => 0,
     }
+}
+
+/// Frees a boxed `T` whose last reference (the title's, or a keep-alive of
+/// ours) went, with its private data.
+fn free_boxed<T>(this: This) {
+    let address = this as usize;
+    let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
+    {
+        let mut data = private_data();
+        // An object's IDs are contiguous in key order. Seek directly to
+        // them so releases don't visit private data held by other objects.
+        while let Some((&key, _)) = data.range(keys.clone()).next() {
+            data.remove(&key);
+        }
+    }
+    // SAFETY: that was the last reference to a `Box<T>`.
+    drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
 }
 
 /// Private data of every object, by object address and id.
@@ -388,6 +445,26 @@ pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A keep-alive of ours leaves the title's count as it is, outlives the
+    /// title's last release, and is refused for an object being released.
+    #[test]
+    fn a_keep_alive_is_not_in_the_title_s_count() {
+        static TABLE: Table<0> = Table([]);
+        let this: This = Box::into_raw(Box::new(Object::new(&TABLE)));
+        assert!(!keep(this), "no reference: being released");
+        assert_eq!(add_ref(this), 1);
+        assert!(keep(this));
+        // SAFETY: still alive (kept).
+        assert_eq!(unsafe { &*this }.refs.load(Ordering::Relaxed), 1, "the title's count is untouched");
+        assert_eq!(release_boxed::<Object>(this), 0, "Release answers 0 as before");
+        // SAFETY: not freed: the keep-alive holds it.
+        assert_eq!(unsafe { &*this }.refs.load(Ordering::Relaxed), 0);
+        assert!(!keep(this), "released: no new keep-alive");
+        // The last keep-alive frees it (Miri or a leak checker would say if not).
+        unkeep::<Object>(this);
+        assert!(KEPT.lock().unwrap().get(&(this as usize)).is_none());
+    }
 
     const TAG: Iid = [1; 16];
     const OTHER_TAG: Iid = [2; 16];

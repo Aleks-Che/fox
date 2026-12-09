@@ -108,6 +108,30 @@ pub(crate) fn card_if_ready() -> Option<ID3D12Resource> {
     Some(made.0)
 }
 
+/// Buffers the CPU maps kept in store under host memory pressure.
+const SHARED_PRESSURE_FLOOR: usize = 64;
+
+/// Whether the store of buffers the CPU maps is trimmed and not refilled
+/// under host memory pressure (`VICTORY_AHEAD_PRESSURE=0`: not).
+fn ahead_pressure() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AHEAD_PRESSURE").is_none_or(|v| v != "0"))
+}
+
+fn should_refill_shared(shared: usize, want: usize, pressured: bool, critical: bool) -> bool {
+    !pressured && !critical && shared < want
+}
+
+fn shared_trim_len(len: usize, pressured: bool, critical: bool) -> usize {
+    if critical {
+        0
+    } else if pressured {
+        len.min(SHARED_PRESSURE_FLOOR)
+    } else {
+        len
+    }
+}
+
 // A failing speculative allocation must not turn the refill worker into a
 // tight retry loop. Keep the CPU-visible and card-local lanes independent.
 const RETRY_DELAY: Duration = Duration::from_millis(50);
@@ -173,11 +197,31 @@ fn fill() {
     let mut shared_retry = RetryGate::default();
     let mut card_retry = RetryGate::default();
     loop {
-        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
+        // With commit close to running out the store of buffers the CPU maps
+        // is not filled again and is cut to [`SHARED_PRESSURE_FLOOR`], with
+        // commit critically short to none (`VICTORY_AHEAD_PRESSURE=0`: never).
+        let (pressured, critical) = if ahead_pressure() {
+            (crate::residency::commit_close(), crate::residency::critical_commit())
+        } else {
+            (false, false)
+        };
+        let shared = {
+            let mut pool = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            let target = shared_trim_len(pool.len(), pressured, critical);
+            let dropped: Vec<_> = if target < pool.len() { pool.drain(target..).collect() } else { Vec::new() };
+            let len = pool.len();
+            drop(pool);
+            drop(dropped);
+            len
+        };
         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
-        let shared_need = batch_need(shared, want, said);
-        let mut card_need = if card_wanted { batch_need(card, want, said) } else { 0 };
+        let shared_need = if should_refill_shared(shared, want, pressured, critical) {
+            batch_need(shared, want, said)
+        } else {
+            0
+        };
+        let mut card_need = if card_wanted && !critical { batch_need(card, want, said) } else { 0 };
         if card_need > 0
             && let Some([budget, used, ..]) = host.video_memory()
         {
@@ -203,11 +247,14 @@ fn fill() {
                 );
                 want = first().min(KEPT);
             }
-            std::thread::sleep(Duration::from_millis(if said { 20 } else { 50 }));
-            continue;
-        }
-        if crate::residency::pressured() || crate::residency::critical_commit() {
-            std::thread::sleep(Duration::from_millis(200));
+            let sleep_ms = if pressured || critical {
+                200
+            } else if said {
+                20
+            } else {
+                50
+            };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
             continue;
         }
         let now = Instant::now();
@@ -323,5 +370,24 @@ mod retry_tests {
         card.completed(start + RETRY_DELAY, false);
         assert!(!card.ready(true, start + RETRY_DELAY));
         assert!(shared.ready(true, start + RETRY_DELAY));
+    }
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+
+    /// The store of buffers the CPU maps is not filled under pressure, and cut
+    /// to its floor (none when commit is critical).
+    #[test]
+    fn shared_refill_pauses_and_trims_under_host_pressure() {
+        assert!(should_refill_shared(10, 64, false, false));
+        assert!(!should_refill_shared(64, 64, false, false));
+        assert!(!should_refill_shared(10, 64, true, false));
+        assert!(!should_refill_shared(10, 64, false, true));
+        assert_eq!(shared_trim_len(1024, false, false), 1024);
+        assert_eq!(shared_trim_len(1024, true, false), SHARED_PRESSURE_FLOOR);
+        assert_eq!(shared_trim_len(32, true, false), 32);
+        assert_eq!(shared_trim_len(1024, false, true), 0);
     }
 }

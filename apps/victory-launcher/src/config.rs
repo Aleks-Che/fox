@@ -52,16 +52,26 @@ pub enum ResolutionPreset {
     R4k,
     R1440p,
     R1080pTo1440p,
+    R3440x1440,
+    R1920x1200,
 }
 
 impl ResolutionPreset {
-    pub const ALL: [Self; 3] = [Self::R4k, Self::R1440p, Self::R1080pTo1440p];
+    pub const ALL: [Self; 5] = [
+        Self::R4k,
+        Self::R1440p,
+        Self::R1080pTo1440p,
+        Self::R3440x1440,
+        Self::R1920x1200,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::R4k => "4K (3840x2160, штатное Series X)",
             Self::R1440p => "1440p (2560x1440 native)",
             Self::R1080pTo1440p => "1080p -> 1440p (облегчённый рендер)",
+            Self::R3440x1440 => "Ultrawide 1440p (3440x1440, 21:9)",
+            Self::R1920x1200 => "16:10 (1920x1200 native)",
         }
     }
 
@@ -69,6 +79,8 @@ impl ResolutionPreset {
         match self {
             Self::R4k => "3840x2160",
             Self::R1440p | Self::R1080pTo1440p => "2560x1440",
+            Self::R3440x1440 => "3440x1440",
+            Self::R1920x1200 => "1920x1200",
         }
     }
 
@@ -220,27 +232,97 @@ impl DlssPreset {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum FsrUpscaleMode {
+    #[default]
+    Off,
+    Auto,
+    On,
+}
+
+impl FsrUpscaleMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Auto, Self::On];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Auto => Some("auto"),
+            Self::On => Some("1"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Выкл (использовать DLSS / штатный)",
+            Self::Auto => "Авто (AMD/Intel при отсутствии DLSS)",
+            Self::On => "Всегда AMD FSR 3.1/4 (вместо DLSS)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum FrameGenMode {
     #[default]
     Off,
     X2,
     X3,
     X4,
+    X5,
+    X6,
+    Fsr3,
 }
 
 impl FrameGenMode {
-    pub const ALL: [Self; 4] = [Self::Off, Self::X2, Self::X3, Self::X4];
+    pub const ALL: [Self; 7] = [
+        Self::Off,
+        Self::X2,
+        Self::X3,
+        Self::X4,
+        Self::X5,
+        Self::X6,
+        Self::Fsr3,
+    ];
 
     pub fn is_on(self) -> bool {
         !matches!(self, Self::Off)
     }
 
+    pub fn is_dlss(self) -> bool {
+        matches!(self, Self::X2 | Self::X3 | Self::X4 | Self::X5 | Self::X6)
+    }
+
+    pub fn is_fsr(self) -> bool {
+        matches!(self, Self::Fsr3)
+    }
+
     pub fn frames_multiplier(self) -> Option<&'static str> {
         match self {
-            Self::Off => None,
+            Self::Off | Self::Fsr3 => None,
             Self::X2 => Some("2"),
             Self::X3 => Some("3"),
             Self::X4 => Some("4"),
+            Self::X5 => Some("5"),
+            Self::X6 => Some("6"),
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::X2 => "DLSS 2x",
+            Self::X3 => "DLSS 3x",
+            Self::X4 => "DLSS 4x",
+            Self::X5 => "DLSS 5x",
+            Self::X6 => "DLSS 6x",
+            Self::Fsr3 => "FSR3 2x",
         }
     }
 
@@ -250,6 +332,112 @@ impl FrameGenMode {
             Self::X2 => "2x DLSS Frame Generation (RTX 40/50 + HAGS)",
             Self::X3 => "3x Multi Frame Generation (RTX 50 + HAGS)",
             Self::X4 => "4x Multi Frame Generation (RTX 50 + HAGS)",
+            Self::X5 => "5x Multi Frame Generation (RTX 50 + HAGS)",
+            Self::X6 => "6x Multi Frame Generation (RTX 50 + HAGS)",
+            Self::Fsr3 => "AMD FSR 3 Frame Generation (2x, любая GPU)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NarrowUavBufMode {
+    Off,
+    #[default]
+    UavOnly,
+    All,
+}
+
+impl NarrowUavBufMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::UavOnly, Self::All];
+
+    pub fn env_value(self) -> &'static str {
+        match self {
+            Self::Off => "0",
+            Self::UavOnly => "1",
+            Self::All => "all",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Выкл (COMMON, макс. совместимость)",
+            Self::UavOnly => "UAV->UAV (безопасный, по умолчанию)",
+            Self::All => "All (макс. скорость, все buffer barriers)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(1)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PlacedWaitMode {
+    #[default]
+    Narrow,
+    Refuse,
+    Off,
+}
+
+impl PlacedWaitMode {
+    pub const ALL: [Self; 3] = [Self::Narrow, Self::Refuse, Self::Off];
+
+    pub fn env_value(self) -> &'static str {
+        match self {
+            Self::Narrow => "narrow",
+            Self::Refuse => "refuse",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Narrow => "Narrow (по полётам, реком., -12 мс)",
+            Self::Refuse => "Refuse (отказ card_steps при конфликте)",
+            Self::Off => "Выкл (ждать весь конвейер)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ResidencyPriorityMode {
+    #[default]
+    Auto,
+    Always,
+    Off,
+}
+
+impl ResidencyPriorityMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Always, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Авто (от 24 ГБ ОЗУ, реком.)",
+            Self::Always => "Всегда ВКЛ (0 ГБ порог)",
+            Self::Off => "Выкл (при TDR на 16 ГБ)",
         }
     }
 
@@ -328,8 +516,8 @@ pub const AMBIENT_AIR_PRESETS: [(&str, &str); 2] = [
 
 pub const CARD_WINDOWS_PRESETS: [(u32, &str); 5] = [
     (0, "Авто (по VRAM карты)"),
-    (512, "512 МБ"),
-    (1024, "1024 МБ (рекомендуется для 24-32 ГБ)"),
+    (512, "512 МБ (для 8–12 ГБ VRAM)"),
+    (1024, "1024 МБ (реком. для 16–32 ГБ VRAM)"),
     (2048, "2048 МБ"),
     (4096, "4096 МБ"),
 ];
@@ -347,6 +535,26 @@ pub const LAZY_COMPARE_PRESETS: [(u32, &str); 3] = [
     (128, "128 МБ (+ Narrow, только крупные)"),
 ];
 
+/// Hardware-aware worker thread counts `(under_threads, land_threads, thin_threads)`
+/// derived from the host CPU's logical thread count:
+/// - `<= 16` logical threads (e.g., Ryzen 7 7800X3D 8C/16T): `VICTORY_UNDER_THREADS=4`,
+///   `VICTORY_LAND_THREADS=4`, `VICTORY_THIN_THREADS=(threads / 2).clamp(2, 8)` (= 8 on 16T).
+/// - `> 16` logical threads (e.g., Ryzen 9 9950X 16C/32T): `VICTORY_UNDER_THREADS=8`,
+///   `VICTORY_LAND_THREADS=8`, `VICTORY_THIN_THREADS=8`.
+pub fn cpu_thread_budget(logical_threads: usize) -> (usize, usize, usize) {
+    let under = if logical_threads <= 16 { 4 } else { 8 };
+    let land = if logical_threads <= 16 { 4 } else { 8 };
+    let thin = (logical_threads / 2).clamp(2, 8);
+    (under, land, thin)
+}
+
+/// Detects the system's logical CPU thread count (falling back to 8 if unavailable).
+pub fn detected_logical_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(8)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherConfig {
@@ -358,8 +566,11 @@ pub struct LauncherConfig {
     pub display_mode: DisplayMode,
     pub dlss_mode: DlssMode,
     pub dlss_preset: DlssPreset,
+    pub fsr_upscale: FsrUpscaleMode,
     pub framegen: FrameGenMode,
     pub fps_cap: FpsCap,
+    pub fit_bars: bool,
+    pub raw_keys: bool,
     pub full_rt: bool,
     pub ambient: String,
     pub ambient_air: String,
@@ -368,11 +579,32 @@ pub struct LauncherConfig {
     pub wc_no_back: bool,
     pub early_depth: bool,
     pub thin_lists: bool,
+    pub alias_view: bool,
+    pub unified_back: bool,
+    pub bvh_stub: bool,
+    pub rt_skip_const_gi: bool,
+    pub narrow_uav_buf: NarrowUavBufMode,
+    pub placed_wait: PlacedWaitMode,
+    pub residency_priority: ResidencyPriorityMode,
+    pub host_float: bool,
+    pub lds_lockstep: bool,
+    pub mesh_one_dim: bool,
     pub card_windows_mb: u32,
     pub upload_queue_mb: u32,
     pub lazy_compare_mb: u32,
     pub all_mips: bool,
     pub skip_defrag_haze: bool,
+    // Wave 4 opt-in experimental switches (all default false)
+    pub land_capture: bool,
+    pub present_aside: bool,
+    pub gpu_detile: bool,
+    pub pooled_buffers: bool,
+    pub texture_partial: bool,
+    pub table_dedupe: bool,
+    pub occlusion_queries: bool,
+    pub view_repoint: bool,
+    pub windows_tiled: bool,
+    pub lazy_twins: bool,
     pub profile_log: bool,
     pub extra_env: String,
 }
@@ -388,8 +620,11 @@ impl Default for LauncherConfig {
             display_mode: DisplayMode::Windowed,
             dlss_mode: DlssMode::Off,
             dlss_preset: DlssPreset::Default,
+            fsr_upscale: FsrUpscaleMode::Off,
             framegen: FrameGenMode::Off,
             fps_cap: FpsCap::Fps60,
+            fit_bars: true,
+            raw_keys: true,
             full_rt: true,
             ambient: "constant:0.55".to_owned(),
             ambient_air: "0.4".to_owned(),
@@ -398,14 +633,54 @@ impl Default for LauncherConfig {
             wc_no_back: true,
             early_depth: true,
             thin_lists: true,
+            alias_view: true,
+            unified_back: true,
+            bvh_stub: true,
+            rt_skip_const_gi: false,
+            narrow_uav_buf: NarrowUavBufMode::UavOnly,
+            placed_wait: PlacedWaitMode::Narrow,
+            residency_priority: ResidencyPriorityMode::Auto,
+            host_float: true,
+            lds_lockstep: true,
+            mesh_one_dim: true,
             card_windows_mb: 1024,
             upload_queue_mb: 0,
             lazy_compare_mb: 0,
             all_mips: true,
             skip_defrag_haze: true,
+            land_capture: false,
+            present_aside: false,
+            gpu_detile: false,
+            pooled_buffers: false,
+            texture_partial: false,
+            table_dedupe: false,
+            occlusion_queries: false,
+            view_repoint: false,
+            windows_tiled: false,
+            lazy_twins: false,
             profile_log: false,
             extra_env: String::new(),
         }
+    }
+}
+
+impl LauncherConfig {
+    pub fn wave4_enabled_count(&self) -> usize {
+        [
+            self.land_capture,
+            self.present_aside,
+            self.gpu_detile,
+            self.pooled_buffers,
+            self.texture_partial,
+            self.table_dedupe,
+            self.occlusion_queries,
+            self.view_repoint,
+            self.windows_tiled,
+            self.lazy_twins,
+        ]
+        .into_iter()
+        .filter(|&on| on)
+        .count()
     }
 }
 
@@ -555,9 +830,21 @@ impl LauncherConfig {
         }
     }
 
-    /// Assembles the full set of environment variables for running `victory.exe`.
+    /// Assembles the full set of environment variables for running `victory.exe`,
+    /// scaling worker thread counts automatically for the current host CPU.
     pub fn build_env(&self, launcher_dir: &Path) -> BTreeMap<String, String> {
+        self.build_env_for_threads(launcher_dir, detected_logical_threads())
+    }
+
+    /// Assembles environment variables for a specific logical CPU thread count
+    /// (deterministic entry point for tests and hardware-profile verification).
+    pub fn build_env_for_threads(
+        &self,
+        launcher_dir: &Path,
+        logical_threads: usize,
+    ) -> BTreeMap<String, String> {
         let mut env = BTreeMap::new();
+        let (under_threads, land_threads, thin_threads) = cpu_thread_budget(logical_threads);
 
         let cache = if self.cache_dir.trim().is_empty() {
             default_cache_dir()
@@ -608,8 +895,9 @@ impl LauncherConfig {
         env.insert("VICTORY_EXACT_NO_WAIT".into(), "1".into());
         env.insert("VICTORY_PLANE_SAME".into(), "1".into());
         env.insert("VICTORY_CARD_BUFFERS_MIN_KB".into(), "64".into());
-        env.insert("VICTORY_LAND_THREADS".into(), "8".into());
-        env.insert("VICTORY_UNDER_THREADS".into(), "8".into());
+        env.insert("VICTORY_LAND_THREADS".into(), land_threads.to_string());
+        env.insert("VICTORY_UNDER_THREADS".into(), under_threads.to_string());
+        env.insert("VICTORY_THIN_THREADS".into(), thin_threads.to_string());
         env.insert("VICTORY_AMBIENT_MARCH".into(), "1.5".into());
 
         // Package G proven zero-stutter defaults (experimental WDDM/threading
@@ -732,9 +1020,108 @@ impl LauncherConfig {
         // - dedicated submitting-thread spin (`VICTORY_WAIT_SPIN=250`) with full worker spins
         // - cached close-time `ListFront` (offloads `scan_fronts` to `victory-thin`, 25x faster `card_steps`)
         // - `victory-send` single-allocator prelude recording, lock-free `wide`/`land::Pool` joins, 16 MiB `GetWriteWatch` fan-out
-        // - safe pure UAV->UAV buffer barrier narrowing (`VICTORY_NARROW_UAV_BUF=1`, no L2 flush)
+        // - safe pure UAV->UAV buffer barrier narrowing (`VICTORY_NARROW_UAV_BUF=1` or `all`)
         // - skip opaque/alpha `CS_RayMiss` without BVH + complete `bvh_skinning` dead-RT skip
-        env.insert("VICTORY_NARROW_UAV_BUF".into(), "1".into());
+        env.insert(
+            "VICTORY_NARROW_UAV_BUF".into(),
+            self.narrow_uav_buf.env_value().into(),
+        );
+
+        // Mega-pack high-ROI defaults (all overridable via GUI or `extra_env`):
+        // - residency priority gate (default >= 24 GB system RAM to prevent TDR on 8-16 GB PCs)
+        // - placed-copy wait policy (default `narrow`, saves up to 12 ms/frame on submit)
+        // - ID3D12Device10 relaxed format casting (`VICTORY_ALIAS_VIEW=1`, saves ~3.8 ms GPU)
+        match self.residency_priority {
+            ResidencyPriorityMode::Auto => {
+                env.insert("VICTORY_RESIDENCY_PRIORITY_MIN_GB".into(), "24".into());
+            }
+            ResidencyPriorityMode::Always => {
+                env.insert("VICTORY_RESIDENCY_PRIORITY_MIN_GB".into(), "0".into());
+            }
+            ResidencyPriorityMode::Off => {
+                env.insert("VICTORY_RESIDENCY_PRIORITY".into(), "0".into());
+            }
+        }
+        env.insert(
+            "VICTORY_PLACED_WAIT".into(),
+            self.placed_wait.env_value().into(),
+        );
+        env.insert(
+            "VICTORY_ALIAS_VIEW".into(),
+            if self.alias_view { "1" } else { "0" }.into(),
+        );
+        if !self.full_rt {
+            // Stub out XboxBvhBuilder dispatches when Full RT is off (-320..357 dispatches/frame).
+            if self.bvh_stub {
+                env.insert("VICTORY_BVH_STUB".into(), "1".into());
+            } else {
+                env.insert("VICTORY_BVH_STUB".into(), "0".into());
+            }
+            // Copy-back filtering by XMem memory class (-5..8% frame time without RT).
+            if self.unified_back {
+                env.insert(
+                    "VICTORY_UNIFIED_BACK".into(),
+                    "wc,coherent,cpu-only,unknown".into(),
+                );
+                env.insert("VICTORY_UNIFIED_ALIAS".into(), "1".into());
+                env.insert("VICTORY_WC_PIECES".into(), "2".into());
+            }
+            if self.rt_skip_const_gi {
+                env.insert("VICTORY_RT_SKIP_CONST_GI".into(), "1".into());
+            }
+        }
+
+        // Wave 5A shader compiler & geometry controls
+        // Note: `VICTORY_HOST_FLOAT` takes a bitmask (unset -> HOST_FLOAT_ALL=23 on NVIDIA; "0" disables).
+        if !self.host_float {
+            env.insert("VICTORY_HOST_FLOAT".into(), "0".into());
+        }
+        if !self.lds_lockstep {
+            env.insert("VICTORY_LDS_LOCKSTEP".into(), "0".into());
+        }
+        if !self.mesh_one_dim {
+            env.insert("VICTORY_MESH_ONE_DIM".into(), "0".into());
+        }
+
+        // Display fitting & Raw Input controls
+        if !self.fit_bars {
+            env.insert("VICTORY_FIT_BARS".into(), "0".into());
+        }
+        if !self.raw_keys {
+            env.insert("VICTORY_RAW_KEYS".into(), "0".into());
+        }
+
+        // Wave 4 experimental opt-in switches (only emitted when explicitly enabled)
+        if self.land_capture {
+            env.insert("VICTORY_LAND_CAPTURE".into(), "1".into());
+        }
+        if self.present_aside {
+            env.insert("VICTORY_PRESENT_ASIDE".into(), "1".into());
+        }
+        if self.gpu_detile {
+            env.insert("VICTORY_GPU_DETILE".into(), "1".into());
+        }
+        if self.pooled_buffers {
+            env.insert("VICTORY_POOLED_BUFFERS".into(), "1".into());
+        }
+        if self.texture_partial {
+            env.insert("VICTORY_TEXTURE_PARTIAL".into(), "1".into());
+        }
+        if self.table_dedupe {
+            env.insert("VICTORY_TABLE_DEDUPE".into(), "1".into());
+        }
+        if self.occlusion_queries {
+            env.insert("VICTORY_QUERIES".into(), "1".into());
+        }
+        if self.view_repoint {
+            env.insert("VICTORY_VIEW_REPOINT".into(), "1".into());
+        }
+        if self.windows_tiled {
+            env.insert("VICTORY_WINDOWS_TILED".into(), "1".into());
+        }
+        if self.lazy_twins {
+            env.insert("VICTORY_LAZY_TWINS".into(), "1".into());
+        }
 
         // Toggleable Package F switches
         env.insert(
@@ -814,6 +1201,12 @@ impl LauncherConfig {
                     env.insert("VICTORY_NATIVE_1440P".into(), "1".into());
                     env.insert("VICTORY_RENDER_1080P".into(), "1".into());
                 }
+                ResolutionPreset::R3440x1440 => {
+                    env.insert("VICTORY_NATIVE_ULTRAWIDE".into(), "1".into());
+                }
+                ResolutionPreset::R1920x1200 => {
+                    env.insert("VICTORY_NATIVE_OUTPUT".into(), "1920x1200".into());
+                }
             }
         }
 
@@ -825,7 +1218,7 @@ impl LauncherConfig {
             env.insert("VICTORY_DISPLAY_REFRESH".into(), "120".into());
         }
 
-        // DLSS Super Resolution & Frame Generation (Streamline)
+        // DLSS Super Resolution, AMD FSR 3.1/4 Upscaling & Frame Generation
         let sl_dir = if !self.streamline_dir.trim().is_empty() {
             let p = PathBuf::from(self.streamline_dir.trim());
             inspect_streamline(&p).resolved_dir.unwrap_or(p)
@@ -840,19 +1233,47 @@ impl LauncherConfig {
                 sl_dir.to_string_lossy().into_owned(),
             );
         }
-        if let Some(mode) = self.dlss_mode.env_value() {
-            env.insert("VICTORY_DLSS".into(), "1".into());
-            env.insert("VICTORY_DLSS_MODE".into(), mode.into());
-            if self.dlss_preset != DlssPreset::Default {
-                env.insert(
-                    "VICTORY_DLSS_PRESET".into(),
-                    self.dlss_preset.env_value().into(),
-                );
+        if let Some(fsr_val) = self.fsr_upscale.env_value() {
+            env.insert("VICTORY_FSR_UPSCALE".into(), fsr_val.into());
+        }
+        match self.fsr_upscale {
+            FsrUpscaleMode::On => {
+                // Forced AMD FSR 3.1/4 in place of DLSS; reuse `dlss_mode` as quality scale.
+                let mode = self.dlss_mode.env_value().unwrap_or("quality");
+                env.insert("VICTORY_DLSS_MODE".into(), mode.into());
+            }
+            FsrUpscaleMode::Auto => {
+                if let Some(mode) = self.dlss_mode.env_value() {
+                    env.insert("VICTORY_DLSS".into(), "1".into());
+                    env.insert("VICTORY_DLSS_MODE".into(), mode.into());
+                    if self.dlss_preset != DlssPreset::Default {
+                        env.insert(
+                            "VICTORY_DLSS_PRESET".into(),
+                            self.dlss_preset.env_value().into(),
+                        );
+                    }
+                } else {
+                    env.insert("VICTORY_DLSS_MODE".into(), "quality".into());
+                }
+            }
+            FsrUpscaleMode::Off => {
+                if let Some(mode) = self.dlss_mode.env_value() {
+                    env.insert("VICTORY_DLSS".into(), "1".into());
+                    env.insert("VICTORY_DLSS_MODE".into(), mode.into());
+                    if self.dlss_preset != DlssPreset::Default {
+                        env.insert(
+                            "VICTORY_DLSS_PRESET".into(),
+                            self.dlss_preset.env_value().into(),
+                        );
+                    }
+                }
             }
         }
         if let Some(frames) = self.framegen.frames_multiplier() {
             env.insert("VICTORY_FRAMEGEN".into(), "1".into());
             env.insert("VICTORY_FRAMEGEN_FRAMES".into(), frames.into());
+        } else if self.framegen.is_fsr() {
+            env.insert("VICTORY_FSR_FRAMEGEN".into(), "1".into());
         }
 
         // Logging
@@ -1106,13 +1527,16 @@ mod tests {
             streamline_dir: r"C:\sdk\streamline\bin\x64".into(),
             cache_dir: r"C:\cache\victory".into(),
             console: ConsoleProfile::SeriesX,
-            resolution: ResolutionPreset::R1440p,
+            resolution: ResolutionPreset::R3440x1440,
             display_mode: DisplayMode::Borderless,
             dlss_mode: DlssMode::Quality,
             dlss_preset: DlssPreset::K,
-            framegen: FrameGenMode::X3,
+            fsr_upscale: FsrUpscaleMode::Auto,
+            framegen: FrameGenMode::X6,
             fps_cap: FpsCap::Fps60,
-            full_rt: true,
+            fit_bars: false,
+            raw_keys: false,
+            full_rt: false,
             ambient: "constant:0.8".into(),
             ambient_air: "1.5".into(),
             hair: false,
@@ -1120,17 +1544,292 @@ mod tests {
             wc_no_back: true,
             early_depth: true,
             thin_lists: true,
+            alias_view: false,
+            unified_back: false,
+            bvh_stub: false,
+            rt_skip_const_gi: true,
+            narrow_uav_buf: NarrowUavBufMode::All,
+            placed_wait: PlacedWaitMode::Refuse,
+            residency_priority: ResidencyPriorityMode::Off,
+            host_float: false,
+            lds_lockstep: false,
+            mesh_one_dim: false,
             card_windows_mb: 2048,
             upload_queue_mb: 2,
             lazy_compare_mb: 64,
             all_mips: false,
             skip_defrag_haze: false,
+            land_capture: true,
+            present_aside: true,
+            gpu_detile: true,
+            pooled_buffers: true,
+            texture_partial: true,
+            table_dedupe: true,
+            occlusion_queries: true,
+            view_repoint: true,
+            windows_tiled: true,
+            lazy_twins: true,
             profile_log: false,
             extra_env: "FOO=bar; RUST_LOG=debug".into(),
         };
+        assert_eq!(cfg.wave4_enabled_count(), 10);
         let encoded = toml::to_string_pretty(&cfg).unwrap();
         let decoded: LauncherConfig = toml::from_str(&encoded).unwrap();
         assert_eq!(cfg, decoded);
+    }
+
+    #[test]
+    fn old_toml_without_new_fields_loads_backwards_compatibly() {
+        let legacy_toml = r#"
+game_dir = 'I:\GTA.6\Game'
+streamline_dir = 'C:\sdk\streamline\bin\x64'
+cache_dir = 'C:\cache\victory'
+console = "series-x"
+resolution = "r1440p"
+display_mode = "borderless"
+dlss_mode = "quality"
+dlss_preset = "k"
+framegen = "x2"
+fps_cap = "fps60"
+full_rt = false
+ambient = "constant:0.55"
+ambient_air = "0.4"
+hair = true
+texture_guard_strict = false
+wc_no_back = true
+early_depth = true
+thin_lists = true
+card_windows_mb = 1024
+upload_queue_mb = 0
+lazy_compare_mb = 0
+all_mips = true
+skip_defrag_haze = true
+profile_log = false
+extra_env = ""
+"#;
+        let decoded: LauncherConfig = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(decoded.resolution, ResolutionPreset::R1440p);
+        assert_eq!(decoded.dlss_mode, DlssMode::Quality);
+        assert_eq!(decoded.framegen, FrameGenMode::X2);
+        assert_eq!(decoded.fsr_upscale, FsrUpscaleMode::Off);
+        assert!(decoded.fit_bars);
+        assert!(decoded.raw_keys);
+        assert!(decoded.alias_view);
+        assert!(decoded.unified_back);
+        assert!(decoded.bvh_stub);
+        assert!(!decoded.rt_skip_const_gi);
+        assert_eq!(decoded.narrow_uav_buf, NarrowUavBufMode::UavOnly);
+        assert_eq!(decoded.placed_wait, PlacedWaitMode::Narrow);
+        assert_eq!(decoded.residency_priority, ResidencyPriorityMode::Auto);
+        assert!(decoded.host_float);
+        assert!(decoded.lds_lockstep);
+        assert!(decoded.mesh_one_dim);
+        assert_eq!(decoded.wave4_enabled_count(), 0);
+    }
+
+    #[test]
+    fn wave4_and_wave5a_gui_switches_emit_expected_env() {
+        // Default config does NOT force Wave 5A rollbacks or Wave 4 opt-ins.
+        let def = LauncherConfig::default();
+        let def_env = def.build_env_for_threads(Path::new("."), 16);
+        assert!(!def_env.contains_key("VICTORY_HOST_FLOAT"));
+        assert!(!def_env.contains_key("VICTORY_LDS_LOCKSTEP"));
+        assert!(!def_env.contains_key("VICTORY_MESH_ONE_DIM"));
+        assert!(!def_env.contains_key("VICTORY_FIT_BARS"));
+        assert!(!def_env.contains_key("VICTORY_RAW_KEYS"));
+        for k in [
+            "VICTORY_LAND_CAPTURE",
+            "VICTORY_PRESENT_ASIDE",
+            "VICTORY_GPU_DETILE",
+            "VICTORY_POOLED_BUFFERS",
+            "VICTORY_TEXTURE_PARTIAL",
+            "VICTORY_TABLE_DEDUPE",
+            "VICTORY_QUERIES",
+            "VICTORY_VIEW_REPOINT",
+            "VICTORY_WINDOWS_TILED",
+            "VICTORY_LAZY_TWINS",
+        ] {
+            assert!(!def_env.contains_key(k), "{k} must stay off by default");
+        }
+
+        // Flipping every Wave 1-5A GUI toggle emits the exact runtime switches.
+        let custom = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            full_rt: false,
+            bvh_stub: false,
+            fit_bars: false,
+            raw_keys: false,
+            placed_wait: PlacedWaitMode::Off,
+            residency_priority: ResidencyPriorityMode::Off,
+            host_float: false,
+            lds_lockstep: false,
+            mesh_one_dim: false,
+            land_capture: true,
+            present_aside: true,
+            gpu_detile: true,
+            pooled_buffers: true,
+            texture_partial: true,
+            table_dedupe: true,
+            occlusion_queries: true,
+            view_repoint: true,
+            windows_tiled: true,
+            lazy_twins: true,
+            ..LauncherConfig::default()
+        };
+        let env = custom.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(env.get("VICTORY_BVH_STUB").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_FIT_BARS").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_RAW_KEYS").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_PLACED_WAIT").map(String::as_str), Some("off"));
+        assert_eq!(env.get("VICTORY_RESIDENCY_PRIORITY").map(String::as_str), Some("0"));
+        assert!(!env.contains_key("VICTORY_RESIDENCY_PRIORITY_MIN_GB"));
+        assert_eq!(env.get("VICTORY_HOST_FLOAT").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_LDS_LOCKSTEP").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_MESH_ONE_DIM").map(String::as_str), Some("0"));
+        for k in [
+            "VICTORY_LAND_CAPTURE",
+            "VICTORY_PRESENT_ASIDE",
+            "VICTORY_GPU_DETILE",
+            "VICTORY_POOLED_BUFFERS",
+            "VICTORY_TEXTURE_PARTIAL",
+            "VICTORY_TABLE_DEDUPE",
+            "VICTORY_QUERIES",
+            "VICTORY_VIEW_REPOINT",
+            "VICTORY_WINDOWS_TILED",
+            "VICTORY_LAZY_TWINS",
+        ] {
+            assert_eq!(env.get(k).map(String::as_str), Some("1"), "{k} must be enabled");
+        }
+    }
+
+    #[test]
+    fn cpu_thread_budget_scales_for_7800x3d_and_9950x() {
+        // Low-core CPUs
+        assert_eq!(cpu_thread_budget(4), (4, 4, 2));
+        assert_eq!(cpu_thread_budget(8), (4, 4, 4));
+        assert_eq!(cpu_thread_budget(12), (4, 4, 6));
+        // Ryzen 7 7800X3D (8C/16T): under=4, land=4, thin=8
+        assert_eq!(cpu_thread_budget(16), (4, 4, 8));
+        // Ryzen 9 9950X (16C/32T) and 12C/24T: under=8, land=8, thin=8
+        assert_eq!(cpu_thread_budget(24), (8, 8, 8));
+        assert_eq!(cpu_thread_budget(32), (8, 8, 8));
+    }
+
+    #[test]
+    fn env_assembly_for_7800x3d_4080_super_no_rt_and_full_rt() {
+        // Target rig: Ryzen 7 7800X3D (16T) + RTX 4080 Super 16 GB + 64 GB DDR5, No-RT mega-pack
+        let no_rt = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            streamline_dir: r"C:\sdk\sl".into(),
+            resolution: ResolutionPreset::R1440p,
+            dlss_mode: DlssMode::Quality,
+            dlss_preset: DlssPreset::K,
+            framegen: FrameGenMode::X2,
+            full_rt: false,
+            alias_view: true,
+            unified_back: true,
+            rt_skip_const_gi: true,
+            narrow_uav_buf: NarrowUavBufMode::All,
+            ..LauncherConfig::default()
+        };
+        let env16 = no_rt.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(env16.get("VICTORY_UNDER_THREADS").map(String::as_str), Some("4"));
+        assert_eq!(env16.get("VICTORY_LAND_THREADS").map(String::as_str), Some("4"));
+        assert_eq!(env16.get("VICTORY_THIN_THREADS").map(String::as_str), Some("8"));
+        assert_eq!(env16.get("VICTORY_RESIDENCY_PRIORITY_MIN_GB").map(String::as_str), Some("24"));
+        assert_eq!(env16.get("VICTORY_PLACED_WAIT").map(String::as_str), Some("narrow"));
+        assert_eq!(env16.get("VICTORY_ALIAS_VIEW").map(String::as_str), Some("1"));
+        assert_eq!(env16.get("VICTORY_BVH_BUILDER").map(String::as_str), Some("0"));
+        assert_eq!(env16.get("VICTORY_BVH_STUB").map(String::as_str), Some("1"));
+        assert_eq!(
+            env16.get("VICTORY_UNIFIED_BACK").map(String::as_str),
+            Some("wc,coherent,cpu-only,unknown")
+        );
+        assert_eq!(env16.get("VICTORY_UNIFIED_ALIAS").map(String::as_str), Some("1"));
+        assert_eq!(env16.get("VICTORY_WC_PIECES").map(String::as_str), Some("2"));
+        assert_eq!(env16.get("VICTORY_RT_SKIP_CONST_GI").map(String::as_str), Some("1"));
+        assert_eq!(env16.get("VICTORY_NARROW_UAV_BUF").map(String::as_str), Some("all"));
+        assert_eq!(env16.get("VICTORY_DLSS").map(String::as_str), Some("1"));
+        assert_eq!(env16.get("VICTORY_DLSS_MODE").map(String::as_str), Some("quality"));
+        assert_eq!(env16.get("VICTORY_DLSS_PRESET").map(String::as_str), Some("k"));
+        assert_eq!(env16.get("VICTORY_FRAMEGEN").map(String::as_str), Some("1"));
+        assert_eq!(env16.get("VICTORY_FRAMEGEN_FRAMES").map(String::as_str), Some("2"));
+        assert!(!env16.contains_key("VICTORY_FSR_FRAMEGEN"));
+
+        // Same rig on 32T CPU (Ryzen 9 9950X) scales UNDER/LAND up to 8 while keeping THIN=8.
+        let env32 = no_rt.build_env_for_threads(Path::new("."), 32);
+        assert_eq!(env32.get("VICTORY_UNDER_THREADS").map(String::as_str), Some("8"));
+        assert_eq!(env32.get("VICTORY_LAND_THREADS").map(String::as_str), Some("8"));
+        assert_eq!(env32.get("VICTORY_THIN_THREADS").map(String::as_str), Some("8"));
+
+        // Full RT disables No-RT-only shortcuts (BVH_STUB, UNIFIED_BACK, RT_SKIP_CONST_GI)
+        // while keeping residency gate, placed wait, and alias view.
+        let full_rt = LauncherConfig {
+            full_rt: true,
+            ..no_rt.clone()
+        };
+        let env_rt = full_rt.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(env_rt.get("VICTORY_BVH_BUILDER").map(String::as_str), Some("1"));
+        assert!(!env_rt.contains_key("VICTORY_BVH_STUB"));
+        assert!(!env_rt.contains_key("VICTORY_UNIFIED_BACK"));
+        assert!(!env_rt.contains_key("VICTORY_UNIFIED_ALIAS"));
+        assert!(!env_rt.contains_key("VICTORY_WC_PIECES"));
+        assert!(!env_rt.contains_key("VICTORY_RT_SKIP_CONST_GI"));
+        assert_eq!(env_rt.get("VICTORY_ALIAS_VIEW").map(String::as_str), Some("1"));
+        assert_eq!(env_rt.get("VICTORY_PLACED_WAIT").map(String::as_str), Some("narrow"));
+        assert_eq!(env_rt.get("VICTORY_RESIDENCY_PRIORITY_MIN_GB").map(String::as_str), Some("24"));
+
+        // User `extra_env` always overrides mega-pack defaults.
+        let overridden = LauncherConfig {
+            extra_env: "VICTORY_UNDER_THREADS=6; VICTORY_PLACED_WAIT=refuse; VICTORY_ALIAS_VIEW=0; VICTORY_RESIDENCY_PRIORITY_MIN_GB=16; VICTORY_BVH_STUB=0".into(),
+            ..no_rt
+        };
+        let env_ov = overridden.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(env_ov.get("VICTORY_UNDER_THREADS").map(String::as_str), Some("6"));
+        assert_eq!(env_ov.get("VICTORY_PLACED_WAIT").map(String::as_str), Some("refuse"));
+        assert_eq!(env_ov.get("VICTORY_ALIAS_VIEW").map(String::as_str), Some("0"));
+        assert_eq!(env_ov.get("VICTORY_RESIDENCY_PRIORITY_MIN_GB").map(String::as_str), Some("16"));
+        assert_eq!(env_ov.get("VICTORY_BVH_STUB").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn env_assembly_supports_fsr_upscale_fsr3_fg_mfg_6x_and_wide_outputs() {
+        // AMD / Intel rig: forced FSR 3.1/4 upscaling + FSR 3 FrameGen + 3440x1440 ultrawide.
+        let amd = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            resolution: ResolutionPreset::R3440x1440,
+            dlss_mode: DlssMode::Balanced,
+            fsr_upscale: FsrUpscaleMode::On,
+            framegen: FrameGenMode::Fsr3,
+            ..LauncherConfig::default()
+        };
+        let amd_env = amd.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(amd_env.get("VICTORY_NATIVE_ULTRAWIDE").map(String::as_str), Some("1"));
+        assert!(!amd_env.contains_key("VICTORY_NATIVE_1440P"));
+        assert_eq!(amd_env.get("VICTORY_FSR_UPSCALE").map(String::as_str), Some("1"));
+        assert_eq!(amd_env.get("VICTORY_DLSS_MODE").map(String::as_str), Some("balanced"));
+        assert!(!amd_env.contains_key("VICTORY_DLSS"));
+        assert_eq!(amd_env.get("VICTORY_FSR_FRAMEGEN").map(String::as_str), Some("1"));
+        assert!(!amd_env.contains_key("VICTORY_FRAMEGEN"));
+        assert!(!amd_env.contains_key("VICTORY_FRAMEGEN_FRAMES"));
+
+        // Auto FSR fallback + DLSS Quality + 6x MFG + 16:10 1920x1200.
+        let mfg6 = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            resolution: ResolutionPreset::R1920x1200,
+            dlss_mode: DlssMode::Quality,
+            fsr_upscale: FsrUpscaleMode::Auto,
+            framegen: FrameGenMode::X6,
+            ..LauncherConfig::default()
+        };
+        let mfg_env = mfg6.build_env_for_threads(Path::new("."), 32);
+        assert_eq!(mfg_env.get("VICTORY_NATIVE_OUTPUT").map(String::as_str), Some("1920x1200"));
+        assert_eq!(mfg_env.get("VICTORY_FSR_UPSCALE").map(String::as_str), Some("auto"));
+        assert_eq!(mfg_env.get("VICTORY_DLSS").map(String::as_str), Some("1"));
+        assert_eq!(mfg_env.get("VICTORY_DLSS_MODE").map(String::as_str), Some("quality"));
+        assert_eq!(mfg_env.get("VICTORY_FRAMEGEN").map(String::as_str), Some("1"));
+        assert_eq!(mfg_env.get("VICTORY_FRAMEGEN_FRAMES").map(String::as_str), Some("6"));
+        assert!(!mfg_env.contains_key("VICTORY_FSR_FRAMEGEN"));
     }
 
     #[test]

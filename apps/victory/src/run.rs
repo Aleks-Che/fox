@@ -4,6 +4,8 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[path = "run/display.rs"]
+mod display;
 #[cfg(windows)]
 #[path = "native_1440p.rs"]
 mod native_1440p;
@@ -134,6 +136,8 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    // Opt-in DPI awareness before any window/monitor queries.
+    victory_hle::modules::lifecycle::dpi_aware();
     let cfg = victory_core::Config::load()?;
     // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
@@ -144,7 +148,12 @@ pub fn run(
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline).
     let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
-    let upscaler = (available.dlss || available.framegen || fsr_path).then_some(asked.mode);
+    let upscaler = (available.dlss
+        || available.framegen
+        || available.fsr_upscale
+        || available.fsr_framegen
+        || fsr_path)
+        .then_some(asked.mode);
     if fsr_path && !asked.any() {
         println!(
             "upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)",
@@ -153,17 +162,21 @@ pub fn run(
     }
     if asked.any() {
         println!(
-            "upscaling      DLSS {}, frame generation {}{}",
+            "upscaling      {}, frame generation {}{}",
             if available.dlss {
-                "on"
+                "DLSS on"
+            } else if available.fsr_upscale {
+                "AMD FSR in DLSS's place"
             } else if asked.dlss {
-                "asked, not available"
+                "DLSS asked, not available"
             } else {
-                "off"
+                "DLSS off"
             },
             if available.framegen {
                 "on"
-            } else if asked.framegen {
+            } else if available.fsr_framegen {
+                "AMD FSR on"
+            } else if asked.framegen || asked.fsr_framegen {
                 "asked, not available"
             } else {
                 "off"
@@ -183,60 +196,79 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
-    // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
-    // patched image goes to a folder of its own, beside the stock one.
+    // Native 1440p-tall / 16:10 / 3440x1440 ultrawide outputs instead of the
+    // Series X's 4K one (`run/display.rs` + `native_1440p`): the patched image
+    // goes to a folder of its own, beside the stock one.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
-    let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
-    let images = if native_1440p {
+    let ultrawide = std::env::var("VICTORY_NATIVE_ULTRAWIDE").as_deref() == Ok("1");
+    let named = std::env::var("VICTORY_NATIVE_OUTPUT")
+        .ok()
+        .and_then(|v| display::named_output(&v))
+        .filter(|_| !ultrawide);
+    let native_output = render_1080p
+        || ultrawide
+        || named.is_some()
+        || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    let images = if native_output {
         anyhow::ensure!(
             matches!(console, Console::SeriesX),
             "1440p output needs the Series X profile"
         );
-        if upscaler.is_some() && render_1080p {
-            println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
+        let (width, height) = match named {
+            Some(size) => size,
+            None if ultrawide => (display::ULTRAWIDE_WIDTH, display::HEIGHT),
+            None => (display::WIDTH, display::HEIGHT),
+        };
+        let wide_or_named = ultrawide || named.is_some();
+        if upscaler.is_some() && render_1080p && !wide_or_named {
+            println!(
+                "display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size"
+            );
         }
-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
-            .map_err(|e| {
-                if victory_game::identify(&hash).is_some() {
-                    e
-                } else {
-                    e.context(changed_copy(exe))
-                }
-            })?;
+        let (w, h, render_scale) =
+            display::scene_for(width, height, render_1080p && upscaler.is_none() && !wide_or_named);
+        native_1440p::prepare_output(&mut prepared, width, height, render_scale).map_err(|e| {
+            if victory_game::identify(&hash).is_some() {
+                e
+            } else {
+                e.context(changed_copy(exe))
+            }
+        })?;
         // SAFETY: nothing else runs yet; the title and the display mode list
         // read these later.
         unsafe {
-            std::env::set_var(
-                "VICTORY_DISPLAY_MODE",
-                format!("{}x{}", native_1440p::WIDTH, native_1440p::HEIGHT),
-            );
+            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{width}x{height}"));
+            std::env::set_var("VICTORY_OUTPUT_SIZE", format!("{width}x{height}"));
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
-                let [rw, rh] = mode.render_size([native_1440p::WIDTH, native_1440p::HEIGHT]);
+                let [rw, rh] = mode.render_size([width, height]);
                 println!(
-                    "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
-                    native_1440p::WIDTH,
-                    native_1440p::HEIGHT,
+                    "display        {width}x{height} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
                     mode.name()
                 );
-                cfg.cache_subdir(&format!("images/native-1440p-upscaler-{}-sdr", mode.name()))?
+                let profile = match named {
+                    Some((nw, nh)) => format!("{nw}x{nh}"),
+                    None if ultrawide => "ultrawide".to_owned(),
+                    None => "1440p".to_owned(),
+                };
+                cfg.cache_subdir(&format!("images/native-{profile}-upscaler-{}-sdr", mode.name()))?
             }
             other => {
                 if let Some((_, Err(e))) = other {
-                    println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
+                    println!(
+                        "upscaling      the title's FidelityFX path was not patched in: {e:#}"
+                    );
                 }
-                println!(
-                    "display        {}x{} SDR, scene {w}x{h}",
-                    native_1440p::WIDTH,
-                    native_1440p::HEIGHT
-                );
-                cfg.cache_subdir(if render_1080p {
-                    "images/1080p-to-1440p-sdr"
-                } else {
-                    "images/native-1440p-sdr"
-                })?
+                println!("display        {width}x{height} SDR, scene {w}x{h}");
+                let sub = match named {
+                    Some((nw, nh)) => format!("images/native-{nw}x{nh}-sdr"),
+                    None if ultrawide => "images/native-ultrawide-sdr".to_owned(),
+                    None if render_1080p => "images/1080p-to-1440p-sdr".to_owned(),
+                    None => "images/native-1440p-sdr".to_owned(),
+                };
+                cfg.cache_subdir(&sub)?
             }
         }
     } else if let Some(mode) = upscaler {
@@ -363,6 +395,8 @@ pub fn run(
     // The title's FidelityFX calls go through ours when DLSS or frame
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    // Optionally stub `XboxBvhBuilder.dll` builds/copies/rehydrations/validations (`VICTORY_BVH_STUB=1`).
+    let interposed = victory_hle::modules::xboxbvh::Interpose { inner: &interposed };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;

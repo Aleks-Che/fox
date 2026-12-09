@@ -109,6 +109,7 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
+        self.last = None;
         self.here = false;
     }
 
@@ -158,6 +159,7 @@ impl Front {
     /// Translates the call just written inline on this thread ([`Self::here`]).
     fn run_here(&mut self) {
         let Some(recording) = &self.recording else { return };
+        self.last = None;
         let words = std::mem::take(&mut self.words);
         let draw = words.first().is_some_and(|&w| {
             let op = w & 0xffff;
@@ -582,17 +584,11 @@ fn back_list(kind: u32) -> This {
 }
 
 fn start() {
-    // Use up to 16 workers on high-core-count CPUs (24+ logical processors,
-    // e.g. 16C/32T Ryzen 9950X where 65k calls take ~330 ms total across threads)
-    // and cap at 12 on smaller CPUs to leave cores free for title/submit threads.
-    let default_threads = std::thread::available_parallelism().map_or(8, |n| {
-        let cpus = n.get();
-        if cpus >= 24 {
-            cpus.clamp(12, 16)
-        } else {
-            cpus.clamp(8, 12)
-        }
-    });
+    // Cap default workers at half the logical processors (2..=8) so smaller
+    // CPUs are not oversubscribed while 16+-thread machines keep 8 workers.
+    let default_threads = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 8))
+        .unwrap_or(4);
     let threads = std::env::var("VICTORY_THIN_THREADS")
         .ok()
         .and_then(|v| v.trim().parse().ok())
@@ -784,6 +780,7 @@ plain! {
     COMPUTE_VIEW compute_view = state::compute_view, (slot: u32, address: u64);
     GRAPHICS_VIEW graphics_view = state::graphics_view, (slot: u32, address: u64);
     SET_PIPELINE put_pipeline = super::set_pipeline, (pipeline: This);
+    CLEAR_STATE put_clear_state = super::clear_state, (pipeline: This);
     DRAW draw = state::draw, (vertices: u32, instances: u32, first: u32, first_instance: u32);
     DRAW_INDEXED draw_indexed = state::draw_indexed, (indices: u32, instances: u32, first: u32, base: i32, first_instance: u32);
     DISPATCH dispatch = state::dispatch, (x: u32, y: u32, z: u32);
@@ -795,6 +792,8 @@ plain! {
     COPY_RESOURCE_X copy_resource_x = super::copy_resource_x, (dst: This, src: This, flags: u32);
     COPY_MEMORY copy_memory = super::copy_memory, (dst: u64, src: u64, len: u64, flags: u32);
     RESOLVE resolve = super::resolve, (dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32);
+    BEGIN_QUERY query_begin = super::query_begin, (heap: This, kind: u32, index: u32);
+    END_QUERY query_end = super::query_end, (heap: This, kind: u32, index: u32);
     RESOLVE_QUERIES resolve_queries = super::resolve_queries, (heap: This, kind: u32, first: u32, count: u32, buffer: This, offset: u64);
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
@@ -880,6 +879,10 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     // decoration bake pipelines, or back to worker threads for others.
     front(this).bound(bakes(pipeline));
     put_pipeline(this, pipeline);
+}
+pub(super) extern "system" fn clear_state(this: This, pipeline: This) {
+    front(this).bound(bakes(pipeline));
+    put_clear_state(this, pipeline);
 }
 extern "system" fn list_close(this: This) -> HRESULT {
     front(this).close();
@@ -1238,9 +1241,10 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 50] = [
+const MINE: [(usize, *const ()); 53] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
+    (11, clear_state as *const ()),
     (12, draw as *const ()),
     (13, draw_indexed as *const ()),
     (14, dispatch as *const ()),
@@ -1255,6 +1259,8 @@ const MINE: [(usize, *const ()); 50] = [
     (24, stencil_ref as *const ()),
     (25, set_pipeline as *const ()),
     (26, barrier as *const ()),
+    (28, query_begin as *const ()),
+    (29, query_end as *const ()),
     (30, resolve_queries as *const ()),
     (32, heaps as *const ()),
     (35, compute_table as *const ()),
@@ -1299,7 +1305,7 @@ mod tests {
     /// left in both tables alike records nothing.
     #[test]
     fn every_recording_method_is_written_down() {
-        const NOTHING: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 73, 99, 124];
+        const NOTHING: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 73, 99, 124];
         let mine: Vec<usize> = MINE.iter().map(|m| m.0).collect();
         for (slot, _) in METHODS.iter().chain(MORE_METHODS.iter()) {
             assert!(mine.contains(slot) != NOTHING.contains(slot), "slot {slot}");

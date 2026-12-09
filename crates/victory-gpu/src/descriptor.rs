@@ -487,6 +487,17 @@ pub(crate) fn sync_heaps() {
                 page += crate::watch::PAGE;
             }
         }
+        // (`VICTORY_VIEW_SPLIT_ADAPTIVE`: written records past the line raise
+        // it before this pass mirrors, so they are mirrored in it.)
+        if let Some(top) = parts
+            .iter()
+            .map(|&(_, to)| ((to - start as usize) as u64).div_ceil(step))
+            .max()
+            && top > u64::from(mirrored_count)
+        {
+            host.title_reaches((top - 1).min(u64::from(heap.desc.count.saturating_sub(1))) as u32);
+        }
+        let mirrored_count = heap.desc.count.min(host.count());
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6). Uses worker-scoped accumulators,
@@ -960,6 +971,27 @@ pub(crate) fn constant_slots(
     }
 }
 
+/// `VICTORY_RELEASE_STALE_SLOTS=1`: sweeps a 65,536-slot window of the title's
+/// largest view heap for host slots whose views were released, nulling them
+/// and retiring their kept host resources.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) fn release_stale_slots() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    if !host::release_stale_slots_on() {
+        return;
+    }
+    static WINDOW: AtomicU64 = AtomicU64::new(0);
+    const N: usize = 1 << 16;
+    let _ = with_view_heap(|heap| {
+        let slots = heap.slots().max(1);
+        let from = (WINDOW.fetch_add(N as u64, Relaxed) as usize) % slots;
+        let (nulled, bytes) = heap.release_stale(from, N);
+        host::STALE_RELEASED[0].fetch_add(nulled, Relaxed);
+        host::STALE_RELEASED[1].fetch_add(bytes, Relaxed);
+    });
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {
@@ -1342,6 +1374,55 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
+/// Shapes added so far ([`ViewShapes::shape`]), bumped under `VIEW_SHAPES`'s
+/// write lock with each new shape so per-thread shape->ID caches stay coherent.
+static SHAPES_ADDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_SHAPE_CACHE=1`: look up placed-view shape IDs in a per-thread
+/// direct-mapped cache before taking `VIEW_SHAPES`'s read lock (ID->shape
+/// lookups already use lock-free [`LOCAL_SHAPES`]).
+fn shape_cache() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHAPE_CACHE").is_some_and(|v| v == "1"))
+}
+
+const SHAPE_CACHE_SLOTS: usize = 1024;
+
+type ShapeIdCache = std::cell::RefCell<(u64, Vec<Option<(Shape, u32)>>)>;
+
+thread_local! {
+    /// Per-thread direct-mapped `Shape -> id` cache (`VICTORY_SHAPE_CACHE=1`).
+    static NUMBERS_BY_SHAPE: ShapeIdCache = const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+fn cached_shape_id(shape: &Shape) -> Option<u32> {
+    use std::hash::BuildHasher;
+    use std::sync::atomic::Ordering::Acquire;
+    let slot = std::hash::BuildHasherDefault::<FxHasher>::new().hash_one(shape) as usize % SHAPE_CACHE_SLOTS;
+    let now = SHAPES_ADDED.load(Acquire);
+    let hit = NUMBERS_BY_SHAPE.with_borrow(|(at, slots)| {
+        let (kept, id) = slots.get(slot).copied().flatten().filter(|_| *at == now)?;
+        (kept == *shape).then_some(id)
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    let (at, found) = {
+        let shapes = shapes_read();
+        (SHAPES_ADDED.load(Acquire), shapes.shape_index.get(shape).copied())
+    };
+    let id = found?;
+    NUMBERS_BY_SHAPE.with_borrow_mut(|(filled, slots)| {
+        if *filled != at || slots.is_empty() {
+            slots.clear();
+            slots.resize(SHAPE_CACHE_SLOTS, None);
+            *filled = at;
+        }
+        slots[slot] = Some((*shape, id));
+    });
+    Some(id)
+}
+
 impl ViewShapes {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -1355,6 +1436,7 @@ impl ViewShapes {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
+        SHAPES_ADDED.fetch_add(1, std::sync::atomic::Ordering::Release);
         Some(at)
     }
 }
@@ -1433,6 +1515,7 @@ impl Views {
         if current != generation || self.index.get(&view) != Some(&i) {
             return;
         }
+        FORGOTTEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         self.index.remove(&view);
         self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);
@@ -1444,6 +1527,7 @@ impl Views {
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
+                        FORGOTTEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                         self.list[i as usize].0 = view.clone();
                         i
                     }
@@ -1479,7 +1563,11 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = shapes_read().shape_index.get(&shape).copied();
+                    let known = if shape_cache() {
+                        cached_shape_id(&shape)
+                    } else {
+                        shapes_read().shape_index.get(&shape).copied()
+                    };
                     let shape = known.or_else(|| shapes_write().shape(shape));
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
@@ -1690,6 +1778,8 @@ pub(crate) fn forget_resource(resource: usize, is_buffer: bool) {
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
+    // Before any entry changes, under the write lock ([`view_at`]'s threads read again).
+    FORGOTTEN.fetch_add(1, std::sync::atomic::Ordering::Release);
     let mut removed_any = false;
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
@@ -1727,10 +1817,71 @@ pub(crate) fn forget_resource(resource: usize, is_buffer: bool) {
     let _ = is_buffer;
 }
 
+/// Bumped under [`VIEWS`]'s write lock before any existing table entry is
+/// freed or reused (`forget_resource`, `free_ownerless`, `entry_made`), so
+/// per-thread [`VIEWS_SEEN`] caches stay valid without taking `VIEWS`'s read lock.
+static FORGOTTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether [`view_at`] serves table-backed views from a per-thread cache while
+/// [`FORGOTTEN`] is unchanged (on by default; `VICTORY_THIN_VIEWS=0` disables).
+fn quick_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_VIEWS").is_none_or(|v| v != "0"))
+}
+
+thread_local! {
+    /// Per-thread [`view_at`] cache: `FORGOTTEN` epoch and `(index, generation) -> Option<View>`.
+    static VIEWS_SEEN: std::cell::RefCell<(u64, FastMap<(u32, u32), Option<View>>)> =
+        std::cell::RefCell::new((0, FastMap::default()));
+}
+
+/// Whether the record key `key` (`generation << 32 | entry`, as a host slot
+/// keeps it) still names a live view: false once the view's resource was
+/// released and its entry moved on (`HostHeap::release_stale`).
+#[cfg(windows)]
+pub(crate) fn record_alive(key: u64) -> bool {
+    view_at(key as u32, (key >> 32) as u32).is_some()
+}
+
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
+        0 if quick_views() => {
+            use std::sync::atomic::Ordering::Acquire;
+            let now = FORGOTTEN.load(Acquire);
+            let known = VIEWS_SEEN.with_borrow(|(at, seen)| {
+                if *at == now {
+                    seen.get(&(i, generation)).cloned()
+                } else {
+                    None
+                }
+            });
+            if let Some(found) = known {
+                return found;
+            }
+            let (now, found, in_bounds) = {
+                let views = views_read();
+                // Under the read lock no `forget` runs, so `now` matches `views`.
+                let now = FORGOTTEN.load(Acquire);
+                let entry = views.list.get(i as usize);
+                let found = entry.and_then(|(view, current)| (*current == generation).then(|| view.clone()));
+                // An index past `views.list.len()` can be added by push without
+                // moving `FORGOTTEN`; do not cache that `None`.
+                (now, found, entry.is_some())
+            };
+            if !in_bounds {
+                return found;
+            }
+            VIEWS_SEEN.with_borrow_mut(|(at, seen)| {
+                if *at != now || seen.len() >= 1 << 16 {
+                    seen.clear();
+                    *at = now;
+                }
+                seen.insert((i, generation), found.clone());
+            });
+            found
+        }
         0 => {
             let views = views_read();
             let (view, current) = views.list.get(i as usize)?;
@@ -2523,5 +2674,27 @@ mod tests {
         assert!(!is_inline_constant([0, 0, 0]));
         assert_eq!(constant_record([0, 0, 0]), None);
         assert_eq!(view_from_record([0, 0, 0]), None);
+    }
+
+    #[test]
+    fn cached_shape_ids_answer_as_the_table_does() {
+        let shape = |n: u32| -> Shape {
+            let mut desc = [0u32; 14];
+            (desc[0], desc[1]) = (0x7e57_0000 | n, n.rotate_left(7));
+            (n.is_multiple_of(3), desc, [n; 14])
+        };
+        let ids: Vec<u32> = (0..3 * SHAPE_CACHE_SLOTS as u32)
+            .map(|n| shapes_write().shape(shape(n)).unwrap())
+            .collect();
+        for _ in 0..2 {
+            for (n, &id) in ids.iter().enumerate() {
+                assert_eq!(cached_shape_id(&shape(n as u32)), Some(id));
+            }
+        }
+        let late = shape(u32::MAX);
+        assert_eq!(cached_shape_id(&late), None);
+        let id = shapes_write().shape(late).unwrap();
+        assert_eq!(cached_shape_id(&late), Some(id));
+        assert_eq!(cached_shape_id(&shape(0)), Some(ids[0]));
     }
 }

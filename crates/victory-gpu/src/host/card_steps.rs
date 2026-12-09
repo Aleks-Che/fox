@@ -163,24 +163,86 @@ fn read_behind_placed(does: &mut [Does], written: &[(usize, usize)]) -> usize {
     moved
 }
 
+const PLACED_SOURCE: &str = "a copy at its place in a list reads through upload memory what flights write";
 const PLACED_READER: &str = "a step other than a fill done on the card reads what a copy at its place writes";
 
+/// How a copy at its place in a list that needs flights' bytes (a source read through upload
+/// memory, or a CPU reader behind it) is handled when the card takes the submission's other steps
+/// (`VICTORY_PLACED_WAIT`, default `narrow`; `refuse`: refuse the card's steps and wait for every
+/// flight; `0`: off).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum PlacedWait {
+    Narrow,
+    Refuse,
+    Off,
+}
+
+fn parse_placed_wait(v: Option<&str>) -> PlacedWait {
+    match v.map(str::trim) {
+        Some("refuse") => PlacedWait::Refuse,
+        Some("0") => PlacedWait::Off,
+        _ => PlacedWait::Narrow,
+    }
+}
+
+pub(super) fn placed_wait() -> PlacedWait {
+    static SET: OnceLock<PlacedWait> = OnceLock::new();
+    *SET.get_or_init(|| parse_placed_wait(std::env::var("VICTORY_PLACED_WAIT").ok().as_deref()))
+}
+
+/// Submissions that waited only for a copy at its place's flights since the last line, by why,
+/// and the microseconds waited.
+static PLACED_WAITS: std::sync::Mutex<Vec<(&'static str, u32)>> = std::sync::Mutex::new(Vec::new());
+static PLACED_WAITED_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn count_placed_wait(why: &'static str) {
+    let mut all = PLACED_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    match all.iter_mut().find(|(w, _)| std::ptr::eq(*w, why)) {
+        Some((_, n)) => *n += 1,
+        None => all.push((why, 1)),
+    }
+}
+
+/// Before the submission is prepared: until no flight in the air may write `ranges` (the source
+/// and destination of each copy at its place that needs it, [`Taken::placed_wait`]). Landings
+/// come in order, so this is the last flight that writes them, not the card's other work.
+pub(super) fn wait_for_placed(ranges: &[(usize, usize)]) {
+    let started = std::time::Instant::now();
+    relay_wait(WHY_READ, |line| !ranges.iter().any(|&(from, to)| touches(&line.written, from, to)));
+    PLACED_WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+#[cfg(test)]
 fn placed_read_on_cpu(does: &[Does], written: &[(usize, usize)]) -> bool {
-    does.iter().enumerate().any(|(p, d)| {
+    !placed_read_ranges(does, written).is_empty()
+}
+
+/// The source and destination of each copy at its place that a step behind it reads on the CPU
+/// while flights may write one of them.
+fn placed_read_ranges(does: &[Does], written: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    for (p, d) in does.iter().enumerate() {
         let Does::Placed { dst, src, len } = *d else {
-            return false;
+            continue;
         };
         if !touches(written, src, src + len) && !touches(written, dst, dst + len) {
-            return false;
+            continue;
         }
         let to = (dst, dst + len);
-        does.iter().enumerate().any(|(i, r)| match *r {
+        let read = does[p + 1..].iter().any(|r| match *r {
             Does::Read { from, to: end, .. } => meet((from, end), to),
-            Does::Copy { src, len: n, .. } | Does::Fill { src, len: n, .. } => meet((src, src + n), to),
-            Does::Placed { src, len: n, .. } => i != p && meet((src, src + n), to),
+            Does::Copy { src, len: n, asked: false, .. } | Does::Fill { src, len: n, asked: false, .. } => {
+                meet((src, src + n), to)
+            }
+            Does::Placed { src, len: n, .. } => meet((src, src + n), to),
             _ => false,
-        })
-    })
+        });
+        if read {
+            ranges.push((src, src + len));
+            ranges.push(to);
+        }
+    }
+    ranges
 }
 
 /// Why [`plan`] refuses for [`place`].
@@ -388,11 +450,11 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                     }));
                 }
                 for &i in &flight.order {
-                    for &(_, at, [row, rows, pitch]) in &flight.lists[i].host().deferred().backs {
+                    for &(_, at, shape) in &flight.lists[i].host().deferred().backs {
                         out.push(Writer {
                             shadow: None,
                             from: at,
-                            to: at + rows.saturating_sub(1) * pitch + row,
+                            to: at + shape.guest_bytes(),
                             copy: false,
                         });
                     }
@@ -1038,7 +1100,7 @@ enum To {
 /// so, unless this is the `first` level), the others in the common state,
 /// as the submission's lists expect them.
 fn record(
-    first: bool,
+    first_uav: Option<&[&ID3D12Resource]>,
     list: &ID3D12GraphicsCommandList,
     between: &ID3D12Resource,
     reads: &[(&ID3D12Resource, u64, u64, u64)],
@@ -1066,37 +1128,18 @@ fn record(
     // them. The buffers start in the common state (the list is the first of
     // its call) and are promoted by their first use.
     unsafe {
-        if first {
-            // What earlier lists' shaders wrote, first. With narrow barriers,
-            // flush only the deduplicated source buffers copied below instead
-            // of stalling unrelated render targets and compute shaders.
-            if place::narrow_groups() && !sources.is_empty() {
-                let mut uavs: Vec<D3D12_RESOURCE_BARRIER> = sources
+        if let Some(extra_uav) = first_uav {
+            // What earlier lists' shaders wrote to the buffers these levels
+            // read or overwrite, first.
+            let uav = crate::host::scoped_uav_barriers(
+                sources
                     .iter()
-                    .map(|b| D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(Some((*b).clone())),
-                            }),
-                        },
-                    })
-                    .collect();
-                list.ResourceBarrier(&uavs);
-                for b in &mut uavs {
-                    std::mem::ManuallyDrop::drop(&mut (*b.Anonymous.UAV).pResource);
-                }
-            } else {
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                            pResource: std::mem::ManuallyDrop::new(None),
-                        }),
-                    },
-                }]);
+                    .copied()
+                    .chain(dests.iter().copied())
+                    .chain(extra_uav.iter().copied()),
+            );
+            if !uav.is_empty() {
+                list.ResourceBarrier(&uav);
             }
         } else {
             list.ResourceBarrier(&[transition(between, constants, dest)]);
@@ -1192,6 +1235,7 @@ unsafe impl Send for RecordPlan {}
 
 /// Records `plan` into an open D3D12 graphics command list.
 pub(super) fn record_plan(list: &ID3D12GraphicsCommandList, plan: &RecordPlan) {
+    let all_bufs: Vec<&ID3D12Resource> = plan.buffers.iter().collect();
     for (idx, level) in plan.levels.iter().enumerate() {
         let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = level
             .reads
@@ -1203,7 +1247,13 @@ pub(super) fn record_plan(list: &ID3D12GraphicsCommandList, plan: &RecordPlan) {
             .iter()
             .map(|&(buf, offset, at, len)| (&plan.buffers[buf as usize], offset, at, len))
             .collect();
-        record(idx == 0, list, &plan.between, &reads, &writes);
+        record(
+            (idx == 0).then_some(all_bufs.as_slice()),
+            list,
+            &plan.between,
+            &reads,
+            &writes,
+        );
     }
 }
 
@@ -1216,11 +1266,19 @@ pub(super) struct Taken {
     copied: Vec<(Arc<Shadow>, usize, usize)>,
     slots: Option<Slots>,
     record: Option<RecordPlan>,
+    /// What the submission still waits for before it is prepared ([`wait_for_placed`]): the
+    /// source and destination of copies at their place that need flights' bytes.
+    placed_wait: Vec<(usize, usize)>,
 }
 
 impl Taken {
     pub(super) fn list(&self) -> &HostList {
         &self.own.list
+    }
+
+    /// See [`Taken::placed_wait`]'s field.
+    pub(super) fn placed_wait(&self) -> &[(usize, usize)] {
+        &self.placed_wait
     }
 
     /// Takes deferred slot writes to be executed on the sender thread
@@ -1308,9 +1366,35 @@ impl Host {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let mut fills: Vec<(usize, FillTo)> = Vec::new();
         let (mut does, steps, has_placed) = does_of(written, runs, Some(&mut fills));
+        let mode = placed_wait();
+        let mut placed_wait: Vec<(usize, usize)> = Vec::new();
+        let mut why_wait: Option<&'static str> = None;
+        if mode != PlacedWait::Off && has_placed {
+            for list in runs {
+                for step in &list.deferred().copies {
+                    if let Step::Placed(p) = step
+                        && matches!(p.waits(written), super::place::Waits::Yes)
+                    {
+                        if mode == PlacedWait::Refuse {
+                            return Err(PLACED_SOURCE);
+                        }
+                        placed_wait.push((p.src, p.src + p.len));
+                        placed_wait.push((p.dst, p.dst + p.len));
+                        why_wait = Some(PLACED_SOURCE);
+                    }
+                }
+            }
+        }
         let by_source = has_placed && placed_reads() && read_behind_placed(&mut does, written) > 0;
-        if by_source && placed_read_on_cpu(&does, written) {
-            return Err(PLACED_READER);
+        if mode != PlacedWait::Off && has_placed {
+            let read = placed_read_ranges(&does, written);
+            if !read.is_empty() {
+                if mode == PlacedWait::Refuse {
+                    return Err(PLACED_READER);
+                }
+                placed_wait.extend(read);
+                why_wait.get_or_insert(PLACED_READER);
+            }
         }
         let by_order = placed_order() || by_source;
         let mut by_order_helped = false;
@@ -1323,6 +1407,9 @@ impl Host {
         let chosen = chosen?;
         if chosen.is_empty() {
             return Ok(None);
+        }
+        if let Some(why) = why_wait {
+            count_placed_wait(why);
         }
         spent.next("steps on the card: what holds their bytes");
         let mut writers = WriterIndex::new({
@@ -1561,6 +1648,19 @@ impl Host {
                 levels: plan_levels,
             })
         } else {
+            let mut later_uav: Vec<&ID3D12Resource> = Vec::new();
+            if levels > 0 {
+                for s in read_spans.iter().filter(|s| s.level > 0) {
+                    later_uav.push(&shadows[read_from[s.first] as usize].buffer);
+                }
+                for op in ops.iter().filter(|op| op.level > 0) {
+                    match &op.to {
+                        To::Copy(to, _) => later_uav.push(&to.buffer),
+                        To::Buffer(buffer) => later_uav.push(buffer),
+                        To::Slot(..) | To::Slots(..) => {}
+                    }
+                }
+            }
             for level in 0..=levels {
                 let reads: Vec<(&ID3D12Resource, u64, u64, u64)> = read_spans
                     .iter()
@@ -1579,7 +1679,13 @@ impl Host {
                         To::Slot(..) | To::Slots(..) => {}
                     }
                 }
-                record(level == 0, &own.list.list, &own.between, &reads, &writes);
+                record(
+                    (level == 0).then_some(later_uav.as_slice()),
+                    &own.list.list,
+                    &own.between,
+                    &reads,
+                    &writes,
+                );
             }
             own.list.close();
             None
@@ -1688,6 +1794,7 @@ impl Host {
             copied,
             slots,
             record: deferred_record,
+            placed_wait,
         }))
     }
 
@@ -1749,6 +1856,20 @@ fn noted(ops: &[Op], shadows: &[Arc<Shadow>]) {
 pub(super) fn log(frames: f64) {
     if stage() == 0 {
         return;
+    }
+    let waits = std::mem::take(&mut *PLACED_WAITS.lock().unwrap_or_else(|e| e.into_inner()));
+    let waited_ms = PLACED_WAITED_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+    if !waits.is_empty() || waited_ms > 0.0 {
+        let all: Vec<String> = waits
+            .iter()
+            .map(|(why, n)| format!("{:.2} {why}", f64::from(*n) / frames))
+            .collect();
+        tracing::info!(
+            "submissions whose steps the card took that waited only for the flights of a copy at its place, per frame \
+             (VICTORY_PLACED_WAIT={:?}): {}; {waited_ms:.2} ms waited",
+            placed_wait(),
+            if all.is_empty() { "none".to_owned() } else { all.join("; ") }
+        );
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let reads = READS.swap(0, Ordering::Relaxed) as f64 / frames;
@@ -2032,14 +2153,14 @@ mod tests {
         let own = host.own_list().unwrap();
         // Within `a` (there and back), from `a` to `b`, and a read alone.
         record(
-            true,
+            Some(&[&b]),
             &own.list.list,
             &own.between,
             &[(&a, 33, 0, 100), (&a, 2000, 256, 100), (&a, 5001, 512, 7), (&a, 9, 1024, 4)],
             &[(&a, 2000, 0, 100), (&a, 33, 256, 100), (&b, 77, 512, 7)],
         );
         // A level behind it, of what it wrote.
-        record(false, &own.list.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
+        record(None, &own.list.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
         own.list.close();
         // A list behind it that uses the buffers in other ways.
         let next = host.new_list().unwrap();
@@ -2265,5 +2386,32 @@ mod tests {
         assert!(bounded_end <= 4096, "bounded end {bounded_end} exceeded 4096");
         assert!(bounded_spans.len() >= 16);
         assert!(wide.iter().all(|p| p.at.is_multiple_of(256)));
+    }
+}
+
+#[cfg(test)]
+mod placed_wait_tests {
+    use super::*;
+
+    #[test]
+    fn parse_placed_wait_modes() {
+        assert_eq!(parse_placed_wait(None), PlacedWait::Narrow);
+        assert_eq!(parse_placed_wait(Some("narrow")), PlacedWait::Narrow);
+        assert_eq!(parse_placed_wait(Some("refuse")), PlacedWait::Refuse);
+        assert_eq!(parse_placed_wait(Some("0")), PlacedWait::Off);
+    }
+
+    #[test]
+    fn a_reader_behind_a_copy_whose_source_is_written_is_flagged() {
+        let written = [(0x9000, 0x9200)];
+        let does = vec![
+            Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200 },
+            Does::Fill { src: 0x1080, len: 0x40, asked: false, to: false },
+        ];
+        assert!(placed_read_on_cpu(&does, &written));
+        let on_card = vec![does[0], Does::Fill { src: 0x1080, len: 0x40, asked: true, to: true }];
+        assert!(!placed_read_on_cpu(&on_card, &written));
+        let ahead = vec![does[1], does[0]];
+        assert!(!placed_read_on_cpu(&ahead, &written));
     }
 }

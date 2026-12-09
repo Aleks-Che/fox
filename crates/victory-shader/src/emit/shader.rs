@@ -33,6 +33,17 @@ pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// 64-bit entry holds the title slot count, followed by one address per
 /// title slot and a zero address for an out-of-range index.
 pub const SLOT_VIEW_ADDRESSES: u8 = 250;
+/// The program's constant table ([`super::HostShader::code_table`]): a raw
+/// root SRV (`t<SLOT_CODE_TABLE>` in [`ROOT_CBV_SPACE`]) the host fills once
+/// per shader. Kept in the shader as an internal constant array, the table
+/// becomes a per-thread array on the host (SPIR-V `Private`); read at a
+/// computed index, NVIDIA's driver puts it in scratch memory and reserves
+/// that scratch for every thread the card can hold, about 125 MB per KB of
+/// table, never given back. The title's hair strand and fog raymarch
+/// programs (17-21 KB tables) took 4.3 GB of a 16 GB card that way.
+/// `VICTORY_CODE_TABLE_PRIVATE=1` keeps the old form.
+/// (Assigned slot 249 on `windows10` to avoid colliding with `SLOT_VIEW_ADDRESSES = 250`.)
+pub const SLOT_CODE_TABLE: u8 = 249;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -87,6 +98,15 @@ pub const SLOT_MEET: u8 = 252;
 pub const SLOT_PAIR_MISSES: u8 = 250;
 /// Entries of the [`SLOT_PAIR_MISSES`] buffer (two dwords each).
 pub const PAIR_MISS_ENTRIES: u32 = 256;
+/// Root UAV `u<SLOT_WAVE_SCRATCH>` in [`ROOT_CBV_SPACE`]: per-group scratch
+/// buffer ([`WAVE_SCRATCH_BYTES`] bytes per thread group) used when a wave64
+/// compute shader with full 32 KiB LDS lowers under `VICTORY_LDS_LOCKSTEP` and
+/// spills its wave-rendezvous / exchange dwords out of group-shared memory.
+/// (Assigned slot 249 on `windows10` to avoid colliding with `SLOT_SAMPLED = 251`
+/// and `SLOT_PAIR_MISSES = 250`.)
+pub const SLOT_WAVE_SCRATCH: u8 = 249;
+/// Bytes reserved per thread group in [`SLOT_WAVE_SCRATCH`].
+pub const WAVE_SCRATCH_BYTES: u32 = 512;
 
 /// The 32-bit key a translated program notes in [`SLOT_PAIR_MISSES`] by: the
 /// FNV-1a hash of its container's bytes, which the host computes the same way
@@ -147,6 +167,12 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// console's `OMSetSampleMaskX` gives 16 sample bits a pixel; a host target of
 /// one sample keeps a pixel when its sample 0 bit is set.
 pub const USER_PIXEL_MASK: u32 = 0x108;
+/// `RootType::Other` code of a user-data dword the host sets for dispatches of
+/// shaders binding [`SLOT_WAVE_SCRATCH`]: dispatch X group count.
+pub const USER_GROUPS_X: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host sets for dispatches of
+/// shaders binding [`SLOT_WAVE_SCRATCH`]: dispatch Y group count.
+pub const USER_GROUPS_Y: u32 = 0x10a;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -625,12 +651,24 @@ impl Shader {
         }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        self.m.settle_meets();
+        // Atomic subtractions as loops, on the hosts that need them
+        // (`atomic_sub_loops`): here, which every translation passes, before
+        // the flags are read from the module (no feature comes or goes with
+        // the loops).
+        let sub_loops = super::atomic_sub_loops();
+        if sub_loops {
+            self.m.atomic_subtracts();
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            if sub_loops {
+                self.m.atomic_subtracts();
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),

@@ -42,9 +42,12 @@ pub mod dxgi;
 #[cfg(windows)]
 mod external;
 pub mod fence;
+pub(crate) mod fetchmem;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
+#[cfg(windows)]
+pub(crate) mod gpudetile;
 #[cfg(windows)]
 mod heap;
 #[cfg(windows)]
@@ -72,6 +75,8 @@ pub mod pipeline;
 mod picked;
 #[cfg(windows)]
 mod pool;
+#[cfg(windows)]
+pub(crate) mod pooled;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
@@ -92,11 +97,17 @@ mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
+pub(crate) mod shader_sources;
+#[cfg(windows)]
+pub(crate) mod shaders;
+#[cfg(windows)]
 mod memory;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
 pub mod streamline;
+#[cfg(windows)]
+pub(crate) mod tilepool;
 #[cfg(windows)]
 mod tiles;
 pub mod signature;
@@ -120,6 +131,53 @@ mod texback;
 #[cfg(windows)]
 pub use host::on_failure;
 pub use host::log_defrag_counters;
+
+/// Reserves contiguous upload staging address space early at startup before the
+/// title fragments virtual memory.
+pub fn reserve_upload_space() {
+    #[cfg(windows)]
+    {
+        upload::reserve_early();
+    }
+}
+
+/// Records title-side virtual memory protection changes (`VirtualProtect` /
+/// `VirtualAlloc`) for GPU shadow tracking.
+pub fn title_memory_protection(at: usize, len: usize, protect: u32) {
+    #[cfg(windows)]
+    {
+        shadow::note_memory_protection(at, len, protect);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (at, len, protect);
+    }
+}
+
+/// Notes streamed writes to title memory (e.g. DirectStorage / file reads) so
+/// watch/shadow views stay coherent.
+pub fn stream_memory_written(at: usize, len: usize, all_views: bool) {
+    #[cfg(windows)]
+    {
+        watch::stream_written(at, len, all_views);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (at, len, all_views);
+    }
+}
+
+/// Build fingerprint of the shader translator and its dependencies.
+pub fn translator_stamp() -> String {
+    #[cfg(windows)]
+    {
+        shader_cache::translator_stamp()
+    }
+    #[cfg(not(windows))]
+    {
+        String::new()
+    }
+}
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).
@@ -149,3 +207,8 @@ pub use watch::{
     title_memory_splitting, title_memory_unmapping, title_memory_written,
     title_placeholder_reserved, use_lazy_views, use_soft_views, writing as kernel_will_write,
 };
+
+#[cfg(test)]
+mod lockfile {
+    include!("../lockfile.rs");
+}

@@ -430,8 +430,231 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
     let priority = if as_set { priority } else { title_priority(priority) };
-    // SAFETY: the title passes a thread handle.
-    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+    #[cfg(windows)]
+    {
+        // SAFETY: the title passes a thread handle.
+        unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (thread, priority);
+        1
+    }
+}
+
+/// How the title's thread affinities are applied (`VICTORY_TITLE_AFFINITY`):
+/// `fast` (the default) maps the title's processor numbers onto the host's
+/// fastest processors first, `free` leaves the title's threads to the host's
+/// scheduler, `keep` applies them as asked.
+///
+/// The title pins its threads by processor number as on the console's eight
+/// identical cores; on hybrid CPUs (P-cores + E-cores), `fast` places the
+/// title's low processor numbers onto the fastest cores first. Where all cores
+/// are alike, the order is unchanged.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TitleAffinity {
+    Fast,
+    Free,
+    Keep,
+}
+
+#[cfg(windows)]
+fn title_affinity() -> TitleAffinity {
+    static MODE: std::sync::OnceLock<TitleAffinity> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("VICTORY_TITLE_AFFINITY")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("free") => TitleAffinity::Free,
+            Some("keep") => TitleAffinity::Keep,
+            _ => TitleAffinity::Fast,
+        }
+    })
+}
+
+/// The host's logical processors of group 0, fastest first: by efficiency
+/// class (higher is faster), then by number; and how many are of the fastest
+/// kind. `None` if they could not be read.
+#[cfg(windows)]
+fn fast_first() -> Option<(&'static [u8], usize)> {
+    static ORDER: std::sync::OnceLock<Option<(Vec<u8>, usize)>> = std::sync::OnceLock::new();
+    ORDER
+        .get_or_init(|| {
+            use windows_sys::Win32::System::SystemInformation::{
+                GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+            };
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let mut bytes = 0u32;
+            // SAFETY: a size query, then the call into a buffer of that size.
+            unsafe {
+                GetSystemCpuSetInformation(
+                    std::ptr::null_mut(),
+                    0,
+                    &mut bytes,
+                    GetCurrentProcess(),
+                    0,
+                )
+            };
+            let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+            // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
+            let ok = unsafe {
+                GetSystemCpuSetInformation(
+                    buffer.as_mut_ptr().cast(),
+                    bytes,
+                    &mut bytes,
+                    GetCurrentProcess(),
+                    0,
+                )
+            };
+            if ok == 0 {
+                return None;
+            }
+            let mut cores = Vec::new();
+            let mut at = 0usize;
+            while at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+                // SAFETY: a record inside the buffer; each says its own size.
+                let info = unsafe {
+                    &*(buffer
+                        .as_ptr()
+                        .cast::<u8>()
+                        .add(at)
+                        .cast::<SYSTEM_CPU_SET_INFORMATION>())
+                };
+                if info.Size == 0 {
+                    break;
+                }
+                // SAFETY: the record's type is CpuSet (the only one there is).
+                let set = unsafe { &info.Anonymous.CpuSet };
+                if set.Group == 0 {
+                    cores.push((set.LogicalProcessorIndex, set.EfficiencyClass));
+                }
+                at += info.Size as usize;
+            }
+            Some((order_fast_first(&cores), fastest(&cores)))
+        })
+        .as_ref()
+        .map(|(order, fast)| (order.as_slice(), *fast))
+}
+
+/// Logical processor numbers ordered fastest first (stable by number), from
+/// `(number, efficiency class)` pairs.
+fn order_fast_first(cores: &[(u8, u8)]) -> Vec<u8> {
+    let mut cores = cores.to_vec();
+    cores.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    cores.into_iter().map(|c| c.0).collect()
+}
+
+/// How many of the host's logical processors are of its fastest kind (the
+/// highest efficiency class): all of them where they are alike.
+fn fastest(cores: &[(u8, u8)]) -> usize {
+    let top = cores.iter().map(|c| c.1).max();
+    cores.iter().filter(|c| Some(c.1) == top).count()
+}
+
+/// `VICTORY_TITLE_SLOW_SPREAD=1` (with `fast` affinity): a pool of title
+/// processors (more than one) that lands on slow cores may run on any slow core
+/// ([`spread_mask`]).
+#[cfg(windows)]
+fn title_slow_spread() -> bool {
+    // PHASE2_HOOK: if A/B live switch support is added, check victory_gpu::switched("VICTORY_TITLE_SLOW_SPREAD").
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TITLE_SLOW_SPREAD").is_some_and(|v| v == "1"))
+}
+
+/// [`remap_mask`], except that a pool of title processors (more than one)
+/// past the `fast` first of `order` may run on any processor past them: on
+/// the slow cores together. A thread pinned to one processor stays on its one
+/// core.
+fn spread_mask(mask: usize, order: &[u8], fast: usize) -> usize {
+    if mask.count_ones() < 2 {
+        return remap_mask(mask, order);
+    }
+    let slow = order
+        .iter()
+        .skip(fast)
+        .filter(|&&p| u32::from(p) < usize::BITS)
+        .fold(0usize, |m, &p| m | 1 << p);
+    let mut out = 0usize;
+    for i in 0..usize::BITS as usize {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        out |= if i >= fast && i < order.len() {
+            slow
+        } else {
+            remap_mask(1 << i, order)
+        };
+    }
+    out
+}
+
+/// The title's processor mask with its processor `i` taken as the `i`-th of
+/// `order`; bits past `order` stay as they are.
+fn remap_mask(mask: usize, order: &[u8]) -> usize {
+    let mut out = 0usize;
+    for i in 0..usize::BITS as usize {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let to = order.get(i).map_or(i, |&p| p as usize);
+        if to < usize::BITS as usize {
+            out |= 1 << to;
+        }
+    }
+    out
+}
+
+/// [`title_affinity`] and [`title_slow_spread`].
+#[cfg(windows)]
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *const windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+    previous: *mut windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+) -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        GetThreadGroupAffinity, SetThreadGroupAffinity as host_set,
+    };
+    let mode = title_affinity();
+    if affinity.is_null() || mode == TitleAffinity::Keep {
+        // SAFETY: the title's arguments, as given.
+        return unsafe { host_set(thread, affinity, previous) };
+    }
+    if mode == TitleAffinity::Free {
+        if !previous.is_null() {
+            // SAFETY: the title's thread handle and its out pointer.
+            return unsafe { GetThreadGroupAffinity(thread, previous) };
+        }
+        return 1;
+    }
+    // SAFETY: the title passes a valid affinity to read.
+    let mut asked = unsafe { *affinity };
+    if asked.Group == 0
+        && let Some((order, fast)) = fast_first()
+    {
+        let mapped = if title_slow_spread() {
+            spread_mask(asked.Mask, order, fast)
+        } else {
+            remap_mask(asked.Mask, order)
+        };
+        static SAID: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.len() < 64 && !said.contains(&asked.Mask) {
+            said.push(asked.Mask);
+            tracing::info!(
+                asked = format_args!("{:#x}", asked.Mask),
+                given = format_args!("{mapped:#x}"),
+                "a title thread asks for these processors (logged once per mask)"
+            );
+        }
+        drop(said);
+        if mapped != 0 {
+            asked.Mask = mapped;
+        }
+    }
+    // SAFETY: the title's thread handle and out pointer, our copy of its affinity.
+    unsafe { host_set(thread, &asked, previous) }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -442,6 +665,7 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -469,6 +693,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            #[cfg(windows)]
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }
@@ -827,5 +1053,31 @@ mod tests {
             let last = unsafe { windows_sys::Win32::Foundation::GetLastError() };
             assert_eq!(last, ERROR_INSUFFICIENT_BUFFER);
         }
+    }
+
+    #[test]
+    fn fast_cores_come_first_and_slow_pools_spread_across_slow_cores() {
+        let fast = [0u8, 1, 6, 7, 8, 9, 18, 19];
+        let cores: Vec<(u8, u8)> = (0..20u8)
+            .map(|p| (p, u8::from(fast.contains(&p))))
+            .collect();
+        let order = order_fast_first(&cores);
+        let n = fastest(&cores);
+        assert_eq!(n, 8);
+        assert_eq!(&order[..8], &fast);
+        // Past the host's processors a bit stays where it is.
+        assert_eq!(remap_mask(1 << 40, &order), 1 << 40);
+        // Slow cores are 2-5 and 10-17.
+        let slow = 0x3_FC3C;
+        assert_eq!(spread_mask(0x1F00, &order, n), slow);
+        // A single-core pin stays on its single core.
+        assert_eq!(spread_mask(1 << 13, &order, n), remap_mask(1 << 13, &order));
+        // A fast-only pool stays one-to-one on the fast cores.
+        assert_eq!(spread_mask(0x00FF, &order, n), remap_mask(0x00FF, &order));
+        // When all cores are alike, nothing spreads.
+        let alike: Vec<(u8, u8)> = (0..8u8).map(|p| (p, 0)).collect();
+        let alike_order = order_fast_first(&alike);
+        assert_eq!(fastest(&alike), 8);
+        assert_eq!(spread_mask(0xF0, &alike_order, 8), 0xF0);
     }
 }

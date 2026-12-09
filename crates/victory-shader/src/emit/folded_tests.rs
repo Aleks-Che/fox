@@ -157,6 +157,7 @@ fn folded(native: &NativeProgram) -> HostShader {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        code_table: lowered.code_table,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -607,6 +608,7 @@ fn two_dimensional_groups_of_several_host_waves_give_every_console_thread_once()
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        code_table: lowered.code_table,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -673,6 +675,7 @@ fn a_barrier_inside_a_branch_on_exec_still_waits_for_the_group() {
         root_srvs: lowered.root_srvs,
         root_uavs: lowered.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        code_table: lowered.code_table,
     };
     if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
         let mut copy = shader.dxil.clone();
@@ -1071,4 +1074,94 @@ fn a_folded_program_using_all_32_kib_of_lds_fits_without_the_wave_counter() {
     }
     let Some(out) = run(&shader, &[], 128 * 2) else { return };
     check(&out, 128, 2, |t, j| if j == 0 { t as u32 % 64 } else { 127 - t as u32 }, &["console lane", "LDS of thread 127 - t"]);
+}
+
+#[test]
+fn fits_host_regs_respects_255_register_ceiling() {
+    assert!(crate::fold::fits_host_regs(0));
+    assert!(crate::fold::fits_host_regs(82));
+    assert!(crate::fold::fits_host_regs(126));
+    assert!(!crate::fold::fits_host_regs(127));
+    assert!(!crate::fold::fits_host_regs(129));
+}
+
+#[test]
+fn emit_strict_prefers_exact_wave32_over_fold_and_defers_over_255_vgpr_fold() {
+    let translate_strict = |native: &NativeProgram| -> HostShader {
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), parts: Vec::new() };
+        let p = crate::spill::build(native).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, native).expect("io::raise");
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let shader = super::emit_strict(&c, native, &p, &st, &io, &res);
+        lower::TEST_HOST_WAVE.set(was);
+        shader.expect("emit_strict")
+    };
+
+    // Stuck on initial pass due to an early-out before a uniform first-lane read,
+    // but lowers cleanly and exactly via `without early-outs` without folding.
+    let mut exact_code = Code::default();
+    exact_code.vop2("v_lshlrev_b32", 5, int(2), 0);
+    exact_code.vopc("v_cmpx_gt_u32", int(32), 0);
+    exact_code.branch("s_cbranch_execz", "end");
+    exact_code.a.vop1("v_readfirstlane_b32", 12, vgpr(0));
+    exact_code.a.vop1("v_mov_b32", 1, sgpr(12));
+    exact_code.store(1, 5, 0);
+    exact_code.label("end");
+    let exact_native = native(&exact_code.words(), 64, 0);
+    let exact_shader = translate_strict(&exact_native);
+    let exact_folded = folded_as_translated(&exact_native);
+    assert_ne!(
+        exact_shader.dxil, exact_folded.dxil,
+        "exact non-folded Wave32 path should take precedence over folding"
+    );
+
+    // Program in a 128-thread group reading a 64-lane ballot inside a divergent
+    // loop: cannot take any exact non-folded Wave32 form, so it folds when within
+    // 255 host regs and defers past APPROXIMATE when > 126 VGPRs.
+    let mut approx_code = Code::default();
+    approx_code.vop2("v_lshlrev_b32", 5, int(2), 0);
+    approx_code.a.vop1("v_mov_b32", 2, vgpr(0));
+    approx_code.label("loop");
+    approx_code.a.vop3("v_cmp_lt_u32", 12, 0, &[vgpr(2), int(20)]);
+    approx_code.a.vop1("v_mov_b32", 1, sgpr(13));
+    approx_code.vop2("v_sub_nc_u32", 2, int(1), 2);
+    approx_code.vopc("v_cmpx_gt_u32", int(0), 2);
+    approx_code.branch("s_cbranch_execnz", "loop");
+    approx_code.store(1, 5, 0);
+    let approx_words = approx_code.words();
+    let small_native = native(&approx_words, 128, 0);
+    let small_shader = translate_strict(&small_native);
+    let small_folded = folded_as_translated(&small_native);
+    assert_eq!(
+        small_shader.dxil, small_folded.dxil,
+        "approximate-only program within 255 host regs should still fold"
+    );
+
+    if crate::fold::enabled() {
+        let mut big_native = native(&approx_words, 128, 0);
+        big_native.vgprs = 129;
+        let big_shader = translate_strict(&big_native);
+        assert_ne!(
+            big_shader.dxil, small_folded.dxil,
+            "program whose folded form exceeds 255 host regs should not eagerly fold ahead of local waves"
+        );
+    }
+}
+
+/// The loop of [`super::folded_join_tests::first_lane_loop`] on the host: the header's EXEC
+/// join takes a join of EXEC over the back edge, and the first lane's count must reach s2
+/// (s3 above s0 keeps that lane in every iteration). With s1 at most 32 no lane of the upper
+/// half ever runs: read as zero there, the lower half's EXEC dword sends the first-lane read
+/// to the upper half's counters, which stay 0, and the loop runs to its limit without a store.
+#[test]
+fn a_folded_first_lane_loop_counts_through_a_mask_join_on_its_back_edge() {
+    let native = super::folded_join_tests::first_lane_loop();
+    for shader in [folded(&native), folded_as_translated(&native)] {
+        for constants in [[0, 16, 4, 8], [0, 32, 7, 16], [8, 32, 6, 20], [32, 64, 4, 48], [0, 64, 5, 64]] {
+            let Some(out) = run(&shader, &constants, 64) else { return };
+            check(&out, 64, 1, |_, _| constants[2], &["first active lane's count"]);
+        }
+    }
 }

@@ -139,3 +139,99 @@ pub fn run_upscaler_check(cfg: &LauncherConfig, launcher_dir: &Path) -> Result<S
         .map_err(|e| format!("Не удалось запустить проверку DLSS: {e}"))?;
     Ok("Открыто окно проверки NVIDIA Streamline / DLSS / FrameGen.".to_owned())
 }
+
+/// Summary returned by `victory.exe caches [--delete]`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CacheCleanReport {
+    pub current_stamp: String,
+    pub total_bytes: u64,
+    pub total_count: usize,
+    pub deleted_bytes: u64,
+    pub deleted_count: usize,
+}
+
+fn parse_caches_output(stdout: &str) -> CacheCleanReport {
+    let mut report = CacheCleanReport::default();
+    for line in stdout.lines() {
+        let mut parts = line.split_whitespace();
+        match parts.next() {
+            Some("current") => {
+                if let Some(stamp) = parts.next() {
+                    report.current_stamp = stamp.to_owned();
+                }
+            }
+            Some("total") => {
+                if let (Some(b), Some(c)) = (parts.next(), parts.next()) {
+                    report.total_bytes = b.parse().unwrap_or(0);
+                    report.total_count = c.parse().unwrap_or(0);
+                }
+            }
+            Some("deleted") => {
+                if let (Some(b), Some(c)) = (parts.next(), parts.next()) {
+                    report.deleted_bytes = b.parse().unwrap_or(0);
+                    report.deleted_count = c.parse().unwrap_or(0);
+                }
+            }
+            _ => {}
+        }
+    }
+    report
+}
+
+/// Inspects or deletes stale shader cache folders from other translator builds
+/// (`victory.exe caches [--delete]`). Active build cache, pipelines, patched
+/// images, and save data are never touched.
+pub fn run_caches_command(
+    cfg: &LauncherConfig,
+    launcher_dir: &Path,
+    delete: bool,
+) -> Result<CacheCleanReport, String> {
+    let victory_exe = find_victory_exe(launcher_dir).ok_or_else(|| {
+        "Не найден victory-3d-rtx-pareto-residency.exe или victory.exe.".to_owned()
+    })?;
+    let work_dir = victory_exe.parent().unwrap_or(launcher_dir);
+    let env = cfg.build_env(launcher_dir);
+    let mut cmd = Command::new(&victory_exe);
+    cmd.current_dir(work_dir).arg("caches");
+    if delete {
+        cmd.arg("--delete");
+    }
+    apply_clean_env(&mut cmd, &env);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Не удалось выполнить команду caches: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "Команда caches завершилась с ошибкой ({:?}): {}",
+            output.status.code(),
+            stderr.trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_caches_output(&stdout))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_caches_output_with_tracing_lines() {
+        let sample = "\
+2026-12-09T07:27:56.220580Z  INFO victory_hle::modules::xmem: address space below 4 GiB kept\n\
+current t-a42ba4728dacddc4\n\
+other 4398721 00\n\
+other 5430284 01\n\
+total 979147173 256\n\
+deleted 979147173 256\n";
+        let r = parse_caches_output(sample);
+        assert_eq!(r.current_stamp, "t-a42ba4728dacddc4");
+        assert_eq!(r.total_bytes, 979_147_173);
+        assert_eq!(r.total_count, 256);
+        assert_eq!(r.deleted_bytes, 979_147_173);
+        assert_eq!(r.deleted_count, 256);
+    }
+}

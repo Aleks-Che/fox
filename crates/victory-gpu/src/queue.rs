@@ -244,12 +244,15 @@ fn submit_split(this: This, lists: &[This]) {
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
         host.execute(&now);
-        // They have run: their descriptor tables' slots are free again, as
-        // in `submit_cut` (which does this after the same call, for the
-        // same reason: the lists are not detached here, so nothing else
-        // gives their fresh tables' dynamic slots back before the title
-        // resets them).
-        crate::list::tables_done(&lists[..cut]);
+        // They have run: their descriptor tables' slots are free again, as in
+        // `submit_cut` after the same call. (Not a list named again among those
+        // held: it runs again later.)
+        let ran: Vec<This> = lists[..cut]
+            .iter()
+            .copied()
+            .filter(|l| !lists[cut..].contains(l))
+            .collect();
+        crate::list::tables_done(&ran);
     }
     if cut < lists.len() {
         static SEEN: AtomicU64 = AtomicU64::new(0);
@@ -800,6 +803,25 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     let _ = (this, value);
     S_OK
 }
+/// SuspendX `(flags)`: the title suspends its queues before the process is
+/// suspended (when its window closes or loses focus), and takes the submitted
+/// work as done. On the host the queue keeps running; what was submitted is
+/// sent and the flights in the air are waited for, as for a fence the title
+/// blocks on.
+extern "system" fn suspend_x(_: This, _flags: u32) -> HRESULT {
+    #[cfg(windows)]
+    {
+        before_sync();
+        crate::host::settle_for_fence();
+    }
+    S_OK
+}
+
+/// ResumeX: the queue takes submissions again; it never stopped here.
+extern "system" fn resume_x(_: This) -> HRESULT {
+    S_OK
+}
+
 /// Ticks per second of GPU timestamps (see [`Written::GpuTimestamp`]).
 extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
     if out.is_null() {
@@ -820,6 +842,11 @@ pub(crate) enum Written {
     GpuTimestamp,
     /// The CPU's performance counter.
     SystemTimestamp,
+    /// A measured occlusion result in a host list's read-back buffer at `address`
+    /// (the list has run), or `fallback` ("visible") if the device was lost
+    /// (`VICTORY_QUERIES=1`).
+    #[cfg(windows)]
+    Measured { address: usize, fallback: u64 },
 }
 
 impl Written {
@@ -836,6 +863,20 @@ impl Written {
                 as_loaded(now, at as usize, gpu_load())
             }
             Written::SystemTimestamp => system_timestamp(),
+            #[cfg(windows)]
+            Written::Measured { address, fallback } => {
+                use crate::query::occlusion;
+                if occlusion::device_lost() {
+                    occlusion::late(occlusion::Late::Lost);
+                    fallback
+                } else {
+                    // SAFETY: the host list's read-back slot, written by its resolve; the list has
+                    // run and is not reset before its writes are done.
+                    let value = unsafe { (address as *const u64).read_volatile() };
+                    occlusion::answered(value);
+                    value
+                }
+            }
         };
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::timeline::told("written when its list had run", at as usize, value);
@@ -1185,6 +1226,8 @@ extern "system" fn copy_page_mappings(
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
     let mut ok = true;
+    // What failed, by kind (`PAGE_MAPPINGS_REFUSED`).
+    let mut refused = [0u64; 3];
     let many = crate::resource::many_page_mapper();
     let mut gathered: Vec<(u64, u64, u64)> = Vec::new();
     let mut map = |to: u64, from: u64, len: u64| match many {
@@ -1205,24 +1248,65 @@ extern "system" fn copy_page_mappings(
             let len = u64::from(r.count) * PAGE;
             let inside = |pages: u32| r.start.checked_add(pages).is_some_and(|e| e <= pool_pages);
             let source = pool + u64::from(r.start) * PAGE;
-            ok &= match r.kind {
-                0 if inside(r.count) => map(at, source, len),
-                1 if inside(1) => (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
-                2 => map(at, 0, len),
-                3 => true,
-                _ => false,
+            let (done, kind) = match r.kind {
+                0 if inside(r.count) => (map(at, source, len), MAP_FAILED),
+                1 if inside(1) => (
+                    (0..u64::from(r.count)).all(|k| map(at + k * PAGE, source, PAGE)),
+                    MAP_FAILED,
+                ),
+                0 | 1 => (false, OUTSIDE_POOL),
+                2 => (map(at, 0, len), MAP_FAILED),
+                3 => (true, MAP_FAILED),
+                _ => (false, UNKNOWN_KIND),
             };
+            if !done {
+                refused[kind] += 1;
+            }
+            ok &= done;
             at += len;
         }
     }
-    if let Some(many) = many {
-        ok &= many(&gathered);
+    if let Some(many) = many
+        && !many(&gathered)
+    {
+        refused[MAP_FAILED] += 1;
+        ok = false;
     }
     if !ok {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(pool = format_args!("{pool:#x}"), "a page mapping failed"));
+        page_mappings_refused(pool, refused);
     }
     S_OK
+}
+
+const MAP_FAILED: usize = 0;
+const OUTSIDE_POOL: usize = 1;
+const UNKNOWN_KIND: usize = 2;
+
+/// Ranges of `CopyPageMappingsBatchX` that failed, since the start, by kind
+/// (`MAP_FAILED`, `OUTSIDE_POOL`, `UNKNOWN_KIND`).
+pub static PAGE_MAPPINGS_REFUSED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn page_mappings_refused(pool: u64, refused: [u64; 3]) {
+    static SAID: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+    const WHAT: [&str; 3] = [
+        "the host refused a page mapping",
+        "a range of pages outside the pool",
+        "a range of a kind that is not known",
+    ];
+    for (kind, n) in refused.into_iter().enumerate() {
+        if n == 0 {
+            continue;
+        }
+        PAGE_MAPPINGS_REFUSED[kind].fetch_add(n, Ordering::Relaxed);
+        if !SAID[kind].swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                pool = format_args!("{pool:#x}"),
+                ranges = n,
+                "CopyPageMappingsBatchX: {} (answered done all the same; the tiles there read zeros)",
+                WHAT[kind]
+            );
+        }
+    }
 }
 
 extern "system" fn desc(this: This, out: *mut QueueDesc) {
@@ -1235,7 +1319,7 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+const METHODS: [(usize, *const ()); 17] = [
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1246,6 +1330,8 @@ const METHODS: [(usize, *const ()); 15] = [
     (14, signal as *const ()),               // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
+    (21, suspend_x as *const ()),            // 0xa8 (newer: 0xb8)
+    (22, resume_x as *const ()),             // 0xb0 (newer: 0xc0)
     (26, desc as *const ()),                 // 0xd0
     (29, copy_page_mappings as *const ()),   // 0xe8 page mapping batch
     (30, present as *const ()),              // 0xf0
@@ -1356,6 +1442,39 @@ mod tests {
         assert_eq!(as_loaded(5_000_000, end, 4_000_000) - as_loaded(5_000_000, start, 4_000_000), 4_000_000);
         assert_eq!(as_loaded(5_000_000, start, 0), 5_000_000);
         assert_eq!(as_loaded(5, start, 100), 1);
+    }
+
+    #[test]
+    fn failed_page_mappings_are_counted_by_kind() {
+        let before = PAGE_MAPPINGS_REFUSED.each_ref().map(|n| n.load(Ordering::Relaxed));
+        page_mappings_refused(0x1000, [2, 0, 1]);
+        page_mappings_refused(0x1000, [1, 0, 0]);
+        let after = PAGE_MAPPINGS_REFUSED.each_ref().map(|n| n.load(Ordering::Relaxed));
+        assert!(after[MAP_FAILED] >= before[MAP_FAILED] + 3);
+        assert!(after[UNKNOWN_KIND] > before[UNKNOWN_KIND]);
+    }
+
+    #[test]
+    fn queues_suspend_and_resume() {
+        let null = std::ptr::null();
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut q = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let (suspend, resume) = if signal_slot(q) == 0x80 {
+            (0xb8, 0xc0)
+        } else {
+            (0xa8, 0xb0)
+        };
+        assert_eq!(
+            slot::<extern "system" fn(This, u32) -> HRESULT>(q, suspend)(q, 0),
+            S_OK
+        );
+        assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(q, resume)(q), S_OK);
     }
 
     #[test]

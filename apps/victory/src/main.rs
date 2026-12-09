@@ -4,30 +4,9 @@
 //! the user's cache directory (outside the repository).
 
 #[cfg(windows)]
-mod agility {
-    //! DirectX 12 Agility SDK opt-in exports (`build.rs` exports both as DATA).
-    //!
-    //! Must match the SDK version staged by `cargo xtask agility`
-    //! (`Microsoft.Direct3D.D3D12` 1.620.2).
-
-    #[used]
-    #[allow(non_upper_case_globals)]
-    #[unsafe(no_mangle)]
-    pub static D3D12SDKVersion: u32 = 620;
-
-    /// Exported `const char*` pointing to the Agility SDK folder relative to `victory.exe`.
-    #[repr(transparent)]
-    pub struct SdkPath(*const u8);
-
-    // SAFETY: points to a `'static` NUL-terminated ASCII string literal.
-    unsafe impl Sync for SdkPath {}
-
-    #[used]
-    #[allow(non_upper_case_globals)]
-    #[unsafe(no_mangle)]
-    pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr().cast());
-}
-
+mod agility;
+#[cfg(windows)]
+mod caches;
 mod census;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -143,7 +122,8 @@ enum Command {
     /// of the translator or the driver. Goes on where it was stopped.
     #[cfg(windows)]
     Warm {
-        /// Processes at once (default: two thirds of the logical cores).
+        /// Pipelines made at once (default: two thirds of the logical cores),
+        /// in at most 8 processes (`VICTORY_WARM_PROCESSES`).
         #[arg(long)]
         jobs: Option<usize>,
         /// At most this many pipelines.
@@ -158,6 +138,9 @@ enum Command {
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
+        /// (The threads such a process makes them on.)
+        #[arg(long, hide = true)]
+        threads: Option<usize>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -185,6 +168,15 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Shader translations of other builds in the cache folder: listed with
+    /// their size, and with --delete removed. This build's cache, pipelines,
+    /// patched images and the data folder (saves) are never touched.
+    #[cfg(windows)]
+    Caches {
+        /// Remove them (without it, only list them).
+        #[arg(long)]
+        delete: bool,
+    },
     /// Probe NVIDIA Streamline (DLSS Super Resolution and Frame Generation).
     /// With --device, makes the host device and runs DLSS once on stand-in
     /// textures; with --present too, three seconds of presents with frame
@@ -216,7 +208,17 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // Before anything triggers delay-loaded `d3d12.dll`: probe `D3D12\D3D12Core.dll`
+    // vs `System32\D3D12Core.dll` and write `D3D12SDKVersion` (agility.rs).
+    #[cfg(windows)]
+    agility::init();
+    // Reserve upload address space below 2^37 before other allocations.
+    #[cfg(windows)]
+    victory_hle::reserve_upload_space();
     victory_core::logging::init("info");
+    // Reserve title spare VA (8 GiB >4G + 512 MiB <4G) before large allocations.
+    #[cfg(windows)]
+    victory_hle::modules::xmem::reserve_title_spare();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {
@@ -271,7 +273,14 @@ fn main() -> Result<()> {
             translate::precompile(paths, jobs)
         }
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm {
+            jobs,
+            limit,
+            again,
+            used,
+            these,
+            threads,
+        } => warm::run(jobs, limit, again, used, these, threads),
         Command::Run {
             exe,
             unimplemented,
@@ -281,11 +290,16 @@ fn main() -> Result<()> {
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
+            if execute {
+                load_mods();
+            }
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        #[cfg(windows)]
+        Command::Caches { delete } => caches::run(delete),
         #[cfg(windows)]
         Command::UpscalerCheck {
             output,
@@ -349,3 +363,43 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
     );
     Ok(all)
 }
+
+/// Loads every DLL of `%LOCALAPPDATA%\victory\mods`, sorted by name, before
+/// the title runs: a clean opt-in mod loader with no system DLL impersonation.
+/// Each DLL is logged whether it loaded or not; a failed load is non-fatal.
+#[cfg(windows)]
+fn load_mods() {
+    use std::os::windows::ffi::OsStrExt;
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
+    }
+    let Some(dir) = std::env::var_os("LOCALAPPDATA")
+        .map(|d| std::path::PathBuf::from(d).join("victory").join("mods"))
+    else {
+        return;
+    };
+    let Ok(listed) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut dlls: Vec<std::path::PathBuf> = listed
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+        })
+        .collect();
+    dlls.sort();
+    for dll in dlls {
+        let wide: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` is a NUL-terminated path that outlives the call.
+        if unsafe { LoadLibraryW(wide.as_ptr()) }.is_null() {
+            println!("Mod {} did not load: running without it.", dll.display());
+        } else {
+            println!("Mod {} loaded.", dll.display());
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn load_mods() {}

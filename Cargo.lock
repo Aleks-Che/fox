@@ -655,6 +655,7 @@ dependencies = [
  "clap",
  "memchr",
  "mimalloc",
+ "tempfile",
  "victory-core",
  "victory-formats",
  "victory-game",
@@ -663,6 +664,7 @@ dependencies = [
  "victory-pe",
  "victory-shader",
  "walkdir",
+ "windows-sys",
 ]
 
 [[package]]
@@ -695,6 +697,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "memchr",
  "mimalloc",
  "tempfile",
  "tracing",
@@ -710,9 +713,11 @@ dependencies = [
 name = "victory-hle"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "opus-pure",
  "tempfile",
  "tracing",
+ "victory-core",
  "victory-formats",
  "victory-gpu",
  "victory-loader",

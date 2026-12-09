@@ -33,6 +33,7 @@
 //! dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 
+#[cfg(test)]
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -128,12 +129,19 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
-        // Mesh dispatches: the console's are one-dimensional.
+#if ONE_DIM
+        // Mesh dispatches: the console supplies only X.
+        uint x = src_args.Load(src_at);
+        // An unfilled slot has X above 65,535: leave it empty and uncharged.
+        if (x <= 65535u) {
+            asked = x;
+            cost = x * 128u;
+            groups = uint3(x, 1u, 1u);
+        }
+#else
+        // As before (`VICTORY_MESH_ONE_DIM=0`): Y and Z as the record gives them, at most 1,
+        // so a record of (n, 0, 0) runs nothing.
         uint3 g = src_args.Load3(src_at);
-        // A record over the most a dispatch runs is a slot the title has
-        // not filled (the title leaves all ones there): empty,
-        // and not counted below either. (65,535 groups of meshlets read
-        // through the garbage beside it read past every buffer.)
         if (g.x > 65535u) {
             g = uint3(0, 0, 0);
         }
@@ -141,6 +149,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
+#endif
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
@@ -288,7 +297,7 @@ fn widest(wide: bool) -> u32 {
     if wide && on { 1 << 20 } else { 65_535 }
 }
 
-fn vendor_id(device: &ID3D12Device) -> Option<u32> {
+fn adapter_ids(device: &ID3D12Device) -> Option<(u32, u32)> {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
     // SAFETY: plain queries.
     unsafe {
@@ -296,13 +305,35 @@ fn vendor_id(device: &ID3D12Device) -> Option<u32> {
             .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
             .and_then(|a| a.GetDesc1())
             .ok()
-            .map(|d| d.VendorId)
+            .map(|d| (d.VendorId, d.DeviceId))
     }
 }
 
+/// The PCI vendor id of `device`'s adapter (0x1002 AMD, 0x10DE NVIDIA).
+pub(crate) fn vendor_id(device: &ID3D12Device) -> Option<u32> {
+    adapter_ids(device).map(|(vendor, _)| vendor)
+}
+
 /// Whether `device` is an AMD card's.
+#[allow(dead_code)]
 pub(crate) fn amd(device: &ID3D12Device) -> bool {
-    vendor_id(device) == Some(0x1002)
+    amd_device(device).is_some()
+}
+
+/// The PCI device id of `device`'s adapter when it is an AMD card.
+pub(crate) fn amd_device(device: &ID3D12Device) -> Option<u32> {
+    adapter_ids(device)
+        .filter(|&(vendor, _)| vendor == 0x1002)
+        .map(|(_, device_id)| device_id)
+}
+
+/// Whether an AMD card of PCI device id `id` is RDNA 1 or 2 (or a GCN card
+/// older still): the discrete Navi 1x/2x ids 0x7310 to 0x743f, and the
+/// RDNA 2 APUs (Van Gogh, Rembrandt, Raphael, Mendocino). RDNA 3 and later
+/// (Navi 31 is 0x744c, Navi 48 0x7550) are not.
+pub(crate) fn amd_rdna2_or_older(id: u32) -> bool {
+    (id < 0x7440 && !matches!(id, 0x1500..=0x15ff | 0x1900..=0x19ff))
+        || matches!(id, 0x1506 | 0x163f | 0x164e | 0x1681)
 }
 
 /// Whether `device` executes 1D indirect compute dispatches wider than 65,535
@@ -319,48 +350,28 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+/// Whether a mesh record runs `(X, 1, 1)` groups whatever its Y and Z words hold (on by default;
+/// `VICTORY_MESH_ONE_DIM=0`: Y and Z as the record gives them, at most 1, as before). The title's
+/// mesh records give only X, and some hold `(n, 0, 0)`: multiplied out they ran nothing. Read once,
+/// when the clamp programs are made.
+fn mesh_one_dim() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_ONE_DIM").is_none_or(|v| v != "0"))
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let batched = source == batch::SOURCE;
     let root = root_signature(device, batched)?;
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(wide_indirect(device)), rest());
-    let mut code: Option<ID3DBlob> = None;
-    let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
-    let compiled = unsafe {
-        D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            s!("clamp"),
-            None,
-            None,
-            s!("main"),
-            s!("cs_5_1"),
-            0,
-            0,
-            &mut code,
-            Some(&mut errors),
-        )
-    };
-    if let Err(e) = compiled {
-        if let Some(errors) = errors {
-            // SAFETY: the blob's own bytes.
-            let text = unsafe {
-                std::slice::from_raw_parts(
-                    errors.GetBufferPointer().cast::<u8>(),
-                    errors.GetBufferSize(),
-                )
-            };
-            tracing::warn!("argument clamp: {}", String::from_utf8_lossy(text));
-        }
-        return Err(e);
-    }
-    let code = code.ok_or_else(windows::core::Error::empty)?;
-    // SAFETY: the blob's own bytes.
+    let widest = widest(wide_indirect(device));
+    let rest = rest();
+    let one_dim = u32::from(mesh_one_dim());
+    let source = crate::shader_sources::indirect_clamp_source(source, widest, rest, one_dim);
+    let code = crate::host::compile(&source, s!("main"), s!("cs_5_1"))?;
+    // SAFETY: the program's own bytes, alive through the call.
     unsafe {
-        let bytes =
-            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let bytes = &code[..];
         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE {
@@ -878,6 +889,18 @@ pub(crate) mod tests {
     use windows::Win32::Graphics::Dxgi::*;
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::Interface;
+
+    #[test]
+    fn rdna2_cards_are_told_from_later_ones() {
+        // RX 6950 XT (#62), RX 6750 XT (#139), RX 6600, RX 5700 XT, a Rembrandt APU.
+        for id in [0x73a5, 0x73df, 0x73ff, 0x731f, 0x1681] {
+            assert!(amd_rdna2_or_older(id), "{id:#x}");
+        }
+        // RX 7900 XTX, RX 7600, RX 9070 XT (#161), RX 9060 XT (#156), a Phoenix APU.
+        for id in [0x744c, 0x7480, 0x7550, 0x7590, 0x15bf] {
+            assert!(!amd_rdna2_or_older(id), "{id:#x}");
+        }
+    }
 
     const WORKER_CS: &str = r#"
 #define RS "UAV(u0)"

@@ -120,8 +120,18 @@ fn is_activate_rays(container: &[u8]) -> bool {
     container.windows(NAME.len()).any(|w| w == NAME)
 }
 
+/// Whether `VICTORY_HAIR`'s value lets the hair strands' programs run: unset,
+/// or any value but an empty one, `0`, `off`, `false` or `no` (issue #59: only
+/// whether the variable was set was asked, so `VICTORY_HAIR=0` ran them).
+fn hair_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| {
+        let v = v.to_string_lossy();
+        !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no")
+    })
+}
+
 /// Whether a container's program is one of those that animate and draw hair
-/// strands, by its name. `VICTORY_HAIR` has them run.
+/// strands, by its name. `VICTORY_HAIR=0` leaves them out ([`hair_asked`]).
 /// shortcut: left out, as some of them do not translate (an address from a
 /// phi) and the others draw lines all over the screen without them.
 #[cfg(windows)]
@@ -147,7 +157,7 @@ fn hair_strands(container: &[u8]) -> bool {
         b"CS_CullMaskPass",
         b"CS_LodBlend",
     ];
-    if *RUN.get_or_init(|| std::env::var_os("VICTORY_HAIR").is_some()) {
+    if *RUN.get_or_init(|| hair_asked(std::env::var_os("VICTORY_HAIR").as_deref())) {
         return false;
     }
     const END: &[u8] = b"_Wrapped";
@@ -211,7 +221,27 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// Its host code for [`Shader::dxil`] / [`Shader::let_dxil_go`]: let go
+    /// once a pipeline of it is made with `VICTORY_DROP_DXIL=1`, and read
+    /// again from the shader cache when needed next.
+    /// (Phase 2 switches `pipeline/host.rs` from `t.host.dxil` to `s.dxil()`
+    /// and takes `host.dxil` out of `host` on construction.)
+    dxil: Mutex<Option<Arc<Vec<u8>>>>,
 }
+
+/// Whether a translated shader's host code is let go once a pipeline of it
+/// is made and read again from the shader cache when needed
+/// (`VICTORY_DROP_DXIL=1`; off by default).
+#[cfg(windows)]
+fn drop_dxil() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DROP_DXIL").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: host code let go ([`Shader::let_dxil_go`]) and read
+/// again ([`Shader::dxil`]), bytes each.
+#[cfg(windows)]
+pub(crate) static DXIL_DROPPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 #[cfg(windows)]
 impl Shader {
@@ -262,6 +292,48 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
+    /// Its translation's host code: kept, or read again from the shader
+    /// cache (translated again if the cache has lost it) when it was let
+    /// go ([`Shader::let_dxil_go`]).
+    #[allow(dead_code)] // Phase 2 switches pipeline/host.rs from t.host.dxil to s.dxil()
+    pub(crate) fn dxil(&self) -> Option<Arc<Vec<u8>>> {
+        let t = self.translated()?;
+        let mut held = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(code) = held.as_ref() {
+            return Some(code.clone());
+        }
+        if !t.host.dxil.is_empty() {
+            let code = Arc::new(t.host.dxil.clone());
+            *held = Some(code.clone());
+            return Some(code);
+        }
+        if self.container.is_empty() {
+            return None;
+        }
+        let code = Arc::new(crate::shader_cache::host_shader(&self.container).ok()?.dxil);
+        DXIL_DROPPED[1].fetch_add(code.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        KEPT[3].fetch_add(code.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        *held = Some(code.clone());
+        Some(code)
+    }
+
+    /// With `VICTORY_DROP_DXIL=1`: lets the host code go once a pipeline of
+    /// it is made (a pipeline being made holds its own reference to it). Not
+    /// for shaders made by linking, which have no container to read it from.
+    pub(crate) fn let_dxil_go(&self) {
+        if !drop_dxil() || self.container.is_empty() {
+            return;
+        }
+        let Some(t) = self.translated.get().and_then(Option::as_ref) else { return };
+        if let Some(code) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            DXIL_DROPPED[0].fetch_add(code.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            KEPT[3].fetch_sub(
+                (code.len() as u64).min(KEPT[3].load(std::sync::atomic::Ordering::Relaxed)),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
@@ -309,6 +381,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         stores_by_address,
         writes,
         picks: Default::default(),
+        dxil: Mutex::new(None),
     })
 }
 
@@ -608,6 +681,54 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Whether the frame about to be shown is not, and the picture on the screen
+/// stays as it was (`VICTORY_FIRST_HOLD`, on unless `0`): on a first start
+/// ([`library::cold_start`]) while at least 64 host pipelines are being made,
+/// for at most 120 s of a run from the first frame held.
+#[cfg(windows)]
+#[allow(dead_code)] // Phase 2 wires host.rs present
+pub(crate) fn hold_present() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    const MANY: u64 = 64;
+    const MOST: std::time::Duration = std::time::Duration::from_secs(120);
+    static ON: OnceLock<bool> = OnceLock::new();
+    static SINCE: OnceLock<std::time::Instant> = OnceLock::new();
+    static HELD: AtomicU64 = AtomicU64::new(0);
+    static HOLDING: AtomicBool = AtomicBool::new(false);
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_FIRST_HOLD").is_none_or(|v| v != "0")) || !library::cold_start() {
+        return false;
+    }
+    let waiting = make::waiting();
+    let hold = waiting >= MANY && SINCE.get().is_none_or(|since| since.elapsed() < MOST);
+    if hold {
+        let _ = SINCE.get_or_init(std::time::Instant::now);
+        HELD.fetch_add(1, Relaxed);
+        if !HOLDING.swap(true, Relaxed) {
+            tracing::info!(
+                waiting,
+                "first start: the picture stays as it was while the pipelines this place draws with are made (VICTORY_FIRST_HOLD)"
+            );
+        }
+    } else if HOLDING.swap(false, Relaxed) {
+        tracing::info!(held = HELD.load(Relaxed), waiting, "first start: frames are shown again");
+    }
+    hold
+}
+
+/// Draws and dispatches asked of pipelines left out on purpose since the last call.
+#[cfg(windows)]
+#[allow(dead_code)] // Phase 2 wires frame line
+pub(crate) fn take_left_out() -> u64 {
+    make::take_left_out()
+}
+
+/// A frame reached our window (updates `VICTORY_HELD_FRAME_MS` watchdog guard).
+#[cfg(windows)]
+#[allow(dead_code)] // Phase 2 wires host.rs present
+pub(crate) fn presented() {
+    make::presented();
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -942,6 +1063,8 @@ static FUNCTIONS: Table<24> = {
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
+pub(crate) mod journal;
+#[cfg(windows)]
 pub mod known;
 #[cfg(windows)]
 mod library;
@@ -968,13 +1091,14 @@ pub(crate) fn library_removal_note() -> String {
 /// early, in `dir` (a folder of the cache) across runs.
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+    journal::use_dir(dir.with_file_name("pipeline-journal"));
     library::use_pipeline_cache(dir);
 }
 
 /// Saves the pipeline cache now if anything was added (at the end of a run).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
-    library::save(true);
+    library::finish();
 }
 
 #[cfg(test)]
@@ -1127,5 +1251,19 @@ mod tests {
         assert!(is_activate_rays(b"..CS_ScreenProbes_ActivateRays_d60186e6_Wrapped.."));
         assert!(!is_activate_rays(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."));
         assert!(!builder_runs());
+    }
+
+    #[test]
+    fn hair_asked_respects_zero_and_false_values() {
+        use std::ffi::OsStr;
+        assert!(hair_asked(None));
+        assert!(hair_asked(Some(OsStr::new("1"))));
+        assert!(hair_asked(Some(OsStr::new("true"))));
+        assert!(!hair_asked(Some(OsStr::new(""))));
+        assert!(!hair_asked(Some(OsStr::new("0"))));
+        assert!(!hair_asked(Some(OsStr::new(" 0 "))));
+        assert!(!hair_asked(Some(OsStr::new("off"))));
+        assert!(!hair_asked(Some(OsStr::new("FALSE"))));
+        assert!(!hair_asked(Some(OsStr::new("no"))));
     }
 }
