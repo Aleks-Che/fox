@@ -9,6 +9,8 @@ mod agility;
 mod caches;
 mod census;
 mod inspect;
+#[cfg(windows)]
+mod nvprofile;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -193,6 +195,22 @@ enum Command {
         #[arg(long)]
         present: bool,
     },
+    /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
+    /// 1024 or 2048 MiB: the first recommended fix for `0x887A0005` Device
+    /// Lost crashes after the loading screen on NVIDIA. Without arguments,
+    /// only shows the current value (no Administrator needed).
+    #[cfg(windows)]
+    NvProfile {
+        /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
+        #[arg(long, value_name = "MB")]
+        mb: Option<u32>,
+        /// Remove the "VIctory (shader heap)" profile (requires Administrator).
+        #[arg(long, conflicts_with_all = ["mb", "exes"])]
+        remove: bool,
+        /// Extra executable names to include alongside `victory.exe`.
+        #[arg(long = "exe", value_name = "EXE")]
+        exes: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -314,6 +332,17 @@ fn main() -> Result<()> {
                 println!("{line}");
             }
             Ok(())
+        }
+        #[cfg(windows)]
+        Command::NvProfile { mb, remove, exes } => {
+            let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
+            if remove {
+                nvprofile::remove()
+            } else if let Some(mb) = mb {
+                nvprofile::install(mb, &names)
+            } else {
+                nvprofile::status(&names)
+            }
         }
     }
 }
