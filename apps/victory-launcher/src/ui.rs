@@ -41,12 +41,13 @@ const SS_LEFT: u32 = 0;
 
 use crate::config::{
     AMBIENT_AIR_PRESETS, AMBIENT_PRESETS, CARD_WINDOWS_PRESETS, CONFIG_FILE_NAME, ConsoleProfile,
-    DEFAULT_HOST_RAM_FLOOR_MB, DisplayMode, DlssMode, DlssPreset, FpsCap, FrameGenMode,
-    FsrUpscaleMode, KEPT_MIPS_PRESETS, LAZY_COMPARE_PRESETS, LauncherConfig, NarrowUavBufMode,
-    PRELOAD_THREADS_PRESETS, PipelineHoldPriority, PlacedWaitMode, ResidencyPriorityMode,
-    ResolutionPreset, STREAMLINE_RELEASE_URL, TEXTURE_DETAIL_PRESETS, UPLOAD_QUEUE_PRESETS,
-    WarmManifestMode, cpu_thread_budget, detected_logical_threads, find_game_exe, find_victory_exe,
-    hags_enabled, inspect_streamline,
+    DEFAULT_HOST_RAM_FLOOR_MB, DESCRIPTOR_STRIPES_PRESETS, DisplayMode, DlssMode, DlssPreset,
+    FpsCap, FrameGenMode, FsrUpscaleMode, KEPT_MIPS_PRESETS, LAZY_COMPARE_PRESETS, LauncherConfig,
+    MAX_WAIT_SPIN_US, NarrowUavBufMode, NvidiaShadowReplace, PRELOAD_THREADS_PRESETS,
+    PipelineHoldPriority, PlacedWaitMode, ResidencyPriorityMode, ResolutionPreset,
+    STREAMLINE_RELEASE_URL, TEXTURE_DETAIL_PRESETS, UPLOAD_QUEUE_PRESETS, WarmManifestMode,
+    cpu_thread_budget, detected_logical_threads, find_game_exe, find_victory_exe, hags_enabled,
+    inspect_streamline,
 };
 use crate::runner::{self, NvProfileAction};
 
@@ -130,6 +131,8 @@ const ID_BTN_NV_SHOW: i32 = 710;
 const ID_BTN_NV_1024: i32 = 711;
 const ID_BTN_NV_2048: i32 = 712;
 const ID_BTN_NV_REMOVE: i32 = 713;
+const ID_LOOP_REPORT_CHECK: i32 = 714;
+const ID_SHADOW_REPLACE_COMBO: i32 = 715;
 
 // Tab 4: LARP VRAM / memory & pipeline cache (plan N1, N3-N6, N18-N23)
 const ID_CVV_CHECK: i32 = 801;
@@ -145,6 +148,14 @@ const ID_QUAD_PREWARM_CHECK: i32 = 810;
 const ID_PRELOAD_THREADS_COMBO: i32 = 811;
 const ID_HOLD_PRIORITY_COMBO: i32 = 812;
 const ID_WARM_MANIFEST_COMBO: i32 = 813;
+
+// Tab 5: LARP Performance (overlap round 2: A4, A5, A6.1, A8, B7)
+const ID_STATE_POOL_CHECK: i32 = 901;
+const ID_SKIP_UNTOUCHED_CHECK: i32 = 902;
+const ID_VIEW_MIRROR_CHECK: i32 = 903;
+const ID_RELEASE_HELD_CHECK: i32 = 904;
+const ID_DESCRIPTOR_STRIPES_COMBO: i32 = 905;
+const ID_WAIT_SPIN_EDIT: i32 = 906;
 
 // Action bar
 const ID_BTN_LAUNCH: i32 = 501;
@@ -164,7 +175,7 @@ struct AppState {
     font_bold: HFONT,
     font_launch: HFONT,
     tab_ctrl: HWND,
-    tab_pages: [Vec<HWND>; 5],
+    tab_pages: [Vec<HWND>; 6],
     active_tab: usize,
     edit_game: HWND,
     edit_sl: HWND,
@@ -226,6 +237,8 @@ struct AppState {
     edit_aftermath: HWND,
     edit_aftermath_path: HWND,
     edit_leave_out: HWND,
+    check_loop_report: HWND,
+    combo_shadow_replace: HWND,
     // Tab 4: LARP VRAM / memory & pipeline cache
     check_cvv: HWND,
     check_residency_tiers: HWND,
@@ -240,6 +253,13 @@ struct AppState {
     combo_preload_threads: HWND,
     combo_hold_priority: HWND,
     combo_warm_manifest: HWND,
+    // Tab 5: LARP performance (overlap round 2)
+    check_state_pool: HWND,
+    check_skip_untouched: HWND,
+    check_view_mirror: HWND,
+    check_release_held: HWND,
+    combo_descriptor_stripes: HWND,
+    edit_wait_spin: HWND,
     // Status
     label_status_main: HWND,
     label_status_hint: HWND,
@@ -597,6 +617,8 @@ impl AppState {
         set_text(self.edit_aftermath, &cfg.aftermath_dir);
         set_text(self.edit_aftermath_path, &cfg.aftermath_path);
         set_text(self.edit_leave_out, &cfg.leave_out);
+        set_checked(self.check_loop_report, cfg.loop_report);
+        combo_set(self.combo_shadow_replace, cfg.nvidia_shadow_replace.index());
 
         // Tab 4: LARP VRAM / memory & pipeline cache
         set_checked(self.check_cvv, cfg.cvv);
@@ -625,6 +647,18 @@ impl AppState {
         combo_set(self.combo_hold_priority, cfg.pipeline_hold_priority.index());
         combo_set(self.combo_warm_manifest, cfg.warm_manifest.index());
 
+        // Tab 5: LARP performance (overlap round 2)
+        set_checked(self.check_state_pool, cfg.state_pool);
+        set_checked(self.check_skip_untouched, cfg.skip_untouched_lists);
+        set_checked(self.check_view_mirror, cfg.opt_view_mirror);
+        set_checked(self.check_release_held, cfg.opt_release_held);
+        let stripes_idx = DESCRIPTOR_STRIPES_PRESETS
+            .iter()
+            .position(|(v, _)| *v == cfg.descriptor_stripes)
+            .unwrap_or(0);
+        combo_set(self.combo_descriptor_stripes, stripes_idx);
+        set_text(self.edit_wait_spin, &cfg.wait_spin_us.to_string());
+
         self.populating = false;
         self.refresh_status(None);
     }
@@ -638,6 +672,7 @@ impl AppState {
         let kept_idx = combo_get(self.combo_kept_mips);
         let detail_idx = combo_get(self.combo_texture_detail);
         let preload_idx = combo_get(self.combo_preload_threads);
+        let stripes_idx = combo_get(self.combo_descriptor_stripes);
         LauncherConfig {
             game_dir: get_text(self.edit_game).trim().to_owned(),
             streamline_dir: get_text(self.edit_sl).trim().to_owned(),
@@ -731,6 +766,22 @@ impl AppState {
                 self.combo_hold_priority,
             )),
             warm_manifest: WarmManifestMode::from_index(combo_get(self.combo_warm_manifest)),
+            state_pool: is_checked(self.check_state_pool),
+            skip_untouched_lists: is_checked(self.check_skip_untouched),
+            opt_view_mirror: is_checked(self.check_view_mirror),
+            descriptor_stripes: DESCRIPTOR_STRIPES_PRESETS
+                .get(stripes_idx)
+                .map_or(0, |(v, _)| *v),
+            opt_release_held: is_checked(self.check_release_held),
+            wait_spin_us: get_text(self.edit_wait_spin)
+                .trim()
+                .parse()
+                .unwrap_or(0)
+                .min(MAX_WAIT_SPIN_US),
+            loop_report: is_checked(self.check_loop_report),
+            nvidia_shadow_replace: NvidiaShadowReplace::from_index(combo_get(
+                self.combo_shadow_replace,
+            )),
             extra_env: get_text(self.edit_extra).trim().to_owned(),
         }
     }
@@ -1058,6 +1109,7 @@ impl AppState {
             }
             ID_GAME_EDIT | ID_SL_EDIT | ID_CACHE_EDIT | ID_AFTERMATH_EDIT
             | ID_AFTERMATH_PATH_EDIT | ID_LEAVE_OUT_EDIT | ID_HOST_RAM_FLOOR_EDIT
+            | ID_WAIT_SPIN_EDIT
                 if notify == EN_CHANGE as u16 =>
             {
                 self.refresh_status(None);
@@ -1067,7 +1119,8 @@ impl AppState {
             | ID_AMBIENT_COMBO | ID_AMBIENT_AIR_COMBO | ID_CARDWIN_COMBO | ID_UPQ_COMBO
             | ID_LAZY_COMBO | ID_NARROW_UAV_COMBO | ID_PLACED_WAIT_COMBO | ID_RESIDENCY_COMBO
             | ID_KEPT_MIPS_COMBO | ID_TEXTURE_DETAIL_COMBO | ID_PRELOAD_THREADS_COMBO
-            | ID_HOLD_PRIORITY_COMBO | ID_WARM_MANIFEST_COMBO
+            | ID_HOLD_PRIORITY_COMBO | ID_WARM_MANIFEST_COMBO | ID_SHADOW_REPLACE_COMBO
+            | ID_DESCRIPTOR_STRIPES_COMBO
                 if notify == CBN_SELCHANGE as u16 =>
             {
                 self.refresh_status(None);
@@ -1082,7 +1135,9 @@ impl AppState {
             | ID_W4_VIEW_REPOINT | ID_W4_WINDOWS_TILED | ID_W4_LAZY_TWINS | ID_PROFLOG_CHECK
             | ID_STACKS_AT_KILL_CHECK | ID_TITLE_WATCHDOG_OFF_CHECK | ID_AGILITY_SYSTEM_CHECK
             | ID_BYTE_VIEWS_CHECK | ID_CVV_CHECK | ID_RESIDENCY_TIERS_CHECK | ID_AUDIO_LOCK_CHECK
-            | ID_FG_PACE_CHECK | ID_KEEP_DRAWN_CHECK | ID_QUAD_WAIT_CHECK | ID_QUAD_PREWARM_CHECK =>
+            | ID_FG_PACE_CHECK | ID_KEEP_DRAWN_CHECK | ID_QUAD_WAIT_CHECK | ID_QUAD_PREWARM_CHECK
+            | ID_LOOP_REPORT_CHECK | ID_STATE_POOL_CHECK | ID_SKIP_UNTOUCHED_CHECK
+            | ID_VIEW_MIRROR_CHECK | ID_RELEASE_HELD_CHECK =>
             {
                 self.refresh_status(None);
             }
@@ -1207,7 +1262,7 @@ pub fn run() {
         left: 0,
         top: 0,
         right: s(780, dpi),
-        bottom: s(696, dpi),
+        bottom: s(776, dpi),
     };
     unsafe { AdjustWindowRectEx(&mut rect, style, 0, ex_style) };
     let win_w = rect.right - rect.left;
@@ -1270,7 +1325,7 @@ pub fn run() {
         12,
         166,
         756,
-        382,
+        462,
         ID_TAB_MAIN,
         font_bold,
         dpi,
@@ -1280,6 +1335,7 @@ pub fn run() {
     tab_insert(tab_ctrl, 2, "  Волна 4 и логи  ");
     tab_insert(tab_ctrl, 3, "  Диагностика (LARP)  ");
     tab_insert(tab_ctrl, 4, "  VRAM и кэш (LARP)  ");
+    tab_insert(tab_ctrl, 5, "  Производительность (LARP)  ");
     unsafe {
         SendMessageW(tab_ctrl, TCM_SETCURSEL, 0, 0);
     }
@@ -1289,6 +1345,7 @@ pub fn run() {
     let mut page2: Vec<HWND> = Vec::new();
     let mut page3: Vec<HWND> = Vec::new();
     let mut page4: Vec<HWND> = Vec::new();
+    let mut page5: Vec<HWND> = Vec::new();
 
     macro_rules! pctrl {
         ($page:expr, $cls:expr, $txt:expr, $ex:expr, $st:expr, $x:expr, $y:expr, $w:expr, $h:expr, $id:expr, $font:expr) => {{
@@ -1453,6 +1510,13 @@ pub fn run() {
     pctrl!(page3, "BUTTON", "Снять профиль", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 580, 456, 164, 28, ID_BTN_NV_REMOVE, font_normal);
     pctrl!(page3, "STATIC", "Первый fix для 0x887A0005 на NVIDIA. «Показать» — без Admin; применить/снять — нужен Admin (UAC).", 0, SS_LEFT, 36, 492, 708, 18, 0, font_normal);
 
+    pctrl!(page3, "BUTTON", "Диагностика раунда 2 (loop report, тени Blackwell)", 0, BS_GROUPBOX as u32, 24, 544, 732, 76, 0, font_bold);
+    let check_loop_report = pctrl!(page3, "BUTTON", "Loop report-буфер циклов (diagnostics)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 570, 346, 22, ID_LOOP_REPORT_CHECK, font_normal);
+    pctrl!(page3, "STATIC", "Shadow policy:", 0, SS_LEFT, 394, 573, 100, 20, 0, font_normal);
+    let combo_shadow_replace = pctrl!(page3, "COMBOBOX", "", 0, combo_style, 502, 570, 242, 180, ID_SHADOW_REPLACE_COMBO, font_normal);
+    combo_add(combo_shadow_replace, &NvidiaShadowReplace::ALL.map(NvidiaShadowReplace::label));
+    pctrl!(page3, "STATIC", "LOOP_REPORT: только diagnostics-сборки. SHADOW_REPLACE (B12): эффект требует замера на RTX 5090.", 0, SS_LEFT, 36, 598, 708, 16, 0, font_normal);
+
     // ==================== TAB 4: LARP VRAM / memory & pipeline cache ====================
     pctrl!(page4, "BUTTON", "VRAM и память (N1, N3–N6, N22, N23)", 0, BS_GROUPBOX as u32, 24, 202, 732, 196, 0, font_bold);
     let check_cvv = pctrl!(page4, "BUTTON", "CPU-Visible VRAM (N1, со след. старта)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 228, 346, 22, ID_CVV_CHECK, font_normal);
@@ -1496,6 +1560,26 @@ pub fn run() {
     let combo_hold_priority = pctrl!(page4, "COMBOBOX", "", 0, combo_style, 502, 492, 242, 150, ID_HOLD_PRIORITY_COMBO, font_normal);
     combo_add(combo_hold_priority, &PipelineHoldPriority::ALL.map(PipelineHoldPriority::label));
 
+    // ==================== TAB 5: LARP Performance (overlap round 2) ====================
+    pctrl!(page5, "BUTTON", "Производительность раунда 2 (A4–A8, B7) — дефолты как в рантайме", 0, BS_GROUPBOX as u32, 24, 202, 732, 214, 0, font_bold);
+    let check_state_pool = pctrl!(page5, "BUTTON", "Пул draw::State (A5, снять = откат)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 228, 346, 22, ID_STATE_POOL_CHECK, font_normal);
+    let check_skip_untouched = pctrl!(page5, "BUTTON", "Пропуск пустых title-списков (A8, opt-in)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 228, 350, 22, ID_SKIP_UNTOUCHED_CHECK, font_normal);
+    pctrl!(page5, "STATIC", "A8: включать только после A/B на риге — пропуск нетронутых списков меняет поведение submit.", 0, SS_LEFT, 36, 256, 708, 18, 0, font_normal);
+
+    let check_view_mirror = pctrl!(page5, "BUTTON", "Зеркало null_kind дескрипторов (A6.1)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 284, 346, 22, ID_VIEW_MIRROR_CHECK, font_normal);
+    let check_release_held = pctrl!(page5, "BUTTON", "Гигиена COM-reaper (A4, байт-бюджет)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 284, 350, 22, ID_RELEASE_HELD_CHECK, font_normal);
+
+    pctrl!(page5, "STATIC", "Шарды локов Made:", 0, SS_LEFT, 36, 321, 116, 20, 0, font_normal);
+    let combo_descriptor_stripes = pctrl!(page5, "COMBOBOX", "", 0, combo_style, 156, 318, 218, 150, ID_DESCRIPTOR_STRIPES_COMBO, font_normal);
+    let stripes_labels: Vec<&str> = DESCRIPTOR_STRIPES_PRESETS.iter().map(|(_, l)| *l).collect();
+    combo_add(combo_descriptor_stripes, &stripes_labels);
+    pctrl!(page5, "STATIC", "B7: применяется с рестарта; mode 2 +1 МБ/хип", 0, SS_LEFT, 386, 321, 358, 18, 0, font_normal);
+
+    pctrl!(page5, "STATIC", "Спин wait, мкс:", 0, SS_LEFT, 36, 353, 116, 20, 0, font_normal);
+    let edit_wait_spin = pctrl!(page5, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | ES_NUMBER as u32 | WS_TABSTOP, 156, 350, 80, 24, ID_WAIT_SPIN_EDIT, font_normal);
+    pctrl!(page5, "STATIC", "0 = выкл (деф.), макс. 200", 0, SS_LEFT, 244, 353, 140, 18, 0, font_normal);
+    pctrl!(page5, "STATIC", "WAIT_SPIN_US может воровать CPU у workers на 8C/16T — включайте только после A/B. 0 = хуки не ставятся.", 0, SS_LEFT, 36, 382, 708, 18, 0, font_normal);
+
     // Push `tab_ctrl` to bottom of Z-order so page controls always paint cleanly on top.
     unsafe {
         SetWindowPos(
@@ -1510,16 +1594,16 @@ pub fn run() {
     }
 
     // Always-visible Action bar
-    create_ctrl(hwnd, inst, "BUTTON", "ЗАПУСТИТЬ ИГРУ", 0, BS_DEFPUSHBUTTON as u32 | WS_TABSTOP, 12, 558, 206, 40, ID_BTN_LAUNCH, font_launch, dpi);
-    create_ctrl(hwnd, inst, "BUTTON", "Сохранить", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 226, 562, 104, 32, ID_BTN_SAVE, font_normal, dpi);
-    create_ctrl(hwnd, inst, "BUTTON", "Проверить DLSS", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 338, 562, 134, 32, ID_BTN_CHECK_DLSS, font_normal, dpi);
-    create_ctrl(hwnd, inst, "BUTTON", "Очистить старый кэш", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 480, 562, 166, 32, ID_BTN_CLEAN_CACHE, font_normal, dpi);
-    create_ctrl(hwnd, inst, "BUTTON", "Сброс", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 654, 562, 114, 32, ID_BTN_RESET, font_normal, dpi);
+    create_ctrl(hwnd, inst, "BUTTON", "ЗАПУСТИТЬ ИГРУ", 0, BS_DEFPUSHBUTTON as u32 | WS_TABSTOP, 12, 638, 206, 40, ID_BTN_LAUNCH, font_launch, dpi);
+    create_ctrl(hwnd, inst, "BUTTON", "Сохранить", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 226, 642, 104, 32, ID_BTN_SAVE, font_normal, dpi);
+    create_ctrl(hwnd, inst, "BUTTON", "Проверить DLSS", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 338, 642, 134, 32, ID_BTN_CHECK_DLSS, font_normal, dpi);
+    create_ctrl(hwnd, inst, "BUTTON", "Очистить старый кэш", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 480, 642, 166, 32, ID_BTN_CLEAN_CACHE, font_normal, dpi);
+    create_ctrl(hwnd, inst, "BUTTON", "Сброс", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 654, 642, 114, 32, ID_BTN_RESET, font_normal, dpi);
 
     // Always-visible Status panel
-    create_ctrl(hwnd, inst, "BUTTON", "Состояние", 0, BS_GROUPBOX as u32, 12, 608, 756, 76, 0, font_bold, dpi);
-    let label_status_main = create_ctrl(hwnd, inst, "STATIC", "", 0, SS_LEFT, 24, 628, 732, 20, ID_STATUS_MAIN, font_bold, dpi);
-    let label_status_hint = create_ctrl(hwnd, inst, "STATIC", "", 0, SS_LEFT, 24, 652, 732, 20, ID_STATUS_HINT, font_normal, dpi);
+    create_ctrl(hwnd, inst, "BUTTON", "Состояние", 0, BS_GROUPBOX as u32, 12, 688, 756, 76, 0, font_bold, dpi);
+    let label_status_main = create_ctrl(hwnd, inst, "STATIC", "", 0, SS_LEFT, 24, 708, 732, 20, ID_STATUS_MAIN, font_bold, dpi);
+    let label_status_hint = create_ctrl(hwnd, inst, "STATIC", "", 0, SS_LEFT, 24, 732, 732, 20, ID_STATUS_HINT, font_normal, dpi);
 
     let mut state = Box::new(AppState {
         launcher_dir,
@@ -1528,7 +1612,7 @@ pub fn run() {
         font_bold,
         font_launch,
         tab_ctrl,
-        tab_pages: [page0, page1, page2, page3, page4],
+        tab_pages: [page0, page1, page2, page3, page4, page5],
         active_tab: 0,
         edit_game,
         edit_sl,
@@ -1586,6 +1670,8 @@ pub fn run() {
         edit_aftermath,
         edit_aftermath_path,
         edit_leave_out,
+        check_loop_report,
+        combo_shadow_replace,
         check_cvv,
         check_residency_tiers,
         check_audio_lock,
@@ -1599,6 +1685,12 @@ pub fn run() {
         combo_preload_threads,
         combo_hold_priority,
         combo_warm_manifest,
+        check_state_pool,
+        check_skip_untouched,
+        check_view_mirror,
+        check_release_held,
+        combo_descriptor_stripes,
+        edit_wait_spin,
         label_status_main,
         label_status_hint,
         populating: false,

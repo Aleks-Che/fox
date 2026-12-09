@@ -525,6 +525,50 @@ impl PipelineHoldPriority {
     }
 }
 
+/// Blackwell shadow-replace policy (overlap round 2, B12,
+/// `VICTORY_NVIDIA_SHADOW_REPLACE=auto|o3|od|0`). Default `Auto` matches the
+/// runtime default, so nothing is emitted for it. The effect needs an A/B
+/// measurement on an RTX 5090 before it can be recommended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NvidiaShadowReplace {
+    #[default]
+    Auto,
+    O3,
+    Od,
+    Off,
+}
+
+impl NvidiaShadowReplace {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::O3, Self::Od, Self::Off];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::O3 => Some("o3"),
+            Self::Od => Some("od"),
+            Self::Off => Some("0"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (дефолт, без переопределения)",
+            Self::O3 => "o3 (замена теней, вариант O3)",
+            Self::Od => "od (замена теней, вариант OD)",
+            Self::Off => "0 — выкл (без замены теней)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FpsCap {
@@ -616,6 +660,20 @@ pub const TEXTURE_DETAIL_PRESETS: [(u32, &str); 3] = [
     (1, "1 — на уровень грубее (-VRAM)"),
     (2, "2 — на два уровня грубее (-VRAM)"),
 ];
+
+/// Made-lock sharding mode (overlap round 2, B7,
+/// `VICTORY_DESCRIPTOR_STRIPES=0|1|2`): 0 = current 512-modulo mapping,
+/// 1 = hash-1024, 2 = hash-16384 (+1 MiB per heap). The mapping is chosen once
+/// at startup, so changing it requires a game restart.
+pub const DESCRIPTOR_STRIPES_PRESETS: [(u32, &str); 3] = [
+    (0, "0 — 512-modulo (текущий, дефолт)"),
+    (1, "1 — hash-1024"),
+    (2, "2 — hash-16384 (+1 МБ/хип)"),
+];
+
+/// Maximum opt-in title-wait spin window in microseconds (overlap round 2,
+/// `VICTORY_WAIT_SPIN_US`); matches the runtime clamp. 0 = hooks not installed.
+pub const MAX_WAIT_SPIN_US: u32 = 200;
 
 /// Kept-mip cache ceiling (plan N5, `VICTORY_KEPT_MIPS_MB`): empty = the
 /// runtime formula `(budget/24).clamp(128, 512)` MiB, `off` = full trim
@@ -747,6 +805,16 @@ pub struct LauncherConfig {
     pub preload_threads: String,
     pub pipeline_hold_priority: PipelineHoldPriority,
     pub warm_manifest: WarmManifestMode,
+    // Overlap round 2 (A4, A5, A6.1, A8, B7, B12 + loop report). Defaults
+    // mirror the runtime defaults so an untouched config emits none of these.
+    pub state_pool: bool,
+    pub skip_untouched_lists: bool,
+    pub opt_view_mirror: bool,
+    pub descriptor_stripes: u32,
+    pub opt_release_held: bool,
+    pub wait_spin_us: u32,
+    pub loop_report: bool,
+    pub nvidia_shadow_replace: NvidiaShadowReplace,
     pub extra_env: String,
 }
 
@@ -820,6 +888,14 @@ impl Default for LauncherConfig {
             preload_threads: String::new(),
             pipeline_hold_priority: PipelineHoldPriority::Below,
             warm_manifest: WarmManifestMode::On,
+            state_pool: true,
+            skip_untouched_lists: false,
+            opt_view_mirror: true,
+            descriptor_stripes: 0,
+            opt_release_held: true,
+            wait_spin_us: 0,
+            loop_report: false,
+            nvidia_shadow_replace: NvidiaShadowReplace::Auto,
             extra_env: String::new(),
         }
     }
@@ -1371,6 +1447,41 @@ impl LauncherConfig {
             env.insert("VICTORY_WARM_MANIFEST".into(), v.into());
         }
 
+        // Overlap round 2 (A4, A5, A6.1, A8, B7, B12 + loop report): emitted
+        // only when explicitly changed from the runtime default (unset = as
+        // before). Rollback valves emit "0"; opt-ins emit "1"; the stripe
+        // mode and spin window are clamped to the runtime ranges.
+        if !self.state_pool {
+            env.insert("VICTORY_STATE_POOL".into(), "0".into());
+        }
+        if self.skip_untouched_lists {
+            env.insert("VICTORY_SKIP_UNTOUCHED_LISTS".into(), "1".into());
+        }
+        if !self.opt_view_mirror {
+            env.insert("VICTORY_OPT_VIEW_MIRROR".into(), "0".into());
+        }
+        if self.descriptor_stripes > 0 {
+            env.insert(
+                "VICTORY_DESCRIPTOR_STRIPES".into(),
+                self.descriptor_stripes.min(2).to_string(),
+            );
+        }
+        if !self.opt_release_held {
+            env.insert("VICTORY_OPT_RELEASE_HELD".into(), "0".into());
+        }
+        if self.wait_spin_us > 0 {
+            env.insert(
+                "VICTORY_WAIT_SPIN_US".into(),
+                self.wait_spin_us.min(MAX_WAIT_SPIN_US).to_string(),
+            );
+        }
+        if self.loop_report {
+            env.insert("VICTORY_LOOP_REPORT".into(), "1".into());
+        }
+        if let Some(v) = self.nvidia_shadow_replace.env_value() {
+            env.insert("VICTORY_NVIDIA_SHADOW_REPLACE".into(), v.into());
+        }
+
         // Toggleable Package F switches
         env.insert(
             "VICTORY_WC_NO_BACK".into(),
@@ -1838,6 +1949,14 @@ mod tests {
             preload_threads: "high".into(),
             pipeline_hold_priority: PipelineHoldPriority::Normal,
             warm_manifest: WarmManifestMode::Verify,
+            state_pool: false,
+            skip_untouched_lists: true,
+            opt_view_mirror: false,
+            descriptor_stripes: 2,
+            opt_release_held: false,
+            wait_spin_us: 120,
+            loop_report: true,
+            nvidia_shadow_replace: NvidiaShadowReplace::O3,
             extra_env: "FOO=bar; RUST_LOG=debug".into(),
         };
         assert_eq!(cfg.wave4_enabled_count(), 10);
@@ -1914,6 +2033,15 @@ extra_env = ""
         assert!(decoded.preload_threads.is_empty());
         assert_eq!(decoded.pipeline_hold_priority, PipelineHoldPriority::Below);
         assert_eq!(decoded.warm_manifest, WarmManifestMode::On);
+        // Overlap round 2 fields absent from the legacy TOML take runtime defaults.
+        assert!(decoded.state_pool);
+        assert!(!decoded.skip_untouched_lists);
+        assert!(decoded.opt_view_mirror);
+        assert_eq!(decoded.descriptor_stripes, 0);
+        assert!(decoded.opt_release_held);
+        assert_eq!(decoded.wait_spin_us, 0);
+        assert!(!decoded.loop_report);
+        assert_eq!(decoded.nvidia_shadow_replace, NvidiaShadowReplace::Auto);
     }
 
     #[test]
@@ -1962,6 +2090,14 @@ extra_env = ""
             "VICTORY_PRELOAD_THREADS",
             "VICTORY_PIPELINE_HOLD_PRIORITY",
             "VICTORY_WARM_MANIFEST",
+            "VICTORY_STATE_POOL",
+            "VICTORY_SKIP_UNTOUCHED_LISTS",
+            "VICTORY_OPT_VIEW_MIRROR",
+            "VICTORY_DESCRIPTOR_STRIPES",
+            "VICTORY_OPT_RELEASE_HELD",
+            "VICTORY_WAIT_SPIN_US",
+            "VICTORY_LOOP_REPORT",
+            "VICTORY_NVIDIA_SHADOW_REPLACE",
         ] {
             assert!(!def_env.contains_key(k), "{k} must stay unset by default");
         }
@@ -2135,6 +2271,119 @@ extra_env = ""
             Some("verify")
         );
         assert_eq!(ov_env.get("VICTORY_KEPT_MIPS_MB").map(String::as_str), Some("512"));
+    }
+
+    #[test]
+    fn overlap_round2_gui_switches_emit_expected_env() {
+        // Defaults mirror the runtime: none of the round-2 variables is emitted.
+        let def = LauncherConfig::default();
+        assert!(def.state_pool);
+        assert!(!def.skip_untouched_lists);
+        assert!(def.opt_view_mirror);
+        assert_eq!(def.descriptor_stripes, 0);
+        assert!(def.opt_release_held);
+        assert_eq!(def.wait_spin_us, 0);
+        assert!(!def.loop_report);
+        assert_eq!(def.nvidia_shadow_replace, NvidiaShadowReplace::Auto);
+        let def_env = def.build_env_for_threads(Path::new("."), 16);
+        for k in [
+            "VICTORY_STATE_POOL",
+            "VICTORY_SKIP_UNTOUCHED_LISTS",
+            "VICTORY_OPT_VIEW_MIRROR",
+            "VICTORY_DESCRIPTOR_STRIPES",
+            "VICTORY_OPT_RELEASE_HELD",
+            "VICTORY_WAIT_SPIN_US",
+            "VICTORY_LOOP_REPORT",
+            "VICTORY_NVIDIA_SHADOW_REPLACE",
+        ] {
+            assert!(!def_env.contains_key(k), "{k} must stay unset by default");
+        }
+
+        // Rolling back the on-by-default valves and enabling the opt-ins emits
+        // the exact runtime switches.
+        let custom = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            state_pool: false,
+            skip_untouched_lists: true,
+            opt_view_mirror: false,
+            descriptor_stripes: 2,
+            opt_release_held: false,
+            wait_spin_us: 120,
+            loop_report: true,
+            nvidia_shadow_replace: NvidiaShadowReplace::O3,
+            ..LauncherConfig::default()
+        };
+        let env = custom.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(env.get("VICTORY_STATE_POOL").map(String::as_str), Some("0"));
+        assert_eq!(
+            env.get("VICTORY_SKIP_UNTOUCHED_LISTS").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(env.get("VICTORY_OPT_VIEW_MIRROR").map(String::as_str), Some("0"));
+        assert_eq!(
+            env.get("VICTORY_DESCRIPTOR_STRIPES").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            env.get("VICTORY_OPT_RELEASE_HELD").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(env.get("VICTORY_WAIT_SPIN_US").map(String::as_str), Some("120"));
+        assert_eq!(env.get("VICTORY_LOOP_REPORT").map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get("VICTORY_NVIDIA_SHADOW_REPLACE").map(String::as_str),
+            Some("o3")
+        );
+
+        // Stripe mode 1, spin-window clamp to the runtime maximum, and the
+        // remaining shadow policies (`od`, `0`).
+        let variants = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            descriptor_stripes: 1,
+            wait_spin_us: 500,
+            nvidia_shadow_replace: NvidiaShadowReplace::Od,
+            ..LauncherConfig::default()
+        };
+        let var_env = variants.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(
+            var_env.get("VICTORY_DESCRIPTOR_STRIPES").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            var_env.get("VICTORY_WAIT_SPIN_US").map(String::as_str),
+            Some("200")
+        );
+        assert_eq!(
+            var_env.get("VICTORY_NVIDIA_SHADOW_REPLACE").map(String::as_str),
+            Some("od")
+        );
+        let off = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            nvidia_shadow_replace: NvidiaShadowReplace::Off,
+            ..LauncherConfig::default()
+        };
+        let off_env = off.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(
+            off_env.get("VICTORY_NVIDIA_SHADOW_REPLACE").map(String::as_str),
+            Some("0")
+        );
+
+        // User `extra_env` still overrides every round-2 switch.
+        let overridden = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            state_pool: false,
+            wait_spin_us: 120,
+            nvidia_shadow_replace: NvidiaShadowReplace::O3,
+            extra_env: "VICTORY_STATE_POOL=1; VICTORY_WAIT_SPIN_US=0; VICTORY_NVIDIA_SHADOW_REPLACE=auto".into(),
+            ..LauncherConfig::default()
+        };
+        let ov_env = overridden.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(ov_env.get("VICTORY_STATE_POOL").map(String::as_str), Some("1"));
+        assert_eq!(ov_env.get("VICTORY_WAIT_SPIN_US").map(String::as_str), Some("0"));
+        assert_eq!(
+            ov_env.get("VICTORY_NVIDIA_SHADOW_REPLACE").map(String::as_str),
+            Some("auto")
+        );
     }
 
     #[test]
