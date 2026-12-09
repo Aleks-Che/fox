@@ -42,6 +42,8 @@ struct Block {
     size: usize,
     apu: u32,
     layout: Layout,
+    /// Held in the process's working set (`VICTORY_AUDIO_LOCK`).
+    locked: bool,
 }
 
 struct Heap {
@@ -111,8 +113,9 @@ fn heap_alloc(size: usize, align: usize) -> Option<(*mut u8, u32)> {
         heap.give_back(apu, apu + layout.size() as u32);
         return None;
     }
+    let locked = lock_audio_pages(ptr, layout.size());
     heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout });
+        .insert(ptr as usize, Block { size, apu, layout, locked });
     heap.by_apu.insert(apu, ptr as usize);
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
@@ -130,8 +133,134 @@ fn heap_free(ptr: *mut u8) {
     heap.by_apu.remove(&block.apu);
     heap.give_back(block.apu, block.apu + block.layout.size() as u32);
     drop(heap);
+    if block.locked {
+        unlock_audio_pages(ptr, block.layout.size());
+    }
     // SAFETY: allocated by `heap_alloc` with this layout.
     unsafe { std::alloc::dealloc(ptr, block.layout) };
+}
+
+/// Whether APU heap blocks stay in the process's working set
+/// (`VICTORY_AUDIO_LOCK=1`: yes; unset or anything else: no, as before). The
+/// title's XMA input and rings live on this heap; when a long session has
+/// paged most of the layer's committed memory out, a burst of new voices (a
+/// camera move) waits on those pages and the mixer misses its deadline, which
+/// is heard as crackle. Locking the heap keeps those pages resident. Off until
+/// asked; at most 1 GiB is locked ([`AUDIO_LOCK_CAP`]).
+fn audio_lock() -> bool {
+    #[cfg(test)]
+    match TEST_LOCK_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| audio_lock_asked(std::env::var("VICTORY_AUDIO_LOCK").ok().as_deref()))
+}
+
+/// Whether `VICTORY_AUDIO_LOCK`, given as the environment would return it, is
+/// on: only `1` (trimmed) asks for it, as our other opt-in switches do.
+fn audio_lock_asked(var: Option<&str>) -> bool {
+    var.is_some_and(|v| v.trim() == "1")
+}
+
+/// Test override of [`audio_lock`]: 0 reads the environment, 1 forces off, 2
+/// forces on (the heap and the lock accounting are process-wide, so the tests
+/// that use it run one at a time under `CONTEXT_TESTS`).
+#[cfg(test)]
+static TEST_LOCK_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Locked APU heap bytes so far (`VICTORY_AUDIO_LOCK`).
+static AUDIO_LOCKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const AUDIO_LOCK_CAP: usize = 1 << 30;
+
+/// Whether a block of `size` bytes fits the lock cap with `held` already
+/// locked (the sum saturates, so a huge request never wraps past the cap).
+fn lock_fits(held: usize, size: usize) -> bool {
+    held.saturating_add(size) <= AUDIO_LOCK_CAP
+}
+
+/// Reports the cap refusal once: true the first time (the caller logs it), so
+/// a title that keeps asking past the cap is not warned on every allocation.
+fn cap_refusal_first(warned: &std::sync::atomic::AtomicBool) -> bool {
+    !warned.swap(true, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The working-set quota to ask for so `VirtualLock` can keep a block of
+/// `size` bytes: twice the block (at least 64 MiB) added to both the minimum
+/// and the maximum, the maximum never under the minimum. One `VirtualLock`
+/// alone is refused once the quota is spent, so the quota grows first.
+fn working_set_grow(min: usize, max: usize, size: usize) -> (usize, usize) {
+    let need = size.saturating_mul(2).max(64 << 20);
+    let min = min.saturating_add(need);
+    let max = max.max(min).saturating_add(need);
+    (min, max)
+}
+
+/// Holds a newly allocated APU heap block in the working set; false if the
+/// switch is off, the cap is full, or Windows refused.
+fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
+    if !audio_lock() || size == 0 {
+        return false;
+    }
+    let held = AUDIO_LOCKED.load(std::sync::atomic::Ordering::Relaxed);
+    if !lock_fits(held, size) {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if cap_refusal_first(&WARNED) {
+            tracing::warn!(size, held, "audio heap block not locked: 1 GiB cap (VICTORY_AUDIO_LOCK)");
+        }
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::VirtualLock;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize,
+        };
+        // Grow the working-set quota so VirtualLock can keep these pages.
+        let process = unsafe { GetCurrentProcess() };
+        let (mut min, mut max) = (0usize, 0usize);
+        // SAFETY: this process, and two outputs for its working-set quota.
+        let got = unsafe { GetProcessWorkingSetSize(process, &mut min, &mut max) } != 0;
+        if got {
+            let (min, max) = working_set_grow(min, max, size);
+            // SAFETY: this process; the sizes are the current quota plus the block.
+            unsafe { SetProcessWorkingSetSize(process, min, max) };
+        }
+        // SAFETY: a heap block we just allocated, of `size` bytes.
+        let ok = unsafe { VirtualLock(ptr.cast(), size) } != 0;
+        if ok {
+            AUDIO_LOCKED.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+            if size >= 1 << 20 {
+                tracing::info!(
+                    mb = size >> 20,
+                    "audio heap kept in the working set (VICTORY_AUDIO_LOCK)"
+                );
+            }
+        } else {
+            tracing::warn!(size, "VirtualLock of an audio heap block was refused");
+        }
+        ok
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ptr;
+        false
+    }
+}
+
+fn unlock_audio_pages(ptr: *mut u8, size: usize) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::VirtualUnlock;
+        // SAFETY: a block `lock_audio_pages` held with VirtualLock.
+        unsafe { VirtualUnlock(ptr.cast(), size) };
+        AUDIO_LOCKED.fetch_sub(size, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ptr, size);
+    }
 }
 
 /// Sizes the heap once, before anything is allocated from it. The console
@@ -1497,5 +1626,102 @@ mod tests {
         assert_eq!(parse_decoder_priority(Some("-9")), Some(-2));
         assert_eq!(parse_decoder_priority(Some("9")), Some(2));
         assert_eq!(parse_decoder_priority(Some("bad")), Some(2));
+    }
+
+    #[test]
+    fn audio_lock_is_opt_in_and_only_one_asks_for_it() {
+        assert!(!audio_lock_asked(None));
+        assert!(!audio_lock_asked(Some("")));
+        assert!(!audio_lock_asked(Some("0")));
+        assert!(!audio_lock_asked(Some("off")));
+        assert!(!audio_lock_asked(Some("true")));
+        assert!(audio_lock_asked(Some("1")));
+        assert!(audio_lock_asked(Some(" 1 ")));
+    }
+
+    #[test]
+    fn the_lock_cap_fits_a_gibibyte_and_never_wraps_past_it() {
+        assert!(lock_fits(0, AUDIO_LOCK_CAP));
+        assert!(!lock_fits(1, AUDIO_LOCK_CAP));
+        assert!(!lock_fits(AUDIO_LOCK_CAP, 1));
+        assert!(lock_fits(AUDIO_LOCK_CAP - 1, 1));
+        // A huge request saturates rather than wrapping under the cap.
+        assert!(!lock_fits(0, usize::MAX));
+        assert!(!lock_fits(AUDIO_LOCK_CAP, usize::MAX));
+    }
+
+    #[test]
+    fn the_cap_refusal_is_warned_once() {
+        let warned = std::sync::atomic::AtomicBool::new(false);
+        assert!(cap_refusal_first(&warned));
+        assert!(!cap_refusal_first(&warned));
+        assert!(!cap_refusal_first(&warned));
+    }
+
+    #[test]
+    fn the_working_set_quota_grows_by_twice_the_block_at_least_64_mib() {
+        let mib = 1usize << 20;
+        // A small block still asks for 64 MiB of headroom (the max grows by
+        // the same need on top of the new min).
+        assert_eq!(working_set_grow(0, 0, 4096), (64 * mib, 128 * mib));
+        // A large one asks for twice its size.
+        assert_eq!(working_set_grow(0, 0, 128 * mib), (256 * mib, 512 * mib));
+        // The current quota is kept and added to; the max never under the min.
+        assert_eq!(working_set_grow(100 * mib, 50 * mib, 4096), (164 * mib, 228 * mib));
+        // Overflow saturates.
+        assert_eq!(working_set_grow(usize::MAX, usize::MAX, usize::MAX), (usize::MAX, usize::MAX));
+    }
+
+    /// With the switch off nothing is locked; with it on a block is held in
+    /// the working set and counted, and freeing it unlocks and uncounts it.
+    /// The cap refuses a block that would pass 1 GiB. Runs under the heap's
+    /// serial lock (the accounting is process-wide).
+    #[test]
+    fn audio_pages_lock_and_unlock_with_the_switch_and_the_cap() {
+        let _serial = lock(&CONTEXT_TESTS);
+        use std::sync::atomic::Ordering::Relaxed;
+        let locked = || AUDIO_LOCKED.load(Relaxed);
+        let block_locked = |ptr: *mut u8| lock(&HEAP).blocks[&(ptr as usize)].locked;
+
+        // OFF: nothing locked, nothing counted.
+        TEST_LOCK_OVERRIDE.store(1, Relaxed);
+        let before = locked();
+        let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 0x1000, 0x1000, 1), S_OK);
+        assert!(!block_locked(ptr.cast()));
+        assert_eq!(locked(), before);
+        ApuFree(ptr);
+        assert_eq!(locked(), before);
+
+        // ON: a block is locked and counted, freeing it unlocks and uncounts.
+        TEST_LOCK_OVERRIDE.store(2, Relaxed);
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 0x1000, 0x1000, 1), S_OK);
+        #[cfg(windows)]
+        {
+            assert!(block_locked(ptr.cast()));
+            assert_eq!(locked(), before + 0x1000);
+        }
+        ApuFree(ptr);
+        assert_eq!(locked(), before);
+
+        // The cap: with almost 1 GiB already held, a block that would pass it
+        // is not locked (and the accounting does not move).
+        let headroom = 0x1000usize;
+        AUDIO_LOCKED.fetch_add(AUDIO_LOCK_CAP - headroom, Relaxed);
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 0x2000, 0x1000, 1), S_OK);
+        assert!(!block_locked(ptr.cast()), "past the 1 GiB cap");
+        assert_eq!(locked(), AUDIO_LOCK_CAP - headroom);
+        ApuFree(ptr);
+        // A block that still fits is locked.
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 0x1000, 0x1000, 1), S_OK);
+        #[cfg(windows)]
+        {
+            assert!(block_locked(ptr.cast()));
+            assert_eq!(locked(), AUDIO_LOCK_CAP);
+        }
+        ApuFree(ptr);
+        AUDIO_LOCKED.fetch_sub(AUDIO_LOCK_CAP - headroom, Relaxed);
+        assert_eq!(locked(), before);
+        TEST_LOCK_OVERRIDE.store(0, Relaxed);
     }
 }

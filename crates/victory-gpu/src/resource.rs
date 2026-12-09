@@ -1574,6 +1574,60 @@ static REPLACED: std::sync::Mutex<Vec<(u64, Made)>> = std::sync::Mutex::new(Vec:
 #[cfg(windows)]
 pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// The player's texture detail (`VICTORY_TEXTURE_DETAIL=0|1|2`, full by
+/// default): streamed textures this many levels coarser than the title asks
+/// for, at every distance, not only far away. Each level down takes about
+/// three quarters off the nearest textures' memory on the card — a proactive
+/// valve for a card whose memory fills (our `VICTORY_SMALL_WHEN_FULL` is the
+/// reactive one). ⚠️ Visual compromise: the textures are coarser; strictly
+/// opt-in, full unless asked.
+///
+/// Live: [`ask_texture_detail`] reaches it without a restart (the launcher's
+/// slider, track T-H, will call it); the environment seeds it once.
+static TEXTURE_DETAIL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The most levels the detail takes: the coarsest level stays.
+const MOST_TEXTURE_DROP: u32 = 2;
+
+/// Sets the player's texture detail (`levels` below the title's choice, held
+/// to 0..=2). Live: the next view asked for reads it.
+#[cfg(windows)]
+#[allow(dead_code)] // the launcher's slider (track T-H) calls this
+pub(crate) fn ask_texture_detail(levels: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let levels = levels.min(MOST_TEXTURE_DROP);
+    if TEXTURE_DETAIL.swap(levels, Relaxed) != levels {
+        tracing::info!("streamed textures {levels} levels below the title's choice (VICTORY_TEXTURE_DETAIL)");
+    }
+}
+
+/// The levels below the title's choice every streamed texture is asked for;
+/// read at every level a view names (so the switch is live).
+#[cfg(windows)]
+fn texture_detail() -> u32 {
+    use std::sync::atomic::Ordering::Relaxed;
+    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| {
+        let asked = std::env::var("VICTORY_TEXTURE_DETAIL")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+            .min(MOST_TEXTURE_DROP);
+        TEXTURE_DETAIL.store(asked, Relaxed);
+    });
+    TEXTURE_DETAIL.load(Relaxed)
+}
+
+/// The level a streamed texture of `levels` mips is asked for with the player's
+/// detail `drop`: `drop` levels coarser than the title's `first`, never past
+/// the coarsest level (`levels - 1`) and never below 0 (the sum saturates).
+fn detail_level(first: u32, levels: u32, drop: u32) -> u32 {
+    if drop == 0 {
+        return first;
+    }
+    first.saturating_add(drop).min(levels.saturating_sub(1))
+}
+
 /// A view of the placed texture `this` that starts at level `first` is made
 /// or brought up to date: a host copy without that level is replaced by one
 /// with it (made and filled at the next use; the slots that show the old
@@ -1588,6 +1642,11 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.dimension == BUFFER || !r.host.placed.load(Relaxed) {
         return;
     }
+    // The player's texture detail: the streamed texture is asked for coarser
+    // at every distance (N6). Applied here so `wanted` holds the coarsened
+    // level and the replace comparison below stays consistent with the copy
+    // `hosted` makes (which coarsens the viewed level the same way).
+    let first = detail_level(first, mip_count(&r.desc), texture_detail());
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(first, Relaxed);
@@ -2424,6 +2483,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if tiled.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
+            // The player's texture detail (N6): coarsen the viewed level the
+            // same way `want_level` coarsens the asked one, so the min of the
+            // two is the title's effective level taken down once (not twice).
+            let viewed = if viewed == u32::MAX {
+                viewed
+            } else {
+                detail_level(viewed, mip_count(&r.desc), texture_detail())
+            };
             let first = wanted.min(viewed);
             if first != u32::MAX {
                 base = base_level(&r.desc, first);
@@ -6986,6 +7053,39 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
     }
 
+    /// The player's texture detail takes the streamed texture coarser at every
+    /// distance: a view from level 2 is asked for from level 2 at full, 3 at
+    /// one level down, 4 at two. The switch is live (the atomic is read at
+    /// every level asked, no restart). Skipped without a host device.
+    #[cfg(windows)]
+    #[test]
+    fn texture_detail_takes_the_streamed_texture_coarser_live() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() || !held_only() {
+            return;
+        }
+        // 256x256 BC7, nine levels, 4 KiB blocks (as the level test).
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap();
+        // A fresh texture per detail: the level `want_level` asks for (and
+        // stores in `wanted`) is the title's level taken down by the detail.
+        let asked_at = |detail: u32| -> u32 {
+            ask_texture_detail(detail);
+            // SAFETY: memory of our own that stays.
+            let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            let texture = texture_at(at as u64, &desc).unwrap();
+            want_level(texture, 2);
+            resource(texture).host.wanted.load(Relaxed)
+        };
+        assert_eq!(asked_at(0), 2, "full");
+        assert_eq!(asked_at(1), 3, "one level down");
+        assert_eq!(asked_at(2), 4, "two levels down");
+        // Live: back to full without a restart.
+        assert_eq!(asked_at(0), 2, "live back to full");
+        assert_eq!(texture_detail(), 0);
+    }
+
     #[test]
     fn unregistering_page_pools_reclaims_their_records() {
         let device = crate::device::device();
@@ -7265,5 +7365,49 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(twin_room(0));
         assert!(twin_room(65_535));
         assert!(!twin_room(65_536));
+    }
+}
+
+#[cfg(test)]
+mod texture_detail_tests {
+    use super::detail_level;
+
+    #[test]
+    fn the_detail_takes_the_level_down_and_never_past_the_coarsest() {
+        // Full: unchanged at every level.
+        assert_eq!(detail_level(0, 9, 0), 0);
+        assert_eq!(detail_level(2, 9, 0), 2);
+        assert_eq!(detail_level(8, 9, 0), 8);
+        // One and two levels down.
+        assert_eq!(detail_level(0, 9, 1), 1);
+        assert_eq!(detail_level(2, 9, 1), 3);
+        assert_eq!(detail_level(0, 9, 2), 2);
+        assert_eq!(detail_level(2, 9, 2), 4);
+        // Never past the coarsest level (levels - 1).
+        assert_eq!(detail_level(8, 9, 1), 8);
+        assert_eq!(detail_level(8, 9, 2), 8);
+        assert_eq!(detail_level(7, 9, 2), 8);
+        // A single-level texture stays at 0; the sum saturates, never below 0.
+        assert_eq!(detail_level(0, 1, 2), 0);
+        assert_eq!(detail_level(0, 0, 2), 0);
+        assert_eq!(detail_level(u32::MAX, 9, 2), 8);
+    }
+
+    /// The switch is live: setting it is read at once, no restart, and held to
+    /// 0..=2 (the coarsest stays).
+    #[cfg(windows)]
+    #[test]
+    fn the_detail_switch_is_live_and_clamped() {
+        use super::{ask_texture_detail, texture_detail};
+        ask_texture_detail(0);
+        assert_eq!(texture_detail(), 0);
+        ask_texture_detail(1);
+        assert_eq!(texture_detail(), 1);
+        ask_texture_detail(2);
+        assert_eq!(texture_detail(), 2);
+        ask_texture_detail(9);
+        assert_eq!(texture_detail(), 2, "held to the most");
+        ask_texture_detail(0);
+        assert_eq!(texture_detail(), 0);
     }
 }

@@ -368,6 +368,33 @@ pub fn pair(value: Option<&str>) -> [f32; 2] {
     }
 }
 
+/// Clamps a measured title frame step before smoothing into the present
+/// interval (N23): a step under 4 ms (a spike of fast frames) or over 160 ms
+/// (a load, a stall) is held to those bounds, so one long frame does not
+/// double the next frame's steps.
+pub fn clamp_step(step: std::time::Duration) -> std::time::Duration {
+    step.clamp(std::time::Duration::from_millis(4), std::time::Duration::from_millis(160))
+}
+
+/// [`clamp_step`] of a step in milliseconds as the title reports it (which may
+/// be negative or not a number): such a step is held to the 4 ms floor.
+pub fn clamp_step_ms(ms: f64) -> std::time::Duration {
+    if !ms.is_finite() || ms < 4.0 {
+        return std::time::Duration::from_millis(4);
+    }
+    clamp_step(std::time::Duration::from_secs_f64(ms / 1000.0))
+}
+
+/// The most the anchor may shift the waiting pictures (N23): a slot
+/// (`interval / (each + 1)`) less a small margin (`min(1 ms, slot / 4)`), so
+/// the title's own picture (`Kept`, a slot `each` slots after the present)
+/// stays strictly ahead of the next title present at 2x, 3x, 4x and beyond.
+pub fn anchor_wait_cap(interval: std::time::Duration, each: u32) -> std::time::Duration {
+    let slot = interval / (each.max(1) + 1);
+    let margin = std::time::Duration::from_millis(1).min(slot / 4);
+    slot.saturating_sub(margin)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,5 +588,65 @@ mod tests {
         assert_eq!(pair(Some("1")), [1.0, 1.0]);
         assert_eq!(pair(Some("1,2,3")), [1.0, 1.0]);
         assert_eq!(pair(Some("x,1")), [1.0, 1.0]);
+    }
+
+    #[test]
+    fn clamp_step_bounds_low_fps_and_spikes() {
+        use std::time::Duration;
+        assert_eq!(clamp_step(Duration::from_millis(1)), Duration::from_millis(4));
+        assert_eq!(clamp_step(Duration::from_millis(4)), Duration::from_millis(4));
+        assert_eq!(clamp_step(Duration::from_micros(33_333)), Duration::from_micros(33_333));
+        assert_eq!(clamp_step(Duration::from_micros(66_667)), Duration::from_micros(66_667));
+        assert_eq!(clamp_step(Duration::from_millis(120)), Duration::from_millis(120));
+        assert_eq!(clamp_step(Duration::from_millis(160)), Duration::from_millis(160));
+        assert_eq!(clamp_step(Duration::from_millis(250)), Duration::from_millis(160));
+        assert_eq!(clamp_step(Duration::ZERO), Duration::from_millis(4));
+    }
+
+    #[test]
+    fn clamp_step_ms_holds_negative_and_nan_to_the_floor() {
+        use std::time::Duration;
+        assert_eq!(clamp_step_ms(16.7), Duration::from_secs_f64(0.0167));
+        assert_eq!(clamp_step_ms(0.0), Duration::from_millis(4));
+        assert_eq!(clamp_step_ms(-5.0), Duration::from_millis(4));
+        assert_eq!(clamp_step_ms(f64::NAN), Duration::from_millis(4));
+        assert_eq!(clamp_step_ms(f64::INFINITY), Duration::from_millis(4));
+        assert_eq!(clamp_step_ms(3.0), Duration::from_millis(4));
+        assert_eq!(clamp_step_ms(250.0), Duration::from_millis(160));
+    }
+
+    #[test]
+    fn anchor_wait_cap_keeps_kept_before_next_present() {
+        use std::time::Duration;
+        // 15 FPS (~66.7 ms), 30 FPS (~33.3 ms), 60 FPS (~16.7 ms), clamped 160 ms.
+        for interval in [
+            Duration::from_micros(16_667),
+            Duration::from_micros(33_333),
+            Duration::from_micros(66_667),
+            Duration::from_millis(160),
+        ] {
+            // each = 1, 2, 3, 5 (2x, 3x, 4x, 6x).
+            for each in [1u32, 2, 3, 5] {
+                let step = interval / (each + 1);
+                let cap = anchor_wait_cap(interval, each);
+                let kept_at = step * each + cap;
+                assert!(
+                    kept_at < interval,
+                    "each={each} interval={interval:?}: kept_at={kept_at:?} must stay < interval"
+                );
+                assert!(cap > Duration::ZERO, "each={each} interval={interval:?}: cap must be positive");
+            }
+        }
+        // Concrete 2x caps at 15 FPS and 30 FPS (slot - 1 ms margin).
+        assert_eq!(anchor_wait_cap(Duration::from_millis(66), 1), Duration::from_millis(32));
+        assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
+        // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows.
+        assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+        // each=0 is held to 1 (a slot of half the interval).
+        assert_eq!(anchor_wait_cap(Duration::from_millis(64), 0), Duration::from_millis(31));
+        // A tiny interval: the margin is a quarter of the slot, cap positive.
+        let tiny = Duration::from_millis(2);
+        assert!(anchor_wait_cap(tiny, 1) > Duration::ZERO);
+        assert!(anchor_wait_cap(tiny, 1) < tiny / 2);
     }
 }

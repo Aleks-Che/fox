@@ -1052,10 +1052,151 @@ pub(crate) fn let_go_staging(idle_ms: u64) -> (u64, u64) {
         }
         keep
     });
+    // The kept-mip ceiling and the card-budget valve (N5): the buffers no
+    // list holds are the cache of unused mips; cap them and, when the card
+    // is over its budget, let the oldest go until the free space is met.
+    if kept_trim_on() {
+        trim_kept_staging(map, &mut went, &mut bytes);
+    }
     if went > 0 {
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
     }
     (went, bytes)
+}
+
+/// The ceiling of the kept staging cache (the unused mips, N5): an explicit
+/// `VICTORY_KEPT_MIPS_MB` takes precedence; else a twenty-fourth of the card's
+/// budget, held between 128 MiB and 512 MiB; with no budget reported, nothing
+/// is kept unless the override asks for it. `cap == 0` disables the cache.
+fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
+    match (cap, target) {
+        (Some(cap), _) => cap,
+        (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
+        (None, None) => 0,
+    }
+}
+
+/// `VICTORY_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB
+/// (up to 1 TiB; `0` disables the cache; unset or unreadable: no override).
+fn kept_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_kept_cap(std::env::var("VICTORY_KEPT_MIPS_MB").ok().as_deref());
+        if let Some(bytes) = cap {
+            tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (VICTORY_KEPT_MIPS_MB)");
+        }
+        cap
+    })
+}
+
+fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
+    let mb: u64 = value?.trim().parse().ok()?;
+    Some(mb.min(1 << 20) << 20)
+}
+
+/// Whether the kept-mip ceiling trim runs. `VICTORY_KEPT_MIPS_MB=off` disables
+/// it entirely: the staging cache is kept by idle time alone, as before (the
+/// rollback). Unset or a number: on (the ceiling is the new default).
+fn kept_trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("VICTORY_KEPT_MIPS_MB").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
+    })
+}
+
+/// The card's budget as the target the kept-mip ceiling scales with; `None`
+/// when the system reports no figures.
+fn kept_target() -> Option<u64> {
+    crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget)
+}
+
+/// What the card asks the texture heaps to free (N5): `used + reserve - target`,
+/// with the free space `heaps - taken + going`. The target and reserve are a
+/// sixteenth of the budget (the margin the layer keeps under it, between
+/// 256 MiB and 1 GiB), as the reference does. With no figures, nothing is asked.
+fn card_pressure() -> (u64, u64) {
+    let Some([budget, used, ..]) = crate::host::host().and_then(|h| h.video_memory()) else {
+        return (0, 0);
+    };
+    let margin = (budget / 16).max(256 << 20);
+    let target = budget.saturating_sub(margin);
+    let reserve = (budget / 16).clamp(256 << 20, 1 << 30);
+    let asked = used.saturating_add(reserve).saturating_sub(target);
+    let free = crate::pool::texture_room().saturating_add(going_bytes());
+    (asked, free)
+}
+
+/// Oldest-first eviction of the kept cache (N5). `kept` is the droppable
+/// entries, oldest first: (moment last used, bytes). Drops from the front
+/// while the kept bytes exceed `limit` (`0`: nothing is kept) or the free
+/// space is under `asked`; each drop adds its bytes to `free`. Returns how
+/// many entries to drop and their bytes.
+fn kept_evict(kept: &[(u64, u64)], limit: u64, asked: u64, free: u64) -> (usize, u64) {
+    let mut total: u64 = kept.iter().map(|&(_, b)| b).sum();
+    let mut free = free;
+    let (mut n, mut dropped) = (0usize, 0u64);
+    for &(_, bytes) in kept {
+        if !(limit == 0 || total > limit || free < asked) {
+            break;
+        }
+        total = total.saturating_sub(bytes);
+        free = free.saturating_add(bytes);
+        dropped += bytes;
+        n += 1;
+    }
+    (n, dropped)
+}
+
+/// Bytes of staging let go in the last [`GOING_FRAMES`] frames: their memory
+/// may not be free in the card's figures yet, so they count as free (as the
+/// reference's `going` does), lest the valve ask for the same bytes again.
+static GOING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+const GOING_FRAMES: u64 = 3;
+
+fn going_add(bytes: u64) {
+    let frame = crate::frame::current();
+    GOING.lock().unwrap_or_else(|e| e.into_inner()).push((frame, bytes));
+}
+
+fn going_bytes() -> u64 {
+    let frame = crate::frame::current();
+    let mut going = GOING.lock().unwrap_or_else(|e| e.into_inner());
+    going.retain(|&(at, _)| frame < at + GOING_FRAMES);
+    going.iter().map(|&(_, b)| b).sum()
+}
+
+/// Applies [`kept_evict`] to the staging cache: the buffers no list holds
+/// (`Arc::strong_count == 1`), oldest first, under the ceiling and the card's
+/// ask. Updates the sweep's counters as the idle retain does.
+fn trim_kept_staging(map: &mut HashMap<usize, Arc<Staging>>, went: &mut u64, bytes: &mut u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let limit = kept_limit(kept_target(), kept_cap());
+    let (asked, free) = card_pressure();
+    let total: u64 = map
+        .values()
+        .filter(|s| Arc::strong_count(s) == 1)
+        .map(|s| s.bytes)
+        .sum();
+    if !(limit == 0 || total > limit || free < asked) {
+        return;
+    }
+    let mut kept: Vec<(u64, u64, usize)> = map
+        .iter()
+        .filter(|(_, s)| Arc::strong_count(s) == 1)
+        .map(|(&at, s)| (s.used.load(Relaxed), s.bytes, at))
+        .collect();
+    kept.sort_unstable();
+    let pairs: Vec<(u64, u64)> = kept.iter().map(|&(m, b, _)| (m, b)).collect();
+    let (n, _) = kept_evict(&pairs, limit, asked, free);
+    for &(_, _, at) in kept.iter().take(n) {
+        if let Some(s) = map.remove(&at) {
+            LET_GO[0].fetch_add(1, Relaxed);
+            LET_GO[1].fetch_add(s.bytes, Relaxed);
+            *went += 1;
+            *bytes += s.bytes;
+            going_add(s.bytes);
+        }
+    }
 }
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
@@ -4511,5 +4652,66 @@ mod prelude_upload_tests {
         assert!(!partial_due(Some(100), 101, false));
         assert!(!partial_due(Some(100), 129, false));
         assert!(partial_due(Some(100), 130, false));
+    }
+}
+
+#[cfg(test)]
+mod kept_mip_tests {
+    use super::{kept_evict, kept_limit, parse_kept_cap};
+
+    #[test]
+    fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
+        assert_eq!(kept_limit(Some(0), None), 128 << 20);
+        assert_eq!(kept_limit(Some(7680 << 20), None), 320 << 20);
+        assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
+        assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
+        assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn with_no_card_budget_only_an_explicit_limit_keeps_anything() {
+        assert_eq!(kept_limit(None, None), 0);
+        // VICTORY_KEPT_MIPS_MB still takes precedence.
+        assert_eq!(kept_limit(None, Some(256 << 20)), 256 << 20);
+        assert_eq!(kept_limit(None, Some(0)), 0);
+    }
+
+    #[test]
+    fn the_cap_is_megabytes_and_unset_or_unreadable_is_no_cap() {
+        assert_eq!(parse_kept_cap(None), None);
+        assert_eq!(parse_kept_cap(Some("")), None);
+        assert_eq!(parse_kept_cap(Some("lots")), None);
+        assert_eq!(parse_kept_cap(Some("-1")), None);
+        assert_eq!(parse_kept_cap(Some(" 512 ")), Some(512 << 20));
+        assert_eq!(parse_kept_cap(Some("0")), Some(0));
+        assert_eq!(parse_kept_cap(Some("128")), Some(128 << 20));
+        // Never overflows: a huge value is held to 1 TiB.
+        assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+
+    #[test]
+    fn eviction_is_oldest_first_and_stops_at_the_ask() {
+        // (moment, bytes), oldest first.
+        let kept = [(1u64, 100u64), (2, 200), (3, 300)];
+        // Under the ceiling and nothing asked: nothing goes.
+        assert_eq!(kept_evict(&kept, 1000, 0, 0), (0, 0));
+        // The ceiling alone: drop oldest until the rest fits (600 > 250 drops
+        // 100, 500 > 250 drops 200, 300 > 250 drops 300, 0 fits).
+        assert_eq!(kept_evict(&kept, 250, 0, 0), (3, 600));
+        // The ask alone: free 0 < 250 drops 100 (free 100), then 200 (free
+        // 300 >= 250): stops, oldest first, the newest stays.
+        assert_eq!(kept_evict(&kept, 1000, 250, 0), (2, 300));
+        // Free already meets the ask: nothing goes.
+        assert_eq!(kept_evict(&kept, 1000, 250, 250), (0, 0));
+        // A starting free counts toward the ask.
+        assert_eq!(kept_evict(&kept, 1000, 250, 150), (1, 100));
+    }
+
+    #[test]
+    fn a_zero_ceiling_disables_the_cache_and_an_empty_one_drops_nothing() {
+        let kept = [(1u64, 100u64), (2, 200)];
+        assert_eq!(kept_evict(&kept, 0, 0, 0), (2, 300));
+        assert_eq!(kept_evict(&[], 0, 1000, 0), (0, 0));
+        assert_eq!(kept_evict(&[], 100, 0, 0), (0, 0));
     }
 }

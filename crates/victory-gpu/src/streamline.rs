@@ -2367,9 +2367,95 @@ fn spent(slot: usize, since: std::time::Instant) {
     TIMES[slot].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
 }
 
+/// Whether the steps between shown pictures start when the card has made the
+/// first generated one (`VICTORY_FG_PACE_MADE`, on unless `0`) or at the
+/// title's present, as before (N23). Our frame generation's own pacing waits
+/// inside Streamline's proxy `Present`; this aligns the next present's call
+/// with the card's readiness, so the intervals do not alternate short and long
+/// (judder at an even multiplier). `=0` is the rollback: no fence, no wait.
+fn pace_from_made() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| pace_from_made_value(std::env::var("VICTORY_FG_PACE_MADE").ok().as_deref()))
+}
+
+/// Whether `VICTORY_FG_PACE_MADE`, given as the environment would return it,
+/// leaves the pacing on: on unless `0` (trimmed), as the reference does.
+fn pace_from_made_value(var: Option<&str>) -> bool {
+    var.is_none_or(|v| v.trim() != "0")
+}
+
+/// The title's present interval, smoothed (N23): half the last step and half
+/// the one before, so one long frame does not double the next frame's steps.
+static PACE_INTERVAL: Mutex<std::time::Duration> = Mutex::new(std::time::Duration::from_micros(33_333));
+static PACE_LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// A fence signalled after each frame-generation present, behind the work
+/// Streamline sent in it: its completion means the card has made that frame's
+/// generated pictures (N23's anchor).
+static FG_PACE_FENCE: OnceLock<ID3D12Fence> = OnceLock::new();
+static FG_PACE_NEXT: AtomicU64 = AtomicU64::new(0);
+static FG_PACE_SIGNALLED: AtomicU64 = AtomicU64::new(0);
+
+/// Signals the pacing fence after a present whose frame generation ran (the
+/// queue orders it behind Streamline's work). Called from [`present_ends`].
+fn pace_signal() {
+    let Some(host) = crate::host::host() else { return };
+    let fence = FG_PACE_FENCE.get().or_else(|| {
+        // SAFETY: the host device is live.
+        let fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let _ = FG_PACE_FENCE.set(fence);
+        FG_PACE_FENCE.get()
+    });
+    let value = FG_PACE_NEXT.fetch_add(1, Relaxed) + 1;
+    // SAFETY: the queue and fence are live; this is after Present.
+    if fence.is_some_and(|fence| unsafe { host.queue().Signal(fence, value) }.is_ok()) {
+        FG_PACE_SIGNALLED.store(value, Relaxed);
+    }
+}
+
+/// Waits for the card to have made the previous present's generated work
+/// before this present's steps start (N23), bounded by [`plan::anchor_wait_cap`]
+/// so the title's own picture stays strictly ahead of its next present at 2x,
+/// 3x, 4x. Only while frame generation is on; the interval is smoothed from the
+/// title's present steps ([`plan::clamp_step`]).
+fn pace_present() {
+    if !calls().framegen_on {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let interval = {
+        let mut last = PACE_LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut interval = PACE_INTERVAL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(last) = last.replace(now) {
+            let step = plan::clamp_step(now.duration_since(last));
+            *interval = (*interval + step) / 2;
+        }
+        *interval
+    };
+    let Some(fence) = FG_PACE_FENCE.get() else { return };
+    let value = FG_PACE_SIGNALLED.load(Relaxed);
+    if value == 0 {
+        return;
+    }
+    let each = FG_FRAMES_ASKED.load(Relaxed).max(1);
+    let cap = plan::anchor_wait_cap(interval, each);
+    let since = std::time::Instant::now();
+    loop {
+        // SAFETY: the fence is live.
+        let made = unsafe { fence.GetCompletedValue() } >= value;
+        if made || since.elapsed() >= cap {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(500));
+    }
+}
+
 /// When the present call of a frame [`present_begins`] began begins: `None`
 /// without frame generation (nothing is timed then).
 pub(crate) fn present_called(presenting: &Option<Presenting>) -> Option<std::time::Instant> {
+    if presenting.is_some() && pace_from_made() {
+        pace_present();
+    }
     presenting.is_some().then(std::time::Instant::now)
 }
 
@@ -2432,6 +2518,11 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
                     "DLSS Frame Generation status changed (0 ok, 1 output too small, 2 Reflex not seen, 4 HDR format, 8 constants invalid, 16 back buffer index not asked)"
                 );
             }
+        }
+        // The anchor for the next present's steps (N23): the card has made
+        // this frame's generated work once this fence completes.
+        if pace_from_made() {
+            pace_signal();
         }
     }
     spent(T_AFTER, began);
@@ -2786,6 +2877,16 @@ mod tests {
         assert_eq!(framegen_reserve_of(mb(5600)), mb(350)); // 8 GB
         assert_eq!(framegen_reserve_of(mb(11_013)), mb(512)); // 12 GB
         assert_eq!(framegen_reserve_of(mb(28_400)), mb(512)); // 32 GB
+    }
+
+    #[test]
+    fn fg_pace_made_is_on_unless_zero() {
+        assert!(pace_from_made_value(None));
+        assert!(pace_from_made_value(Some("1")));
+        assert!(pace_from_made_value(Some("")));
+        assert!(pace_from_made_value(Some("on")));
+        assert!(!pace_from_made_value(Some("0")));
+        assert!(!pace_from_made_value(Some(" 0 ")));
     }
 
     #[test]
