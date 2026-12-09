@@ -148,6 +148,24 @@ impl Slots {
     }
 }
 
+/// A made-lock on its own cache line (stripes modes 1/2): neighbouring locks
+/// of the array do not share one, so slots hashed apart do not bounce the
+/// line between cores (larp `MadeStripe`, Darner 710852a).
+#[repr(align(64))]
+struct MadeStripe(Mutex<()>);
+
+/// The locks a [`Made`] chooses from, by `VICTORY_DESCRIPTOR_STRIPES`
+/// ([`stripes_mode`]). Fixed for the heap's life; [`Made::lock`] is the only
+/// place the mapping is applied, so every call site uses the same one.
+enum MadeLocks {
+    /// Mode 0 (default): the original 512 unpadded locks, `index % 512` —
+    /// byte-for-byte the behaviour before stripes.
+    Fixed([Mutex<()>; Made::LOCKS]),
+    /// Modes 1/2: the slot hashed ([`Stripes`]) into at most 1024/16384
+    /// cache-line-padded locks (64 KiB/1 MiB per large heap).
+    Striped { map: Stripes, locks: Box<[MadeStripe]> },
+}
+
 /// The record each slot of a heap was last made from, and a lock for every
 /// few hundredth of the slots: whoever makes a slot holds its lock, and no
 /// other.
@@ -158,21 +176,58 @@ impl Slots {
 /// (profile thin-2).
 struct Made {
     keys: Vec<std::sync::atomic::AtomicU64>,
-    locks: [Mutex<()>; Self::LOCKS],
+    locks: MadeLocks,
 }
 
 impl Made {
     const LOCKS: usize = 512;
 
     fn new(count: usize) -> Self {
+        Self::with_mode(count, stripes_mode())
+    }
+
+    fn with_mode(count: usize, mode: u8) -> Self {
         let mut keys = Vec::new();
         keys.resize_with(count, Default::default);
-        Made { keys, locks: [const { Mutex::new(()) }; Self::LOCKS] }
+        let locks = match mode {
+            1 | 2 => {
+                let map = Stripes::new(count, mode);
+                MadeLocks::Striped {
+                    locks: (0..map.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
+                    map,
+                }
+            }
+            _ => MadeLocks::Fixed([const { Mutex::new(()) }; Self::LOCKS]),
+        };
+        let made = Made { keys, locks };
+        tracing::debug!(mode, count, locks = made.lock_count(), "descriptor made locks");
+        made
+    }
+
+    /// How many locks the mapping chooses from (diagnostics).
+    fn lock_count(&self) -> usize {
+        match &self.locks {
+            MadeLocks::Fixed(locks) => locks.len(),
+            MadeLocks::Striped { map, .. } => map.len(),
+        }
     }
 
     /// The lock slot `index` is made under. Neighbours have different ones.
     fn lock(&self, index: u32) -> std::sync::MutexGuard<'_, ()> {
-        self.locks[index as usize % Self::LOCKS].lock().unwrap_or_else(|e| e.into_inner())
+        match &self.locks {
+            MadeLocks::Fixed(locks) => locks[index as usize % Self::LOCKS].lock(),
+            MadeLocks::Striped { map, locks } => locks[map.at(index)].0.lock(),
+        }
+        .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Which lock `index` maps to (tests: the mapping without a GPU).
+    #[cfg(test)]
+    fn lock_index(&self, index: u32) -> usize {
+        match &self.locks {
+            MadeLocks::Fixed(_) => index as usize % Self::LOCKS,
+            MadeLocks::Striped { map, .. } => map.at(index),
+        }
     }
 
     fn get(&self, index: u32) -> Option<u64> {
@@ -279,6 +334,12 @@ pub(crate) struct HostHeap {
     /// Per title slot, 2-bit tracking flags (`KIND_TEX`, `KIND_PLACED`) so
     /// buffer-only writes skip `self.textures` and `self.placed` locks.
     slot_kinds: Box<[std::sync::atomic::AtomicU8]>,
+    /// Per title slot, the kind of null descriptor resident in it
+    /// ([`NULL_KIND_OTHER`] and friends), noted under the slot's `made`
+    /// lock on every descriptor write: repeated writes of the same kind of
+    /// null view then skip making it again ([`view_mirror`]; larp's
+    /// `null_kind`, adapted to our five kinds).
+    null_kind: Box<[std::sync::atomic::AtomicU8]>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -1113,6 +1174,8 @@ pub(crate) struct Spans {
 }
 
 mod repoint;
+mod stripes;
+use stripes::Stripes;
 
 /// When a view the title writes makes an older view of other memory stale.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2807,6 +2870,11 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU8::new(0))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
+            // Every slot starts as the default null 2D SRV (`fill_null`).
+            null_kind: (0..if sampler { 0 } else { room as usize })
+                .map(|_| std::sync::atomic::AtomicU8::new(NULL_KIND_DEFAULT_SRV))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
             buffers: Slots::new(room as usize),
             changed: Slots::new(room as usize),
             textures: Mutex::new(TextureQueue::with_marks(queue_marks.clone())),
@@ -3885,6 +3953,7 @@ impl HostHeap {
             };
             if let Some(kept) = make(&view, self.at(slot)) {
                 self.put(slot);
+                self.note_null_kind(slot, NULL_KIND_OTHER);
                 self.keep(slot, kept);
                 remade += 1;
             }
@@ -4001,6 +4070,7 @@ impl HostHeap {
                 self.made.set(index, 0);
                 let kept = neutral_for(&view, self.at(index));
                 self.put(index);
+                self.note_null_kind(index, NULL_KIND_OTHER);
                 self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
                 NEUTRAL[UPLOAD_WAITS].fetch_add(u64::from(kept.is_some()), Relaxed);
@@ -4216,6 +4286,7 @@ impl HostHeap {
             let stale = self.note_buffer(index, Some(&view), true);
             if let Some(kept) = make(&view, self.at(index)) {
                 self.put(index);
+                self.note_null_kind(index, NULL_KIND_OTHER);
                 self.quick_is(index, 0);
                 self.clear_twin(index);
                 self.made.set(index, key);
@@ -4293,6 +4364,7 @@ impl HostHeap {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
                 self.put(f.index);
+                self.note_null_kind(f.index, NULL_KIND_OTHER);
                 #[cfg(feature = "diagnostics")]
                 let was = shown;
                 self.quick_is(f.index, 0);
@@ -4347,9 +4419,16 @@ impl HostHeap {
             return;
         }
         let kept = match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => streaming_fallback(&view, self.at(index), TAKEN_BACK),
+            Some(view) => {
+                let kept = streaming_fallback(&view, self.at(index), TAKEN_BACK);
+                // A neutral stand-in is its own descriptor; without one the
+                // fallback made exactly the null `null_for` would.
+                self.note_null_kind(index, if kept.is_some() { NULL_KIND_OTHER } else { null_kind_for(&view) });
+                kept
+            }
             None => {
                 null_view(self.at(index));
+                self.note_null_kind(index, NULL_KIND_DEFAULT_SRV);
                 None
             }
         };
@@ -4373,9 +4452,14 @@ impl HostHeap {
             return;
         }
         let kept = match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => neutral_for(&view, self.at(index)),
+            Some(view) => {
+                let kept = neutral_for(&view, self.at(index));
+                self.note_null_kind(index, if kept.is_some() { NULL_KIND_OTHER } else { null_kind_for(&view) });
+                kept
+            }
             None => {
                 null_view(self.at(index));
+                self.note_null_kind(index, NULL_KIND_DEFAULT_SRV);
                 None
             }
         };
@@ -5153,6 +5237,7 @@ impl HostHeap {
             };
             batch.dsts.push(dst);
             batch.srcs.push(src);
+            self.note_null_kind(index, NULL_KIND_DEFAULT_SRV);
             self.write_stride(index, 0);
             self.write_address(index, 0);
             self.clear_twin_into(index, batch);
@@ -5188,6 +5273,7 @@ impl HostHeap {
                 null_view(self.at(index));
                 self.put(index);
             }
+            self.note_null_kind(index, NULL_KIND_DEFAULT_SRV);
             self.write_stride(index, 0);
             self.write_address(index, 0);
         }
@@ -5718,6 +5804,8 @@ impl HostHeap {
                 .CreateConstantBufferView(Some(&desc), self.at(index))
         };
         self.put(index);
+        // A real CBV, despite `made` staying 0: never a skippable null kind.
+        self.note_null_kind(index, NULL_KIND_OTHER);
         // A program that reads it as raw bytes reads its twin.
         if !self.twins.is_empty() {
             let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
@@ -6038,6 +6126,7 @@ impl HostHeap {
                     self.made.set(index, 0);
                     let kept = neutral_for(&view, self.at(index));
                     self.put(index);
+                    self.note_null_kind(index, NULL_KIND_OTHER);
                     self.clear_twin(index);
                     self.keep(index, kept);
                 }
@@ -6065,16 +6154,33 @@ impl HostHeap {
                 }
             };
             let has_view = made_view.is_some();
+            let mut skip_put = false;
             let kept = match made_view {
-                Some(kept) => kept,
+                Some(kept) => {
+                    self.note_null_kind(index, NULL_KIND_OTHER);
+                    kept
+                }
                 None if self.sampler => None,
-                None if waiting.is_some() => streaming_fallback(&view, self.at(index), NO_OBJECT),
+                None if waiting.is_some() => {
+                    self.note_null_kind(index, NULL_KIND_OTHER);
+                    streaming_fallback(&view, self.at(index), NO_OBJECT)
+                }
                 None => {
-                    null_for(&view, self.at(index));
+                    let wanted = null_kind_for(&view);
+                    let kind = self.null_kind.get(index as usize).map(|k| k.load(std::sync::atomic::Ordering::Relaxed));
+                    if null_mirror_skip(view_mirror(), index < self.count, shown, wanted, kind) {
+                        // The slot holds this very null already: neither the
+                        // driver call nor the staging copy is made again.
+                        skip_put = true;
+                        NULL_MIRROR_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        null_for(&view, self.at(index));
+                        self.note_null_kind(index, wanted);
+                    }
                     None
                 }
             };
-            if has_view || !self.sampler {
+            if (has_view || !self.sampler) && !skip_put {
                 self.put(index);
             }
             self.twin_made_from(index, has_view && twinned(&view), twin_same);
@@ -6097,6 +6203,16 @@ impl HostHeap {
     fn quick_is(&self, index: u32, key: u64) {
         if let Some(quick) = self.quick.get(index as usize) {
             quick.store(key, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Slot `index` now holds a descriptor of null kind `kind` (a non-null
+    /// or texture-specific one: [`NULL_KIND_OTHER`]). Under the caller's
+    /// `made` lock; relaxed, as every reader of the kind takes the same
+    /// lock. Out of range (a sampler heap, a slot past the books): nothing.
+    fn note_null_kind(&self, index: u32, kind: u8) {
+        if let Some(k) = self.null_kind.get(index as usize) {
+            k.store(kind, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -7923,6 +8039,37 @@ fn quick_mirror() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_QUICK_MIRROR").is_none_or(|v| v != "0"))
 }
 
+/// Whether repeated writes of the same kind of null view skip the driver
+/// call that would make it again (`VICTORY_OPT_VIEW_MIRROR=0`: every write
+/// makes it, as before). On by default, as larp's `LARP_OPT_VIEW_MIRROR`;
+/// the skip is [`HostHeap::mirror`]'s alone, over [`HostHeap::null_kind`].
+fn view_mirror() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPT_VIEW_MIRROR").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: null views [`view_mirror`] left as they were instead of
+/// making them again (the win of the mirror is measured by this counter and
+/// the title-write metrics, not by `mk_lmiss`, which buckets the table path).
+pub(crate) static NULL_MIRROR_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `VICTORY_DESCRIPTOR_STRIPES=0|1|2` (default 0, restart to change): how
+/// [`Made`] maps a slot to its lock. 0: the original 512 unpadded locks,
+/// `index % 512`. 1/2: the slot hashed into at most 1024/16384 cache-line
+/// padded locks, which spreads the regular strides the modulo collides on
+/// (the benchmark `tools/descriptor_locks.rs` measures exactly these
+/// mappings). Read once: the mapping is fixed for every heap's life.
+fn stripes_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("VICTORY_DESCRIPTOR_STRIPES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&m| m == 1 || m == 2)
+            .unwrap_or(0)
+    })
+}
+
 /// The records last seen of a heap, held ([`HostHeap::copied_begin`]).
 pub(crate) struct Copied<'a> {
     at: *mut u8,
@@ -8096,6 +8243,53 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
         crate::resource::want_level(texture, crate::resource::first_mip(desc));
         Some(View::Shader(texture as usize, words))
     }
+}
+
+/// Compact tag for the null descriptor kind currently resident in a title
+/// slot ([`HostHeap::null_kind`]): `0` = non-null or texture-specific null
+/// (never skipped), `1` = null CBV, `2` = null raw buffer SRV, `3` = null
+/// typed buffer UAV, `4` = default null 2D SRV.
+///
+/// Five kinds, not larp's seven: our buffer UAV null is always the one typed
+/// `R32_UINT` BUFFER ([`null_for`]), where larp's `null_uav_buffer_desc`
+/// distinguishes raw, float and unsigned nulls.
+const NULL_KIND_OTHER: u8 = 0;
+const NULL_KIND_CBV: u8 = 1;
+const NULL_KIND_BUF_SRV: u8 = 2;
+const NULL_KIND_BUF_UAV: u8 = 3;
+const NULL_KIND_DEFAULT_SRV: u8 = 4;
+
+/// The kind of null descriptor [`null_for`] makes for `view`: an exact
+/// mirror of its match arms (the buffer predicates are its own, not
+/// `View::is_buffer`, which does not cover every arm). Texture-specific
+/// nulls ([`null_like`], [`null_uav_desc`]) are [`NULL_KIND_OTHER`]: each
+/// keeps the title's dimension, so no two are interchangeable.
+fn null_kind_for(view: &View) -> u8 {
+    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    match view {
+        View::Constant(..) => NULL_KIND_CBV,
+        View::Unordered(r, _, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NULL_KIND_BUF_UAV,
+        View::Placed(true, resource, _) if resource[0] == 1 => NULL_KIND_BUF_UAV,
+        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => NULL_KIND_BUF_SRV,
+        View::Placed(false, resource, _) if resource[0] == 1 => NULL_KIND_BUF_SRV,
+        View::Unordered(..) | View::Placed(true, ..) => NULL_KIND_OTHER,
+        // `null_like` makes a texture null for dimensions 2..=10 and falls
+        // back to `null_view` for anything else.
+        View::Shader(_, Some(desc)) if (2..=10).contains(&desc[1]) => NULL_KIND_OTHER,
+        View::Placed(false, _, desc) if (2..=10).contains(&desc[1]) => NULL_KIND_OTHER,
+        _ => NULL_KIND_DEFAULT_SRV,
+    }
+}
+
+/// Whether [`HostHeap::mirror`] may leave the slot's null descriptor as it
+/// is: the flag on, the slot in the title's own share (a slot the adaptive
+/// split promoted from the dynamic region may hold a descriptor written by
+/// a path that notes no kind), nothing made from it since (`shown == 0`),
+/// and the resident kind exactly the non-texture kind about to be made
+/// again. The skip covers the staging copy too ([`HostHeap::put`]): the
+/// staging slot holds whatever this thread made last, not this null.
+fn null_mirror_skip(on: bool, own: bool, shown: u64, wanted: u8, kind: Option<u8>) -> bool {
+    on && own && shown == 0 && wanted != NULL_KIND_OTHER && kind == Some(wanted)
 }
 
 /// A null view of the kind `view` is, for a slot whose view the host
@@ -10361,5 +10555,253 @@ mod bake_flip_tests {
             srv_obj as crate::object::This,
             uav_obj as crate::object::This
         ));
+    }
+
+    /// B7: mode 0 (and unknown modes) keep the original mapping byte-for-byte:
+    /// 512 unpadded locks, `index % 512`, whatever the heap's size.
+    #[test]
+    fn made_locks_mode_zero_keeps_the_512_modulo_mapping() {
+        for count in [0, 1, 8, 65536] {
+            for mode in [0, 3, 255] {
+                let made = Made::with_mode(count, mode);
+                assert_eq!(made.lock_count(), 512);
+                for i in [0, 1, 511, 512, 513, 65535, 1 << 20, u32::MAX] {
+                    assert_eq!(made.lock_index(i), i as usize % 512, "count {count}, mode {mode}, slot {i}");
+                }
+            }
+        }
+    }
+
+    /// B7: modes 1/2 map exactly as `Stripes` does, scale down for small
+    /// heaps, and spread the regular strides the modulo collides on.
+    #[test]
+    fn made_locks_hash_modes_follow_stripes_and_spread_strides() {
+        for count in [0, 1, 63, 128, 4096, 1 << 20] {
+            for mode in [1, 2] {
+                let made = Made::with_mode(count, mode);
+                let map = Stripes::new(count, mode);
+                assert_eq!(made.lock_count(), map.len());
+                assert!((64..=16384).contains(&made.lock_count()));
+                for i in [0, 1, 63, 64, 511, 512, 65535, 1 << 20, u32::MAX] {
+                    assert_eq!(made.lock_index(i), map.at(i));
+                    assert!(made.lock_index(i) < made.lock_count());
+                }
+            }
+        }
+        assert_eq!(Made::with_mode(1 << 20, 1).lock_count(), 1024);
+        assert_eq!(Made::with_mode(1 << 20, 2).lock_count(), 16384);
+        // Slots a stride of 512 apart all share one lock under the modulo;
+        // the mode-2 hash spreads them (>200 of 256 distinct, as the ported
+        // stripes test asks of stride 64).
+        let made = Made::with_mode(1 << 20, 2);
+        let spread: std::collections::HashSet<usize> = (0..256).map(|i| made.lock_index(i * 512)).collect();
+        assert!(spread.len() > 200, "only {} distinct locks", spread.len());
+        let fixed = Made::with_mode(1 << 20, 0);
+        assert_eq!((0..256).map(|i| fixed.lock_index(i * 512)).collect::<std::collections::HashSet<_>>().len(), 1);
+    }
+
+    /// B7: one slot is one lock under contention — eight threads increment
+    /// the same stride-512 slots under `Made::lock` (mode 2), read-modify-write
+    /// non-atomically: no update is lost, so the sum is exact.
+    #[test]
+    fn made_locks_serialize_concurrent_writers_of_one_slot() {
+        const T: u64 = 8;
+        const N: usize = 1000;
+        let made = Made::with_mode(1 << 20, 2);
+        std::thread::scope(|scope| {
+            for _ in 0..T {
+                scope.spawn(|| {
+                    for i in 0..N {
+                        let slot = (i * 512) as u32;
+                        let _held = made.lock(slot);
+                        let seen = made.get(slot).unwrap();
+                        made.set(slot, seen + 1);
+                    }
+                });
+            }
+        });
+        for i in 0..N {
+            assert_eq!(made.get((i * 512) as u32), Some(T), "slot {}", i * 512);
+        }
+    }
+
+    /// A6.1: the classifier mirrors `null_for`'s arms over all five kinds.
+    /// Every buffer UAV null is the one typed `R32_UINT` (larp distinguishes
+    /// raw/float/uint; we do not), and texture-specific nulls are `OTHER`.
+    #[test]
+    fn null_kind_classification_mirrors_null_for() {
+        let buf_res = [1u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let tex_res = [3u32, 0, 0, 0, 4, 0, 4, 0, 98, 1, 0, 0, 0, 0];
+        let srv = |dim: u32| {
+            let mut d = [0u32; 10];
+            d[1] = dim;
+            d
+        };
+        let placed = |dim: u32| {
+            let mut d = [0u32; 16];
+            d[1] = dim;
+            d
+        };
+        assert_eq!(null_kind_for(&View::Constant(0x1000, 256)), NULL_KIND_CBV);
+        assert_eq!(null_kind_for(&View::Shader(0, Some(srv(1)))), NULL_KIND_BUF_SRV);
+        assert_eq!(null_kind_for(&View::Placed(false, buf_res, [0; 16])), NULL_KIND_BUF_SRV);
+        assert_eq!(null_kind_for(&View::Unordered(0, 0, Some(srv(1)))), NULL_KIND_BUF_UAV);
+        assert_eq!(null_kind_for(&View::Placed(true, buf_res, placed(1))), NULL_KIND_BUF_UAV);
+        // Raw, typed-float and typed-uint buffer UAVs: all the same null here.
+        for format in [0u32, 41, 42] {
+            let mut d = srv(1);
+            d[0] = format;
+            assert_eq!(null_kind_for(&View::Unordered(0, 0, Some(d))), NULL_KIND_BUF_UAV);
+        }
+        // Texture nulls of every dimension keep the title's shape: OTHER.
+        for dim in 2..=10 {
+            assert_eq!(null_kind_for(&View::Shader(0, Some(srv(dim)))), NULL_KIND_OTHER, "SRV dim {dim}");
+            assert_eq!(null_kind_for(&View::Unordered(0, 0, Some(srv(dim)))), NULL_KIND_OTHER, "UAV dim {dim}");
+            assert_eq!(null_kind_for(&View::Placed(true, tex_res, placed(dim))), NULL_KIND_OTHER, "placed UAV dim {dim}");
+            assert_eq!(null_kind_for(&View::Placed(false, tex_res, placed(dim))), NULL_KIND_OTHER, "placed SRV dim {dim}");
+        }
+        // A texture UAV of no (or a buffer's) dimension is still a 2D null.
+        assert_eq!(null_kind_for(&View::Unordered(0, 0, None)), NULL_KIND_OTHER);
+        assert_eq!(null_kind_for(&View::Placed(true, tex_res, placed(0))), NULL_KIND_OTHER);
+        // Everything `null_for` answers with `null_view` (including
+        // `null_like` of a non-texture dimension): the default null 2D SRV.
+        assert_eq!(null_kind_for(&View::Shader(0, None)), NULL_KIND_DEFAULT_SRV);
+        assert_eq!(null_kind_for(&View::Shader(0, Some(srv(0)))), NULL_KIND_DEFAULT_SRV);
+        assert_eq!(null_kind_for(&View::Shader(0, Some(srv(11)))), NULL_KIND_DEFAULT_SRV);
+        assert_eq!(null_kind_for(&View::Placed(false, tex_res, placed(0))), NULL_KIND_DEFAULT_SRV);
+        assert_eq!(null_kind_for(&View::Sampler([0; 13])), NULL_KIND_DEFAULT_SRV);
+        assert_eq!(null_kind_for(&View::ConsoleSampler([0; 27])), NULL_KIND_DEFAULT_SRV);
+    }
+
+    /// A6.1: the skip predicate's truth table — every condition is needed,
+    /// and the flag off never skips (the old behaviour).
+    #[test]
+    fn null_mirror_skip_needs_every_condition() {
+        for wanted in [NULL_KIND_CBV, NULL_KIND_BUF_SRV, NULL_KIND_BUF_UAV, NULL_KIND_DEFAULT_SRV] {
+            assert!(null_mirror_skip(true, true, 0, wanted, Some(wanted)));
+            assert!(!null_mirror_skip(true, true, 0, wanted, Some(wanted + 1)));
+            assert!(!null_mirror_skip(true, true, 0, wanted, None));
+            assert!(!null_mirror_skip(true, true, 1, wanted, Some(wanted)));
+            assert!(!null_mirror_skip(true, false, 0, wanted, Some(wanted)));
+            assert!(!null_mirror_skip(false, true, 0, wanted, Some(wanted)));
+        }
+        // A texture-specific null is never interchangeable, even with itself.
+        assert!(!null_mirror_skip(true, true, 0, NULL_KIND_OTHER, Some(NULL_KIND_OTHER)));
+    }
+
+    /// A6.1: every slot starts as the default null (`fill_null`), the null
+    /// writers keep the kind exact, a real CBV notes `OTHER`, and the notes
+    /// are bounds-checked (sampler heaps carry no kinds).
+    #[test]
+    fn null_kind_starts_default_and_writers_note_their_kind() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let kind = |i: u32| heap.null_kind[i as usize].load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(kind(0), NULL_KIND_DEFAULT_SRV);
+        heap.make_null(0);
+        assert_eq!(kind(0), NULL_KIND_DEFAULT_SRV);
+        // A record no view answers (index u32::MAX, generation 1): `unmake`
+        // falls back to `null_view`, which is the default null.
+        let dead = (1u64 << 32) | u64::from(u32::MAX);
+        heap.made.set(0, dead);
+        heap.unmake(0);
+        assert_eq!(kind(0), NULL_KIND_DEFAULT_SRV);
+        heap.made.set(0, dead);
+        heap.unmake_neutral(0);
+        assert_eq!(kind(0), NULL_KIND_DEFAULT_SRV);
+        let mut batch = TableBatch::default();
+        heap.make_null_into(0, &mut batch);
+        assert_eq!(kind(0), NULL_KIND_DEFAULT_SRV);
+        heap.note_null_kind(0, NULL_KIND_BUF_SRV);
+        assert_eq!(kind(0), NULL_KIND_BUF_SRV);
+        // A real CBV, despite `made` staying 0: never a skippable kind.
+        let Some(host) = host() else {
+            return;
+        };
+        let (buffer, _) = host.upload_buffer(4096).expect("an upload buffer");
+        // SAFETY: a live upload buffer.
+        heap.constant_at(0, &buffer, unsafe { buffer.GetGPUVirtualAddress() }, 256);
+        assert_eq!(kind(0), NULL_KIND_OTHER);
+        // Past the books: nothing, not a panic.
+        heap.note_null_kind(u32::MAX, NULL_KIND_CBV);
+        let Some(samplers) = HostHeap::new(true, 4) else {
+            return;
+        };
+        assert!(samplers.null_kind.is_empty());
+        samplers.note_null_kind(0, NULL_KIND_CBV);
+    }
+
+    /// A6.1 end to end: a repeated buffer-view write into a title slot skips
+    /// the second `null_for` (and its staging copy); a write of another kind
+    /// makes the null again and is then skipped itself.
+    #[test]
+    fn mirror_skips_repeated_buffer_nulls_until_the_kind_changes() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let kind = |i: u32| heap.null_kind[i as usize].load(std::sync::atomic::Ordering::Relaxed);
+        let skipped = || NULL_MIRROR_SKIPPED.load(std::sync::atomic::Ordering::Relaxed);
+        // A buffer SRV placed in memory (resource[0] == 1): no host object,
+        // so the slot is left for later and made null on every write.
+        let buf_res = [1u32, 0, 0, 0, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let srv_mem = [0u64; 4];
+        let srv_handle = srv_mem.as_ptr() as u64;
+        super::super::create_placed_srv(std::ptr::null(), &buf_res, &[0; 16], srv_handle);
+        let before = skipped();
+        assert!(heap.mirror(0, srv_handle, false).is_some());
+        assert_eq!(kind(0), NULL_KIND_BUF_SRV);
+        assert!(heap.mirror(0, srv_handle, false).is_some());
+        assert_eq!(kind(0), NULL_KIND_BUF_SRV);
+        if view_mirror() {
+            assert!(skipped() > before, "the repeated write was not skipped");
+        } else {
+            assert_eq!(skipped(), before, "flag off: nothing is ever skipped");
+        }
+        // A buffer UAV of the same memory: another kind, made again.
+        let mut uav_desc = [0u32; 16];
+        uav_desc[1] = 1;
+        let uav_mem = [0u64; 4];
+        let uav_handle = uav_mem.as_ptr() as u64;
+        super::super::create_placed_uav(std::ptr::null(), &buf_res, &uav_desc, uav_handle);
+        let mid = skipped();
+        assert!(heap.mirror(0, uav_handle, false).is_some());
+        assert_eq!(kind(0), NULL_KIND_BUF_UAV);
+        assert_eq!(skipped(), mid, "a new kind is never skipped");
+        assert!(heap.mirror(0, uav_handle, false).is_some());
+        assert_eq!(kind(0), NULL_KIND_BUF_UAV);
+        if view_mirror() {
+            assert!(skipped() > mid, "the repeated UAV write was not skipped");
+        }
+        // SAFETY: a plain device query.
+        assert!(unsafe { host().unwrap().device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// A6.1: kind notes are atomic under contention — readers only ever see
+    /// a whole kind, and the last writer's value stands.
+    #[test]
+    fn null_kind_notes_are_atomic_under_contention() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return; // no host GPU
+        };
+        let h = &heap;
+        std::thread::scope(|scope| {
+            for t in 0..8u8 {
+                scope.spawn(move || {
+                    for i in 0..2000u32 {
+                        let kind = if (i + u32::from(t)) % 2 == 0 { NULL_KIND_CBV } else { NULL_KIND_BUF_SRV };
+                        h.note_null_kind(0, kind);
+                    }
+                });
+            }
+            scope.spawn(move || {
+                for _ in 0..2000 {
+                    let seen = h.null_kind[0].load(std::sync::atomic::Ordering::Relaxed);
+                    assert!(seen == NULL_KIND_CBV || seen == NULL_KIND_BUF_SRV, "torn kind {seen}");
+                }
+            });
+        });
+        let last = heap.null_kind[0].load(std::sync::atomic::Ordering::Relaxed);
+        assert!(last == NULL_KIND_CBV || last == NULL_KIND_BUF_SRV);
     }
 }
