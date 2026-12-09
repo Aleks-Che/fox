@@ -159,7 +159,21 @@ static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 enum Retired {
     Any(Box<dyn std::any::Any>),
     /// What a descriptor slot showed: 20,000 a frame, without a box each.
-    Resource(ID3D12Resource),
+    /// The bytes it keeps held, for the reaper budget ([`REAPER_BYTES`]):
+    /// 0 when the budget is off or the size is not known.
+    Resource(ID3D12Resource, usize),
+}
+
+impl Retired {
+    /// The bytes this object keeps held, as far as they are known: a boxed
+    /// object of unknown size counts 0 (the count cap [`BURY_MOST`] is the
+    /// backstop for those).
+    fn bytes(&self) -> usize {
+        match self {
+            Retired::Any(_) => 0,
+            Retired::Resource(_, bytes) => *bytes,
+        }
+    }
 }
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
 // reference-counted wrappers holding them, dropped once.
@@ -673,7 +687,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
     // (Those the title made and the host has not begun get the next numbers.)
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+    if retire_drops_at_once(bury_lag(), started, FINISHED.load(Ordering::Acquire)) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
@@ -689,13 +703,14 @@ pub(crate) fn retire<T: 'static>(object: T) {
 pub(crate) fn retire_resource(object: ID3D12Resource) {
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+    if retire_drops_at_once(bury_lag(), started, FINISHED.load(Ordering::Acquire)) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
         return;
     }
+    let bytes = if opt_release_held() { retired_resource_bytes(&object) } else { 0 };
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object, bytes)));
 }
 
 /// Batched [`retire_resource`]: acquires `RETIRED` once for the whole batch.
@@ -705,16 +720,23 @@ pub(crate) fn retire_resources(mut objects: Vec<ID3D12Resource>) {
     }
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+    if retire_drops_at_once(bury_lag(), started, FINISHED.load(Ordering::Acquire)) {
         RETIREMENTS[0].fetch_add(objects.len() as u64, Ordering::Relaxed);
         drop(objects);
         return;
     }
+    // Asked before the lock: the description of each resource takes a moment,
+    // and the batch amortizes the lock, not the asking.
+    let bytes: Vec<usize> = if opt_release_held() {
+        objects.iter().map(retired_resource_bytes).collect()
+    } else {
+        Vec::new()
+    };
     RETIREMENTS[1].fetch_add(objects.len() as u64, Ordering::Relaxed);
     let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
     retired.reserve(objects.len());
-    for object in objects.drain(..) {
-        retired.push_back((started, Retired::Resource(object)));
+    for (i, object) in objects.drain(..).enumerate() {
+        retired.push_back((started, Retired::Resource(object, bytes.get(i).copied().unwrap_or(0))));
     }
 }
 
@@ -801,11 +823,134 @@ fn bury_lag() -> u64 {
     })
 }
 
+/// Whether an object let go at submission `started` may drop at once: only
+/// with no bury lag ([`bury_lag`]) and once every submission that may name
+/// it has finished. With the default lag nothing drops here, ever.
+fn retire_drops_at_once(lag: u64, started: u64, finished: u64) -> bool {
+    lag == 0 && started <= finished
+}
+
+/// Whether the reaper hygiene is on (`VICTORY_OPT_RELEASE_HELD`, on by
+/// default): a bounded channel, a byte budget and a below-normal worker.
+/// `=0` or `=off` restores the old unbounded count-capped `victory-bury`.
+fn opt_release_held() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| release_held_flag_on(std::env::var_os("VICTORY_OPT_RELEASE_HELD").as_deref()))
+}
+
+/// Whether a flag's value leaves its optimization on: unset, or anything but
+/// `0` / `off`. The value is trimmed first: `set VICTORY_OPT_RELEASE_HELD=0 `
+/// in a `.cmd` keeps the space, and the switch must still turn the path off.
+fn release_held_flag_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+}
+
 /// Retired objects queued for `victory-bury` and not dropped yet ([`bury`]).
 static BURY_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BURY_SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 /// Cap (~50 frames of retired slot refs) before falling back to caller drop.
 const BURY_MOST: u64 = 1_000_000;
+/// Approximate bytes currently queued for `victory-bury`; batches that would
+/// push retained memory over [`REAPER_BYTE_BUDGET`] drop on the caller instead.
+static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+
+/// One batch handed to `victory-bury`: its approximate bytes and the objects.
+type BuryBatch = (usize, Vec<(u64, Retired)>);
+
+/// The sending end of `victory-bury`: bounded with the reaper hygiene on
+/// ([`opt_release_held`]), the old unbounded channel with it off.
+enum BuryTx {
+    Legacy(Mutex<std::sync::mpsc::Sender<BuryBatch>>),
+    Bounded(std::sync::mpsc::SyncSender<BuryBatch>),
+}
+
+/// The receiving end, matching [`BuryTx`].
+enum BuryRx {
+    Legacy(std::sync::mpsc::Receiver<BuryBatch>),
+    Bounded(std::sync::mpsc::Receiver<BuryBatch>),
+}
+
+/// Approximate bytes a retired resource keeps held: a buffer its width, a
+/// texture a packed estimate of its mip chain (as [`crate::resource::element`]
+/// sizes formats; unknown formats count 0). Only asked with the reaper byte
+/// budget on; the count cap [`BURY_MOST`] backstops what is not counted.
+fn retired_resource_bytes(object: &ID3D12Resource) -> usize {
+    // SAFETY: a live resource the caller holds a reference to.
+    let desc = unsafe { object.GetDesc() };
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        return desc.Width as usize;
+    }
+    let Some((element, block)) = crate::resource::element(desc.Format.0 as u32) else {
+        return 0;
+    };
+    let (depth, slices) = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        (u64::from(desc.DepthOrArraySize), 1)
+    } else {
+        (1, u64::from(desc.DepthOrArraySize))
+    };
+    let mips = u64::from(desc.MipLevels).max(1);
+    let mut chain = 0u64;
+    for mip in 0..mips.min(64) {
+        let w = (desc.Width >> mip).max(1).div_ceil(block);
+        let h = (u64::from(desc.Height) >> mip).max(1).div_ceil(block);
+        let d = (depth >> mip).max(1);
+        chain = chain.saturating_add(w.saturating_mul(h).saturating_mul(d).saturating_mul(element));
+    }
+    chain
+        .saturating_mul(slices)
+        .saturating_mul(u64::from(desc.SampleDesc.Count).max(1)) as usize
+}
+
+/// Hands a batch to the bounded reaper when its bytes fit the budget: `None`
+/// when the worker took it, `Some(batch)` when the caller must drop it (a
+/// batch over the budget on its own, retained bytes over the budget, or the
+/// channel full or gone). The byte count is paired on every path: added
+/// before the send, taken back on each fallback, and taken off by the worker
+/// after it drops the batch.
+fn reaper_try_offload<T>(
+    batch_bytes: usize,
+    batch: T,
+    send: impl FnOnce((usize, T)) -> Result<(), std::sync::mpsc::TrySendError<(usize, T)>>,
+) -> Option<T> {
+    if batch_bytes > REAPER_BYTE_BUDGET {
+        return Some(batch);
+    }
+    let prev = REAPER_BYTES.fetch_add(batch_bytes, Ordering::Relaxed);
+    if prev.saturating_add(batch_bytes) > REAPER_BYTE_BUDGET {
+        REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
+        return Some(batch);
+    }
+    match send((batch_bytes, batch)) {
+        Ok(()) => None,
+        Err(
+            std::sync::mpsc::TrySendError::Full((bytes, batch))
+            | std::sync::mpsc::TrySendError::Disconnected((bytes, batch)),
+        ) => {
+            if bytes != 0 {
+                REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+            }
+            Some(batch)
+        }
+    }
+}
+
+/// Notes, once and then every thousandth time, that the caller dropped
+/// retired objects itself ([`bury`]).
+fn bury_caller_note(reason: &str) {
+    let n = BURY_SEEN[1].fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(1000) {
+        tracing::info!(
+            times = n,
+            waiting = BURY_WAITING.load(Ordering::Relaxed),
+            most_waiting = BURY_SEEN[0].load(Ordering::Relaxed),
+            "retired objects dropped by the caller: {reason}"
+        );
+    }
+}
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
@@ -823,50 +968,285 @@ fn bury(finished: u64) {
     };
     // Dropped by a dedicated thread (`VICTORY_BURY_ASIDE=0` restores inline
     // drops). Avoids 10–27 ms stalls on the landing thread when thousands of
-    // retired COM objects and descriptor refs drop together.
-    static ASIDE: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>>> = OnceLock::new();
+    // retired COM objects and descriptor refs drop together. With the reaper
+    // hygiene on (`VICTORY_OPT_RELEASE_HELD`, the default) the channel holds
+    // at most 64 batches, the worker runs below normal so it does not take
+    // cycles from the submit threads, and retained bytes stay under
+    // [`REAPER_BYTE_BUDGET`]: a batch that does not fit drops on the caller,
+    // as when the count cap is reached. `=0` restores the old unbounded
+    // channel at normal priority.
+    static ASIDE: OnceLock<Option<BuryTx>> = OnceLock::new();
     let aside = ASIDE.get_or_init(|| {
         if std::env::var_os("VICTORY_BURY_ASIDE").is_some_and(|v| v == "0") {
             return None;
         }
-        let (sender, receiver) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        let (sender, receiver) = if opt_release_held() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<BuryBatch>(64);
+            (BuryTx::Bounded(tx), BuryRx::Bounded(rx))
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel::<BuryBatch>();
+            (BuryTx::Legacy(Mutex::new(tx)), BuryRx::Legacy(rx))
+        };
         std::thread::Builder::new()
             .name("victory-bury".into())
             .spawn(move || {
-                for gone in receiver {
+                if matches!(receiver, BuryRx::Bounded(_)) {
+                    use windows_sys::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    // SAFETY: the pseudo-handle of this thread only.
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+                }
+                loop {
+                    let got = match &receiver {
+                        BuryRx::Legacy(rx) => rx.recv(),
+                        BuryRx::Bounded(rx) => rx.recv(),
+                    };
+                    let Ok((bytes, gone)) = got else { break };
                     let _dropping = crate::timeline::span("retired objects dropped");
                     let n = gone.len() as u64;
                     drop(gone);
                     BURY_WAITING.fetch_sub(n, Ordering::Relaxed);
+                    if bytes != 0 {
+                        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+                    }
                 }
             })
             .ok()
-            .map(|_| Mutex::new(sender))
+            .map(|_| sender)
     });
     match aside {
-        Some(sender) if BURY_WAITING.load(Ordering::Relaxed) < BURY_MOST => {
+        Some(tx) if BURY_WAITING.load(Ordering::Relaxed) < BURY_MOST => {
             let n = done.len() as u64;
             let waiting = BURY_WAITING.fetch_add(n, Ordering::Relaxed) + n;
             BURY_SEEN[0].fetch_max(waiting, Ordering::Relaxed);
-            if let Err(back) = sender.lock().unwrap_or_else(|e| e.into_inner()).send(done) {
+            let batch_bytes = done.iter().fold(0usize, |acc, (_, r)| acc.saturating_add(r.bytes()));
+            let caller_drops = match tx {
+                BuryTx::Bounded(sync) => {
+                    reaper_try_offload(batch_bytes, done, |batch| sync.try_send(batch)).map(|batch| {
+                        drop(batch);
+                        "the reaper is full or over its byte budget (VICTORY_OPT_RELEASE_HELD)"
+                    })
+                }
+                BuryTx::Legacy(sender) => {
+                    match sender.lock().unwrap_or_else(|e| e.into_inner()).send((0, done)) {
+                        Ok(()) => None,
+                        Err(back) => {
+                            drop(back.0);
+                            Some("the thread that drops them is gone (VICTORY_BURY_ASIDE)")
+                        }
+                    }
+                }
+            };
+            if let Some(reason) = caller_drops {
                 BURY_WAITING.fetch_sub(n, Ordering::Relaxed);
-                drop(back.0);
+                bury_caller_note(reason);
             }
         }
         _ => {
             if aside.is_some() {
-                let n = BURY_SEEN[1].fetch_add(1, Ordering::Relaxed) + 1;
-                if n == 1 || n.is_multiple_of(1000) {
-                    tracing::info!(
-                        times = n,
-                        waiting = BURY_WAITING.load(Ordering::Relaxed),
-                        most_waiting = BURY_SEEN[0].load(Ordering::Relaxed),
-                        "retired objects dropped by the caller: the thread that drops them is behind (VICTORY_BURY_ASIDE)"
-                    );
-                }
+                bury_caller_note("the thread that drops them is behind (VICTORY_BURY_ASIDE)");
             }
             drop(done);
         }
+    }
+}
+
+#[cfg(test)]
+mod reaper_hygiene_tests {
+    use super::{
+        BURY_MOST, BURY_SEEN, BURY_WAITING, REAPER_BYTES, REAPER_BYTE_BUDGET, RETIRED, RETIREMENTS,
+        Retired, bury, bury_lag, reaper_try_offload, release_held_flag_on, retire, retire_drops_at_once,
+    };
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn release_held_flag_unset_or_other_values_leave_the_hygiene_on() {
+        use std::ffi::OsStr;
+        assert!(release_held_flag_on(None));
+        for v in ["1", "on", ""] {
+            assert!(release_held_flag_on(Some(OsStr::new(v))), "{v:?} should leave it on");
+        }
+    }
+
+    #[test]
+    fn release_held_flag_zero_or_off_turns_it_off_even_with_spaces() {
+        use std::ffi::OsStr;
+        for v in ["0", "off", "OFF", "Off", "0 ", " 0", "off ", "\t0\r\n"] {
+            assert!(!release_held_flag_on(Some(OsStr::new(v))), "{v:?} should turn it off");
+        }
+    }
+
+    #[test]
+    fn an_object_drops_at_once_only_without_lag_and_settled() {
+        // With a lag nothing drops at once, even long-settled objects: the
+        // page-fault device losses of 2026-11-25 are why the lag is there.
+        for lag in [1u64, 16, 64] {
+            for (started, finished) in [(0u64, 0u64), (5, 100), (100, 100), (u64::MAX, u64::MAX)] {
+                assert!(!retire_drops_at_once(lag, started, finished));
+            }
+        }
+        assert!(retire_drops_at_once(0, 0, 0));
+        assert!(retire_drops_at_once(0, 5, 100));
+        assert!(retire_drops_at_once(0, 100, 100));
+        assert!(!retire_drops_at_once(0, 101, 100));
+    }
+
+    #[test]
+    fn retire_waits_while_the_bury_lag_holds() {
+        if bury_lag() == 0 {
+            return; // VICTORY_BURY_LAG=0 in the environment: nothing to hold.
+        }
+        let before = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let at_once = RETIREMENTS[0].load(Ordering::Relaxed);
+        retire(0x517eu64); // a marker with no COM inside
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(retired.len(), before + 1);
+        assert_eq!(RETIREMENTS[0].load(Ordering::Relaxed), at_once);
+        // Take the marker back out so other tests see a clean queue.
+        let (_, last) = retired.pop_back().expect("the retired marker");
+        assert!(matches!(&last, Retired::Any(b) if b.downcast_ref::<u64>() == Some(&0x517e)));
+    }
+
+    #[test]
+    fn reaper_bytes_pair_on_over_budget_fallbacks() {
+        let base = REAPER_BYTES.load(Ordering::Relaxed);
+        // A batch over the budget on its own never touches the count.
+        let back = reaper_try_offload(REAPER_BYTE_BUDGET + 1, vec![1u64], |_| panic!("must not send"));
+        assert_eq!(back, Some(vec![1u64]));
+        assert_eq!(REAPER_BYTES.load(Ordering::Relaxed), base);
+        // Retained bytes near the budget: the add is taken back.
+        REAPER_BYTES.fetch_add(REAPER_BYTE_BUDGET - 1, Ordering::Relaxed);
+        let back = reaper_try_offload(2, vec![2u64], |_| panic!("must not send"));
+        assert_eq!(back, Some(vec![2u64]));
+        assert_eq!(REAPER_BYTES.load(Ordering::Relaxed), base + REAPER_BYTE_BUDGET - 1);
+        REAPER_BYTES.fetch_sub(REAPER_BYTE_BUDGET - 1, Ordering::Relaxed);
+        assert_eq!(REAPER_BYTES.load(Ordering::Relaxed), base);
+    }
+
+    #[test]
+    fn reaper_bytes_pair_on_full_and_disconnected() {
+        let base = REAPER_BYTES.load(Ordering::Relaxed);
+        for full in [true, false] {
+            let back = reaper_try_offload(4096, vec![3u64], |(bytes, batch)| {
+                Err(if full {
+                    std::sync::mpsc::TrySendError::Full((bytes, batch))
+                } else {
+                    std::sync::mpsc::TrySendError::Disconnected((bytes, batch))
+                })
+            });
+            assert_eq!(back, Some(vec![3u64]));
+            assert_eq!(REAPER_BYTES.load(Ordering::Relaxed), base);
+        }
+        // Taken by the worker: the count stays until the worker drops it.
+        assert!(reaper_try_offload(4096, vec![4u64], |_| Ok(())).is_none());
+        assert_eq!(REAPER_BYTES.load(Ordering::Relaxed), base + 4096);
+        REAPER_BYTES.fetch_sub(4096, Ordering::Relaxed); // the worker's part
+        assert_eq!(REAPER_BYTES.load(Ordering::Relaxed), base);
+    }
+
+    #[test]
+    fn a_full_bounded_channel_falls_back_without_blocking() {
+        let base = REAPER_BYTES.load(Ordering::Relaxed);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<super::BuryBatch>(64);
+        // Fill every slot; nothing receives, as a worker that fell behind.
+        for i in 0..64u64 {
+            let batch = vec![(i, Retired::Any(Box::new(i)))];
+            assert!(reaper_try_offload(1024, batch, |m| tx.try_send(m)).is_none());
+        }
+        assert_eq!(REAPER_BYTES.load(Ordering::Relaxed), base + 64 * 1024);
+        // The 65th finds the channel full: it comes back to the caller at
+        // once, with its bytes taken off the count.
+        let batch = vec![(64u64, Retired::Any(Box::new(64u64)))];
+        let back = reaper_try_offload(1024, batch, |m| tx.try_send(m));
+        assert!(back.is_some());
+        assert_eq!(REAPER_BYTES.load(Ordering::Relaxed), base + 64 * 1024);
+        drop(back);
+        // The worker's part: drain and take the bytes off.
+        drop(tx);
+        while let Ok((bytes, batch)) = rx.recv() {
+            drop(batch);
+            REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        assert_eq!(REAPER_BYTES.load(Ordering::Relaxed), base);
+    }
+
+    #[test]
+    fn reaper_bytes_stay_paired_across_random_steps() {
+        let base = REAPER_BYTES.load(Ordering::Relaxed);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u64>)>(4);
+        let mut inflight = 0usize;
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for step in 0..500u64 {
+            let bytes = (next() % (REAPER_BYTE_BUDGET as u64 * 2)) as usize;
+            match reaper_try_offload(bytes, vec![step], |m| tx.try_send(m)) {
+                None => inflight += bytes,
+                Some(back) => drop(back),
+            }
+            assert_eq!(REAPER_BYTES.load(Ordering::Relaxed), base + inflight, "step {step}");
+            // The worker drains now and then.
+            if next() % 3 == 0 {
+                while let Ok((bytes, batch)) = rx.try_recv() {
+                    drop(batch);
+                    inflight -= bytes;
+                    REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+                }
+                assert_eq!(REAPER_BYTES.load(Ordering::Relaxed), base + inflight);
+            }
+        }
+        drop(tx);
+        while let Ok((bytes, batch)) = rx.recv() {
+            drop(batch);
+            inflight -= bytes;
+            REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        assert_eq!(inflight, 0);
+        assert_eq!(REAPER_BYTES.load(Ordering::Relaxed), base);
+    }
+
+    #[test]
+    fn the_count_cap_still_drops_on_the_caller() {
+        let aside_on = !std::env::var_os("VICTORY_BURY_ASIDE").is_some_and(|v| v == "0");
+        // A settled entry of ours, with no COM inside.
+        RETIRED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((0, Retired::Any(Box::new(0xC0FFEEu64))));
+        let waiting = BURY_WAITING.swap(BURY_MOST, Ordering::Relaxed);
+        let notes = BURY_SEEN[1].load(Ordering::Relaxed);
+        bury(u64::MAX);
+        assert!(RETIRED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        assert_eq!(BURY_WAITING.load(Ordering::Relaxed), BURY_MOST);
+        if aside_on {
+            assert!(BURY_SEEN[1].load(Ordering::Relaxed) > notes);
+        }
+        BURY_WAITING.store(waiting, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn bury_offloads_and_the_worker_drains() {
+        let waiting = BURY_WAITING.load(Ordering::Relaxed);
+        let bytes = REAPER_BYTES.load(Ordering::Relaxed);
+        RETIRED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((0, Retired::Any(Box::new(vec![0u8; 4096]))));
+        bury(u64::MAX);
+        assert!(RETIRED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        // Inline (`VICTORY_BURY_ASIDE=0`) or by the worker: the counts come
+        // back to what they were.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while BURY_WAITING.load(Ordering::Relaxed) != waiting {
+            assert!(std::time::Instant::now() < deadline, "victory-bury did not drain");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(REAPER_BYTES.load(Ordering::Relaxed), bytes);
     }
 }
 
