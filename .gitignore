@@ -81,3 +81,4 @@ validate_*.txt
 Thumbs.db
 .DS_Store
 target-diag/
+larp-main/

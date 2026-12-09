@@ -49,10 +49,16 @@ impl Mapping {
                     .next_power_of_two()
                     .trailing_zeros()
                     .clamp(6, cap);
-                Self { locks: 1 << bits, hash_bits: bits }
+                Self {
+                    locks: 1 << bits,
+                    hash_bits: bits,
+                }
             }
             // Our `Made`: 512 low-bit locks, whatever the heap's size.
-            _ => Self { locks: 512, hash_bits: 0 },
+            _ => Self {
+                locks: 512,
+                hash_bits: 0,
+            },
         }
     }
     fn len(&self) -> usize {
