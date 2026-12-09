@@ -5,6 +5,7 @@
 
 #[cfg(windows)]
 mod agility;
+mod advisor;
 #[cfg(windows)]
 mod caches;
 mod census;
@@ -309,6 +310,10 @@ fn main() -> Result<()> {
         } => {
             victory_hle::runtime::set_title_args(title_args);
             if execute {
+                #[cfg(windows)]
+                advisor::check(nvprofile::current_heap_mb());
+                #[cfg(not(windows))]
+                advisor::check(None);
                 load_mods();
             }
             run::run(&exe, unimplemented, strict, execute, console)
@@ -399,6 +404,10 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
 #[cfg(windows)]
 fn load_mods() {
     use std::os::windows::ffi::OsStrExt;
+    // Kill-switch: load no third-party DLLs at all (`VICTORY_NO_MODS=1`).
+    if std::env::var("VICTORY_NO_MODS").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
     unsafe extern "system" {
         fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
     }

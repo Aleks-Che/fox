@@ -446,6 +446,18 @@ pub fn status(exes: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// The current NVIDIA shader heap for our own executable, read without admin:
+/// `None` = could not read the driver settings, `Some(None)` = in no profile
+/// (the driver's default 512 MiB), `Some(Some(mb))` = the profiled value.
+/// For the startup advisor's Device-Lost warning.
+pub fn current_heap_mb() -> Option<Option<u32>> {
+    let drs = Drs::open().ok()?;
+    match drs.profile_of(&own_name()).ok()? {
+        Some((handle, _)) => drs.heap(handle).ok(),
+        None => Some(None),
+    }
+}
+
 /// Create or update our profile with the given heap size and put every executable in it.
 /// Writes the driver's settings: needs an administrator prompt.
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
