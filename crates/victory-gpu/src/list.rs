@@ -378,6 +378,74 @@ fn pools() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Whether cleared draw states are kept for reuse (on by default;
+/// `VICTORY_STATE_POOL=0`: each is made new and dropped, as before). The same
+/// switch batches the `IDLE` locks in [`recycle`].
+#[cfg(windows)]
+fn state_pool() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| state_pool_set(std::env::var_os("VICTORY_STATE_POOL")))
+}
+
+/// The `VICTORY_STATE_POOL` decision: unset, or anything but `0`, keeps
+/// cleared draw states for reuse.
+#[cfg(any(windows, test))]
+fn state_pool_set(set: Option<std::ffi::OsString>) -> bool {
+    set.is_none_or(|v| v != "0")
+}
+
+/// Draw states of lists that have run, cleared
+/// ([`crate::draw::State::recycle_clear`]), for the state a submission leaves
+/// a title's list ([`detach`], [`detach_parts`]): a state taken new there grew
+/// its vectors and maps again in every recording. At most [`idle_most`] of
+/// them, as the idle host lists.
+#[cfg(windows)]
+static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+
+/// A cleared draw state ([`SPARE_STATES`]), or a new one. With
+/// `VICTORY_STATE_POOL=0` always a new one, as before.
+#[cfg(windows)]
+fn spare_state() -> crate::draw::State {
+    if !state_pool() {
+        return crate::draw::State::default();
+    }
+    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
+}
+
+/// Pushes cleared states into the spare pool up to `most`; the rest are
+/// dropped (a cleared state holds nothing left to release). Done under the
+/// caller's one `SPARE_STATES` lock.
+#[cfg(any(windows, test))]
+fn spare_push(spare: &mut Vec<crate::draw::State>, states: Vec<crate::draw::State>, most: usize) {
+    for state in states {
+        if spare.len() >= most {
+            break;
+        }
+        spare.push(state);
+    }
+}
+
+/// Pushes a batch of idle items into a pool under one lock, keeping the count
+/// cap `most` and the byte budget `budget` the per-element path kept: an item
+/// that does not fit is dropped. `total` is the pool's running byte total.
+#[cfg(any(windows, test))]
+fn batch_push<T>(
+    pool: &mut Vec<T>,
+    total: &mut u64,
+    batch: Vec<T>,
+    bytes_of: impl Fn(&T) -> u64,
+    most: usize,
+    budget: u64,
+) {
+    for item in batch {
+        let bytes = bytes_of(&item);
+        if pool.len() < most && total.saturating_add(bytes) <= budget {
+            *total += bytes;
+            pool.push(item);
+        }
+    }
+}
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
@@ -406,22 +474,61 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
-        // The descriptor slots and the upload memory its commands named.
-        drop(_state);
-        drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).lists.len() >= idle_most() {
-            continue;
+    let most = idle_most();
+    if state_pool() {
+        // Cleared states and idle hosts are collected, then pushed under one
+        // lock each (`SPARE_STATES`, `IDLE`) instead of two `IDLE` locks per
+        // element. The count cap is projected from one snapshot so a full pool
+        // still skips the reset, as the per-element path did.
+        let mut states = Vec::with_capacity(lists.len());
+        let mut to_idle: Vec<Idle> = Vec::with_capacity(lists.len());
+        let mut projected = IDLE.lock().unwrap_or_else(|e| e.into_inner()).lists.len();
+        for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+            // The descriptor slots its commands named were given back at
+            // `release_tables`; clear the rest, keeping capacity, and keep it
+            // for the next recording instead of dropping it.
+            let mut state = _state;
+            state.recycle_clear();
+            states.push(state);
+            drop(_uploads);
+            if !ran.contains(&i) || projected >= most {
+                continue;
+            }
+            // As the title's reset does: what the list kept for its commands
+            // goes, its allocators stay, and its prelude returns to the pool.
+            host.give_prelude();
+            host.reset();
+            let bytes = host.scratch_kept();
+            to_idle.push(Idle(host, bytes));
+            projected += 1;
         }
-        // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay, and its prelude returns to the pool.
-        host.give_prelude();
-        host.reset();
-        let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.lists.len() < idle_most() && idle.bytes + bytes <= IDLE_BYTES {
-            idle.lists.push(Idle(host, bytes));
-            idle.bytes += bytes;
+        if !states.is_empty() {
+            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+            spare_push(&mut spare, states, most);
+        }
+        if !to_idle.is_empty() {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            let pool = &mut *idle;
+            batch_push(&mut pool.lists, &mut pool.bytes, to_idle, |Idle(_, b)| *b, most, IDLE_BYTES);
+        }
+    } else {
+        for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+            // The descriptor slots and the upload memory its commands named.
+            drop(_state);
+            drop(_uploads);
+            if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).lists.len() >= most {
+                continue;
+            }
+            // As the title's reset does: what the list kept for its commands
+            // goes, its allocators stay, and its prelude returns to the pool.
+            host.give_prelude();
+            host.reset();
+            let bytes = host.scratch_kept();
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.lists.len() < most && idle.bytes + bytes <= IDLE_BYTES {
+                idle.lists.push(Idle(host, bytes));
+                idle.bytes += bytes;
+            }
         }
     }
     let window = trim_ms();
@@ -571,7 +678,13 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
+        // The state left for the next recording comes from the spare pool
+        // (`VICTORY_STATE_POOL`), keeping its capacity; a new one when empty
+        // or with the pool off.
+        let state = std::mem::replace(
+            &mut *list.state.lock().unwrap_or_else(|e| e.into_inner()),
+            spare_state(),
+        );
         let single = earlier.is_empty() && gate.is_empty();
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -644,8 +757,13 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             host.close_if_left_open();
             let uploads =
                 std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
-            let state =
-                std::mem::take(&mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()));
+            // The state left for the next recording comes from the spare pool
+            // (`VICTORY_STATE_POOL`), keeping its capacity; a new one when
+            // empty or with the pool off.
+            let state = std::mem::replace(
+                &mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()),
+                spare_state(),
+            );
             (host, uploads, state)
         };
         order.push(taken.len());
@@ -851,7 +969,15 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     #[cfg(windows)]
     with_state(this, |host, state| {
         host.reset();
-        state.reset(pipeline);
+        if state_pool() {
+            // Keep the containers' capacity for the next recording (the pooled
+            // state a submission left here, `VICTORY_STATE_POOL`), then bind
+            // the reset pipeline. `State::reset` would throw the capacity away.
+            state.recycle_clear();
+            state.set_pipeline(pipeline);
+        } else {
+            state.reset(pipeline);
+        }
     });
     // SAFETY: the title passes one of our lists.
     unsafe { &*this.cast::<List>() }
@@ -4955,5 +5081,89 @@ mod bar_scratch_tests {
         );
         g.buffers.push(buffer_barrier());
         g.clear();
+    }
+}
+
+/// The `VICTORY_STATE_POOL` mechanics: the flag decision, the spare-state cap
+/// and the batched idle push (count cap and byte budget) [`recycle`] uses.
+/// Pure data, no host GPU: the same helpers the real path calls under its one
+/// lock each.
+#[cfg(test)]
+mod state_pool_tests {
+    use super::{batch_push, spare_push, state_pool_set};
+
+    /// `VICTORY_STATE_POOL=0` (and only exactly `0`) turns the pool off, so the
+    /// old drop-and-per-element-lock path is taken; unset or anything else
+    /// keeps it on.
+    #[test]
+    fn the_state_pool_flag_is_off_only_for_zero() {
+        use std::ffi::OsString;
+        assert!(state_pool_set(None));
+        assert!(state_pool_set(Some(OsString::from("1"))));
+        assert!(state_pool_set(Some(OsString::from(""))));
+        assert!(state_pool_set(Some(OsString::from("0 "))));
+        assert!(!state_pool_set(Some(OsString::from("0"))));
+    }
+
+    /// Cleared states are kept up to the cap; the rest are dropped, and a full
+    /// pool stays at the cap.
+    #[test]
+    fn spare_push_keeps_the_cap() {
+        let mut spare: Vec<crate::draw::State> = Vec::new();
+        let states: Vec<crate::draw::State> = (0..10).map(|_| crate::draw::State::default()).collect();
+        spare_push(&mut spare, states, 4);
+        assert_eq!(spare.len(), 4);
+        let more: Vec<crate::draw::State> = (0..3).map(|_| crate::draw::State::default()).collect();
+        spare_push(&mut spare, more, 4);
+        assert_eq!(spare.len(), 4);
+        spare_push(&mut spare, Vec::new(), 4);
+        assert_eq!(spare.len(), 4);
+    }
+
+    /// The batched idle push keeps the count cap and the byte budget the
+    /// per-element path kept: an item that would exceed either is dropped.
+    #[test]
+    fn batch_push_keeps_the_count_cap_and_the_byte_budget() {
+        let mut pool: Vec<u64> = Vec::new();
+        let mut total = 0u64;
+        // Budget 600: 100 + 200 + 300 = 600 fits, 400 would overflow.
+        batch_push(&mut pool, &mut total, vec![100, 200, 300, 400], |b| *b, 3, 600);
+        assert_eq!(pool, vec![100, 200, 300]);
+        assert_eq!(total, 600);
+        // Count cap alone, with an unbounded byte budget.
+        let mut pool2: Vec<u64> = Vec::new();
+        let mut total2 = 0u64;
+        batch_push(&mut pool2, &mut total2, vec![1, 2, 3, 4], |b| *b, 2, u64::MAX);
+        assert_eq!(pool2, vec![1, 2]);
+        assert_eq!(total2, 3);
+        // Nothing fits a zero cap.
+        let mut pool3: Vec<u64> = Vec::new();
+        let mut total3 = 0u64;
+        batch_push(&mut pool3, &mut total3, vec![1, 2], |b| *b, 0, u64::MAX);
+        assert!(pool3.is_empty() && total3 == 0);
+    }
+
+    /// An item that does not fit is dropped exactly once during the push (as
+    /// the per-element path dropped a host it could not keep): no leak, no
+    /// second drop. The kept items are dropped later, with the pool.
+    #[test]
+    fn batch_push_drops_what_does_not_fit_once() {
+        struct Counted(u64, std::rc::Rc<std::cell::Cell<usize>>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.1.set(self.1.get() + 1);
+            }
+        }
+        let drops = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let mk = |b: u64| Counted(b, drops.clone());
+        let mut pool: Vec<Counted> = Vec::new();
+        let mut total = 0u64;
+        // Cap 2, budget 10: 4 + 4 fit, the third 4 and the 1 are over the cap.
+        batch_push(&mut pool, &mut total, vec![mk(4), mk(4), mk(4), mk(1)], |c| c.0, 2, 10);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(total, 8);
+        assert_eq!(drops.get(), 2, "the two that did not fit were dropped once");
+        drop(pool);
+        assert_eq!(drops.get(), 4, "the kept two are dropped with the pool");
     }
 }

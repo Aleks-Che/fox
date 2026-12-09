@@ -1672,6 +1672,79 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// What dropping this state and taking [`State::default`] did, keeping the
+    /// capacity of its vectors and maps so a recycled state does not grow them
+    /// again every recording (`crate::list::SPARE_STATES`, `VICTORY_STATE_POOL`).
+    /// The dynamic descriptor slots and shared tables are given back first, as
+    /// [`Drop`] does (the submission path has usually done this already through
+    /// [`State::tables_done`]); then every field is reset to its default value,
+    /// in declaration order. Unlike [`State::reset`], no allocation is thrown
+    /// away: the maps and vectors are cleared, not replaced.
+    pub(crate) fn recycle_clear(&mut self) {
+        // Give back any descriptor slots still held, as dropping it would.
+        self.tables_done();
+        self.pipeline = 0;
+        self.heaps = [0; 2];
+        self.graphics.clear();
+        self.compute.clear();
+        self.vertex = [VertexView::default(); 32];
+        self.index = IndexView::default();
+        self.targets.clear();
+        self.depth = 0;
+        self.depth_state = 0;
+        self.topology = 0;
+        self.topology_set = false;
+        self.target_handles.clear();
+        self.depth_handle = 0;
+        self.targets_set = false;
+        self.host_targets = None;
+        self.viewports.clear();
+        self.scissors.clear();
+        self.blend = None;
+        self.stencil = None;
+        self.depth_bounds = None;
+        self.window = None;
+        self.batch = None;
+        self.quiet = false;
+        self.graphics_stored = false;
+        #[cfg(feature = "diagnostics")]
+        self.user.clear();
+        self.ambient_tables.clear();
+        self.host_pipeline = 0;
+        self.bound_psos = [0; 16];
+        self.bound_pso_next = 0;
+        self.resolved_pipeline = (0, 0);
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.host_heaps_set = false;
+        self.host_vb_mask = 0;
+        self.host_vb_epoch = 0;
+        self.host_ib_epoch = 0;
+        self.host_targets_ready_epoch = 0;
+        self.host_depth_ready_state = 0;
+        self.host_root_kind = [[0; 32]; 2];
+        self.host_root_gpu = [[0; 32]; 2];
+        self.host_root_consts = Default::default();
+        self.root_views.clear();
+        self.root_view_epoch = 0;
+        self.root_tails.clear();
+        self.fresh_tables.clear();
+        self.fresh_by_content.clear();
+        self.dynamic.clear();
+        self.slab = None;
+        self.slab_next = 0;
+        self.host_meta_key = (0, 0, 0);
+        self.host_strides_gpu = 0;
+        self.host_table_strides_gpu = 0;
+        self.host_addresses_gpu = 0;
+        self.shared.clear();
+        self.root_srv_slots.clear();
+        self.root_uav_slots.clear();
+        self.tables_gone = false;
+        self.recording = 0;
+        self.rebinds = [0; 2];
+    }
+
     /// Clears guest and cached host bindings within an open recording
     /// (`ID3D12GraphicsCommandList::ClearState`), retaining dynamic descriptor
     /// allocations and tables needed by previously recorded commands.
@@ -8104,6 +8177,251 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+}
+
+#[cfg(test)]
+mod recycle_clear_tests {
+    use super::*;
+
+    /// Every field of `s` equals the same field of a fresh [`State::default`].
+    /// `State` is neither `Debug` nor `PartialEq` (it holds COM resources and
+    /// `RootConstSlot`), so the comparison is field by field.
+    fn assert_default(s: &State) {
+        let d = State::default();
+        assert_eq!(s.pipeline, d.pipeline);
+        assert_eq!(s.heaps, d.heaps);
+        assert!(s.graphics.is_empty());
+        assert!(s.compute.is_empty());
+        assert_eq!(s.vertex, d.vertex);
+        assert_eq!(s.index, d.index);
+        assert!(s.targets.is_empty());
+        assert_eq!(s.depth, d.depth);
+        assert_eq!(s.depth_state, d.depth_state);
+        assert_eq!(s.topology, d.topology);
+        assert_eq!(s.topology_set, d.topology_set);
+        assert!(s.target_handles.is_empty());
+        assert_eq!(s.depth_handle, d.depth_handle);
+        assert_eq!(s.targets_set, d.targets_set);
+        assert!(s.host_targets.is_none());
+        assert!(s.viewports.is_empty());
+        assert!(s.scissors.is_empty());
+        assert_eq!(s.blend, d.blend);
+        assert_eq!(s.stencil, d.stencil);
+        assert_eq!(s.depth_bounds, d.depth_bounds);
+        assert!(s.window.is_none());
+        assert!(s.batch.is_none());
+        assert_eq!(s.quiet, d.quiet);
+        assert_eq!(s.graphics_stored, d.graphics_stored);
+        #[cfg(feature = "diagnostics")]
+        assert!(s.user.is_empty());
+        assert!(s.ambient_tables.is_empty());
+        assert_eq!(s.host_pipeline, d.host_pipeline);
+        assert_eq!(s.bound_psos, d.bound_psos);
+        assert_eq!(s.bound_pso_next, d.bound_pso_next);
+        assert_eq!(s.resolved_pipeline, d.resolved_pipeline);
+        assert_eq!(s.host_roots, d.host_roots);
+        assert_eq!(s.host_heaps, d.host_heaps);
+        assert_eq!(s.host_heaps_set, d.host_heaps_set);
+        assert_eq!(s.host_vb_mask, d.host_vb_mask);
+        assert_eq!(s.host_vb_epoch, d.host_vb_epoch);
+        assert_eq!(s.host_ib_epoch, d.host_ib_epoch);
+        assert_eq!(s.host_targets_ready_epoch, d.host_targets_ready_epoch);
+        assert_eq!(s.host_depth_ready_state, d.host_depth_ready_state);
+        assert_eq!(s.host_root_kind, d.host_root_kind);
+        assert_eq!(s.host_root_gpu, d.host_root_gpu);
+        for (a, b) in s.host_root_consts.iter().zip(d.host_root_consts.iter()) {
+            for (x, y) in a.iter().zip(b.iter()) {
+                assert_eq!(x.param, y.param);
+                assert_eq!(x.len, y.len);
+                assert_eq!(x.values, y.values);
+            }
+        }
+        assert!(s.root_views.is_empty());
+        assert_eq!(s.root_view_epoch, d.root_view_epoch);
+        assert!(s.root_tails.is_empty());
+        assert!(s.fresh_tables.is_empty());
+        assert!(s.fresh_by_content.is_empty());
+        assert!(s.dynamic.is_empty());
+        assert!(s.slab.is_none());
+        assert_eq!(s.slab_next, d.slab_next);
+        assert_eq!(s.host_meta_key, d.host_meta_key);
+        assert_eq!(s.host_strides_gpu, d.host_strides_gpu);
+        assert_eq!(s.host_table_strides_gpu, d.host_table_strides_gpu);
+        assert_eq!(s.host_addresses_gpu, d.host_addresses_gpu);
+        assert!(s.shared.is_empty());
+        assert!(s.root_srv_slots.is_empty());
+        assert!(s.root_uav_slots.is_empty());
+        assert_eq!(s.tables_gone, d.tables_gone);
+        assert_eq!(s.recording, d.recording);
+        assert_eq!(s.rebinds, d.rebinds);
+    }
+
+    /// Fill every field that can be set without a GPU with a non-default
+    /// value. `dynamic` names heap 0, which is never a registered heap, so
+    /// giving its slots back ([`State::tables_done`]) is a no-op. `tables_gone`
+    /// stays false so that path does not warn about a list running twice.
+    fn populate(s: &mut State) {
+        s.pipeline = 0x1234;
+        s.heaps = [0x11, 0x22];
+        s.graphics.push(Root::Table(0x99));
+        s.graphics.push(Root::Constants(vec![1, 2, 3]));
+        s.compute.push(Root::View(0x88));
+        s.vertex[0] = VertexView { address: 1, size: 2, stride: 3 };
+        s.index = IndexView { address: 4, size: 5, format: 6 };
+        s.targets.push(7);
+        s.depth = 8;
+        s.depth_state = 9;
+        s.topology = 10;
+        s.topology_set = true;
+        s.target_handles.push(11);
+        s.depth_handle = 12;
+        s.targets_set = true;
+        s.host_targets = Some(([TargetKey::default(); 8], 3, Some(TargetKey::default())));
+        s.viewports.push(D3D12_VIEWPORT::default());
+        s.scissors.push(RECT::default());
+        s.blend = Some([1.0, 2.0, 3.0, 4.0]);
+        s.stencil = Some(5);
+        s.depth_bounds = Some([1.0, 2.0]);
+        s.quiet = true;
+        s.graphics_stored = true;
+        #[cfg(feature = "diagnostics")]
+        s.user.push(42);
+        s.ambient_tables.push((1, 2));
+        s.host_pipeline = 13;
+        s.bound_psos = [0x55; 16];
+        s.bound_pso_next = 2;
+        s.resolved_pipeline = (14, 15);
+        s.host_roots = [16, 17];
+        s.host_heaps = [18, 19];
+        s.host_heaps_set = true;
+        s.host_vb_mask = 20;
+        s.host_vb_epoch = 21;
+        s.host_ib_epoch = 22;
+        s.host_targets_ready_epoch = 23;
+        s.host_depth_ready_state = 24;
+        s.host_root_kind = [[1; 32]; 2];
+        s.host_root_gpu = [[2; 32]; 2];
+        s.host_root_consts[0][0].param = 1;
+        s.host_root_consts[0][0].len = 1;
+        s.host_root_consts[0][0].values[0] = 2;
+        s.root_views.insert(1, 2);
+        s.root_view_epoch = 25;
+        s.root_tails.insert(3, (4, 5));
+        s.fresh_tables.insert((1, 2, 3), FreshTable { first: 1, epoch: 2, ready: ReadySet::default() });
+        s.fresh_by_content.insert((4, 5, 6), (7, 8));
+        s.dynamic.push((0, 1, 2));
+        s.slab = Some((0, 1, 2, 0));
+        s.slab_next = 64;
+        s.host_meta_key = (26, 27, 28);
+        s.host_strides_gpu = 29;
+        s.host_table_strides_gpu = 30;
+        s.host_addresses_gpu = 31;
+        s.root_srv_slots.insert((1, 2), (3, None));
+        s.root_uav_slots.insert((4, 5), (6, None));
+        s.recording = 32;
+        s.rebinds = [33, 34];
+    }
+
+    /// After `recycle_clear` every field is as a fresh `State::default`, and
+    /// the capacity of every vector and map is kept (not thrown away as
+    /// `*self = State::default()` would).
+    #[test]
+    fn recycle_clear_matches_default_and_keeps_capacity() {
+        let mut s = State::default();
+        populate(&mut s);
+        // Grow the containers past their first allocation so the capacity is
+        // something a reset would lose.
+        for i in 0..64u64 {
+            s.graphics.push(Root::Table(i));
+            s.compute.push(Root::View(i));
+            s.targets.push(i as usize);
+            s.target_handles.push(i);
+            s.viewports.push(D3D12_VIEWPORT::default());
+            s.scissors.push(RECT::default());
+            s.ambient_tables.push((i as u8, i as u32));
+            s.root_views.insert(i, i);
+            s.root_tails.insert(i as usize, (i, i));
+            s.fresh_by_content.insert((i as usize, 1, i), (i as u32, i));
+            s.root_srv_slots.insert((i as usize, i), (i as u32, None));
+            s.root_uav_slots.insert((i as usize, i), (i as u32, None));
+        }
+        let cap = (
+            s.graphics.capacity(),
+            s.compute.capacity(),
+            s.targets.capacity(),
+            s.target_handles.capacity(),
+            s.viewports.capacity(),
+            s.scissors.capacity(),
+            s.ambient_tables.capacity(),
+            s.root_views.capacity(),
+            s.root_tails.capacity(),
+            s.fresh_by_content.capacity(),
+            s.root_srv_slots.capacity(),
+            s.root_uav_slots.capacity(),
+        );
+        assert!(cap.0 > 0 && cap.7 > 0, "containers grew");
+        s.recycle_clear();
+        assert_default(&s);
+        assert_eq!(
+            (
+                s.graphics.capacity(),
+                s.compute.capacity(),
+                s.targets.capacity(),
+                s.target_handles.capacity(),
+                s.viewports.capacity(),
+                s.scissors.capacity(),
+                s.ambient_tables.capacity(),
+                s.root_views.capacity(),
+                s.root_tails.capacity(),
+                s.fresh_by_content.capacity(),
+                s.root_srv_slots.capacity(),
+                s.root_uav_slots.capacity(),
+            ),
+            cap,
+            "capacity kept"
+        );
+        // A second clear of the now-default state changes nothing.
+        s.recycle_clear();
+        assert_default(&s);
+    }
+
+    /// The descriptor-slot bookkeeping a recycled state starts the next
+    /// recording with is exactly a fresh state's: `dynamic`, `slab`,
+    /// `slab_next`, the fresh-table maps, the root slot maps, `recording` and
+    /// `tables_gone`. With those equal, the private-slab and dynamic-slot
+    /// allocation path (`take_private_slots`, `tables`) hands out the same
+    /// slots it would for a new state — pooling changes no behaviour. Here
+    /// `tables_gone` is true with no slots held, so `tables_done` returns
+    /// early and `recycle_clear` itself must clear the maps and the slab.
+    #[test]
+    fn recycle_clear_resets_descriptor_slots_to_default() {
+        let mut s = State::default();
+        s.fresh_tables.insert((1, 2, 3), FreshTable { first: 1, epoch: 2, ready: ReadySet::default() });
+        s.fresh_by_content.insert((4, 5, 6), (7, 8));
+        s.root_tails.insert(3, (4, 5));
+        s.root_views.insert(1, 2);
+        s.root_srv_slots.insert((1, 2), (3, None));
+        s.root_uav_slots.insert((4, 5), (6, None));
+        s.slab = Some((0, 1, 2, 0));
+        s.slab_next = 128;
+        s.recording = 99;
+        s.tables_gone = true;
+        s.recycle_clear();
+        let d = State::default();
+        assert!(s.dynamic.is_empty() && d.dynamic.is_empty());
+        assert!(s.shared.is_empty());
+        assert!(s.slab.is_none());
+        assert_eq!(s.slab_next, d.slab_next);
+        assert!(s.fresh_tables.is_empty());
+        assert!(s.fresh_by_content.is_empty());
+        assert!(s.root_tails.is_empty());
+        assert!(s.root_views.is_empty());
+        assert!(s.root_srv_slots.is_empty());
+        assert!(s.root_uav_slots.is_empty());
+        assert_eq!(s.recording, d.recording);
+        assert_eq!(s.tables_gone, d.tables_gone);
+        assert!(!s.tables_gone);
     }
 }
 
