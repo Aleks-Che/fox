@@ -26,7 +26,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_GROUPBOX,
     BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST,
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, EN_CHANGE,
-    ES_AUTOHSCROLL, GWL_USERDATA, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    ES_AUTOHSCROLL, ES_NUMBER, GWL_USERDATA, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
     GetWindowTextLengthW, GetWindowTextW, HWND_BOTTOM, IDC_ARROW, IDYES, IsDialogMessageW,
     LoadCursorW, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG,
     MessageBoxW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
@@ -41,12 +41,14 @@ const SS_LEFT: u32 = 0;
 
 use crate::config::{
     AMBIENT_AIR_PRESETS, AMBIENT_PRESETS, CARD_WINDOWS_PRESETS, CONFIG_FILE_NAME, ConsoleProfile,
-    DisplayMode, DlssMode, DlssPreset, FpsCap, FrameGenMode, FsrUpscaleMode, LAZY_COMPARE_PRESETS,
-    LauncherConfig, NarrowUavBufMode, PlacedWaitMode, ResidencyPriorityMode, ResolutionPreset,
-    STREAMLINE_RELEASE_URL, UPLOAD_QUEUE_PRESETS, cpu_thread_budget, detected_logical_threads,
-    find_game_exe, find_victory_exe, hags_enabled, inspect_streamline,
+    DEFAULT_HOST_RAM_FLOOR_MB, DisplayMode, DlssMode, DlssPreset, FpsCap, FrameGenMode,
+    FsrUpscaleMode, KEPT_MIPS_PRESETS, LAZY_COMPARE_PRESETS, LauncherConfig, NarrowUavBufMode,
+    PRELOAD_THREADS_PRESETS, PipelineHoldPriority, PlacedWaitMode, ResidencyPriorityMode,
+    ResolutionPreset, STREAMLINE_RELEASE_URL, TEXTURE_DETAIL_PRESETS, UPLOAD_QUEUE_PRESETS,
+    WarmManifestMode, cpu_thread_budget, detected_logical_threads, find_game_exe, find_victory_exe,
+    hags_enabled, inspect_streamline,
 };
-use crate::runner;
+use crate::runner::{self, NvProfileAction};
 
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
@@ -114,6 +116,36 @@ const ID_W4_LAZY_TWINS: i32 = 460;
 const ID_PROFLOG_CHECK: i32 = 406;
 const ID_EXTRA_EDIT: i32 = 407;
 
+// Tab 3: LARP Diagnostics (plan N2, N7-N11, N17)
+const ID_STACKS_AT_KILL_CHECK: i32 = 701;
+const ID_TITLE_WATCHDOG_OFF_CHECK: i32 = 702;
+const ID_AGILITY_SYSTEM_CHECK: i32 = 703;
+const ID_BYTE_VIEWS_CHECK: i32 = 704;
+const ID_AFTERMATH_EDIT: i32 = 705;
+const ID_AFTERMATH_BROWSE: i32 = 706;
+const ID_AFTERMATH_PATH_EDIT: i32 = 707;
+const ID_AFTERMATH_PATH_BROWSE: i32 = 708;
+const ID_LEAVE_OUT_EDIT: i32 = 709;
+const ID_BTN_NV_SHOW: i32 = 710;
+const ID_BTN_NV_1024: i32 = 711;
+const ID_BTN_NV_2048: i32 = 712;
+const ID_BTN_NV_REMOVE: i32 = 713;
+
+// Tab 4: LARP VRAM / memory & pipeline cache (plan N1, N3-N6, N18-N23)
+const ID_CVV_CHECK: i32 = 801;
+const ID_RESIDENCY_TIERS_CHECK: i32 = 802;
+const ID_AUDIO_LOCK_CHECK: i32 = 803;
+const ID_FG_PACE_CHECK: i32 = 804;
+const ID_HOST_RAM_FLOOR_EDIT: i32 = 805;
+const ID_KEPT_MIPS_COMBO: i32 = 806;
+const ID_TEXTURE_DETAIL_COMBO: i32 = 807;
+const ID_KEEP_DRAWN_CHECK: i32 = 808;
+const ID_QUAD_WAIT_CHECK: i32 = 809;
+const ID_QUAD_PREWARM_CHECK: i32 = 810;
+const ID_PRELOAD_THREADS_COMBO: i32 = 811;
+const ID_HOLD_PRIORITY_COMBO: i32 = 812;
+const ID_WARM_MANIFEST_COMBO: i32 = 813;
+
 // Action bar
 const ID_BTN_LAUNCH: i32 = 501;
 const ID_BTN_SAVE: i32 = 502;
@@ -132,7 +164,7 @@ struct AppState {
     font_bold: HFONT,
     font_launch: HFONT,
     tab_ctrl: HWND,
-    tab_pages: [Vec<HWND>; 3],
+    tab_pages: [Vec<HWND>; 5],
     active_tab: usize,
     edit_game: HWND,
     edit_sl: HWND,
@@ -186,6 +218,28 @@ struct AppState {
     check_lazy_twins: HWND,
     check_proflog: HWND,
     edit_extra: HWND,
+    // Tab 3: LARP diagnostics
+    check_stacks_at_kill: HWND,
+    check_title_watchdog_off: HWND,
+    check_agility_system: HWND,
+    check_byte_views: HWND,
+    edit_aftermath: HWND,
+    edit_aftermath_path: HWND,
+    edit_leave_out: HWND,
+    // Tab 4: LARP VRAM / memory & pipeline cache
+    check_cvv: HWND,
+    check_residency_tiers: HWND,
+    check_audio_lock: HWND,
+    check_fg_pace: HWND,
+    edit_host_ram_floor: HWND,
+    combo_kept_mips: HWND,
+    combo_texture_detail: HWND,
+    check_keep_drawn: HWND,
+    check_quad_wait: HWND,
+    check_quad_prewarm: HWND,
+    combo_preload_threads: HWND,
+    combo_hold_priority: HWND,
+    combo_warm_manifest: HWND,
     // Status
     label_status_main: HWND,
     label_status_hint: HWND,
@@ -535,6 +589,42 @@ impl AppState {
         set_checked(self.check_proflog, cfg.profile_log);
         set_text(self.edit_extra, &cfg.extra_env);
 
+        // Tab 3: LARP diagnostics
+        set_checked(self.check_stacks_at_kill, cfg.stacks_at_kill);
+        set_checked(self.check_title_watchdog_off, cfg.title_watchdog_off);
+        set_checked(self.check_agility_system, cfg.agility_system);
+        set_checked(self.check_byte_views, cfg.byte_views);
+        set_text(self.edit_aftermath, &cfg.aftermath_dir);
+        set_text(self.edit_aftermath_path, &cfg.aftermath_path);
+        set_text(self.edit_leave_out, &cfg.leave_out);
+
+        // Tab 4: LARP VRAM / memory & pipeline cache
+        set_checked(self.check_cvv, cfg.cvv);
+        set_checked(self.check_residency_tiers, cfg.residency_tiers);
+        set_checked(self.check_audio_lock, cfg.audio_lock);
+        set_checked(self.check_fg_pace, cfg.fg_pace_made);
+        set_text(self.edit_host_ram_floor, &cfg.host_ram_floor_mb.to_string());
+        let kept_idx = KEPT_MIPS_PRESETS
+            .iter()
+            .position(|(v, _)| *v == cfg.kept_mips.as_str())
+            .unwrap_or(0);
+        combo_set(self.combo_kept_mips, kept_idx);
+        let detail_idx = TEXTURE_DETAIL_PRESETS
+            .iter()
+            .position(|(v, _)| *v == cfg.texture_detail)
+            .unwrap_or(0);
+        combo_set(self.combo_texture_detail, detail_idx);
+        set_checked(self.check_keep_drawn, cfg.keep_drawn_pipelines);
+        set_checked(self.check_quad_wait, cfg.quad_variant_wait);
+        set_checked(self.check_quad_prewarm, cfg.quad_prewarm);
+        let preload_idx = PRELOAD_THREADS_PRESETS
+            .iter()
+            .position(|(v, _)| *v == cfg.preload_threads.as_str())
+            .unwrap_or(0);
+        combo_set(self.combo_preload_threads, preload_idx);
+        combo_set(self.combo_hold_priority, cfg.pipeline_hold_priority.index());
+        combo_set(self.combo_warm_manifest, cfg.warm_manifest.index());
+
         self.populating = false;
         self.refresh_status(None);
     }
@@ -545,6 +635,9 @@ impl AppState {
         let cw_idx = combo_get(self.combo_cardwin);
         let upq_idx = combo_get(self.combo_upq);
         let lazy_idx = combo_get(self.combo_lazy);
+        let kept_idx = combo_get(self.combo_kept_mips);
+        let detail_idx = combo_get(self.combo_texture_detail);
+        let preload_idx = combo_get(self.combo_preload_threads);
         LauncherConfig {
             game_dir: get_text(self.edit_game).trim().to_owned(),
             streamline_dir: get_text(self.edit_sl).trim().to_owned(),
@@ -605,6 +698,39 @@ impl AppState {
             windows_tiled: is_checked(self.check_windows_tiled),
             lazy_twins: is_checked(self.check_lazy_twins),
             profile_log: is_checked(self.check_proflog),
+            stacks_at_kill: is_checked(self.check_stacks_at_kill),
+            title_watchdog_off: is_checked(self.check_title_watchdog_off),
+            agility_system: is_checked(self.check_agility_system),
+            byte_views: is_checked(self.check_byte_views),
+            aftermath_dir: get_text(self.edit_aftermath).trim().to_owned(),
+            aftermath_path: get_text(self.edit_aftermath_path).trim().to_owned(),
+            leave_out: get_text(self.edit_leave_out).trim().to_owned(),
+            cvv: is_checked(self.check_cvv),
+            residency_tiers: is_checked(self.check_residency_tiers),
+            host_ram_floor_mb: get_text(self.edit_host_ram_floor)
+                .trim()
+                .parse()
+                .unwrap_or(DEFAULT_HOST_RAM_FLOOR_MB),
+            kept_mips: KEPT_MIPS_PRESETS
+                .get(kept_idx)
+                .map_or("", |(v, _)| *v)
+                .to_owned(),
+            texture_detail: TEXTURE_DETAIL_PRESETS
+                .get(detail_idx)
+                .map_or(0, |(v, _)| *v),
+            audio_lock: is_checked(self.check_audio_lock),
+            fg_pace_made: is_checked(self.check_fg_pace),
+            keep_drawn_pipelines: is_checked(self.check_keep_drawn),
+            quad_variant_wait: is_checked(self.check_quad_wait),
+            quad_prewarm: is_checked(self.check_quad_prewarm),
+            preload_threads: PRELOAD_THREADS_PRESETS
+                .get(preload_idx)
+                .map_or("", |(v, _)| *v)
+                .to_owned(),
+            pipeline_hold_priority: PipelineHoldPriority::from_index(combo_get(
+                self.combo_hold_priority,
+            )),
+            warm_manifest: WarmManifestMode::from_index(combo_get(self.combo_warm_manifest)),
             extra_env: get_text(self.edit_extra).trim().to_owned(),
         }
     }
@@ -712,6 +838,91 @@ impl AppState {
                 {
                     set_text(self.edit_cache, &dir);
                     self.refresh_status(None);
+                }
+            }
+            ID_AFTERMATH_BROWSE => {
+                let cur = get_text(self.edit_aftermath);
+                if let Some(dir) = pick_folder(
+                    hwnd,
+                    "Выберите папку для дампов NVIDIA Aftermath (пусто = выкл)",
+                    &cur,
+                ) {
+                    set_text(self.edit_aftermath, &dir);
+                    self.refresh_status(None);
+                }
+            }
+            ID_AFTERMATH_PATH_BROWSE => {
+                let cur = get_text(self.edit_aftermath_path);
+                if let Some(dir) = pick_folder(
+                    hwnd,
+                    "Выберите папку с GFSDK_Aftermath_Lib.x64.dll (пусто = рядом с exe)",
+                    &cur,
+                ) {
+                    set_text(self.edit_aftermath_path, &dir);
+                    self.refresh_status(None);
+                }
+            }
+            ID_BTN_NV_SHOW => {
+                let cfg = self.read_config();
+                match runner::run_nv_profile(&cfg, &self.launcher_dir, NvProfileAction::Show) {
+                    Ok(msg) => self.refresh_status(Some(&msg)),
+                    Err(e) => {
+                        msg_box(hwnd, "NVIDIA shader heap (nv-profile)", &e, MB_OK | MB_ICONERROR);
+                    }
+                }
+            }
+            ID_BTN_NV_1024 | ID_BTN_NV_2048 => {
+                let mb = if id == ID_BTN_NV_1024 { 1024 } else { 2048 };
+                let question = format!(
+                    "Установить размер NVIDIA shader heap {mb} МБ (профиль «VIctory (shader heap)»)?\n\nЭто первый recommended fix для 0x887A0005 (Device Lost) на NVIDIA: 1024 МБ для 8–10 ГБ карт, 2048 МБ для 16 ГБ+.\n\nВНИМАНИЕ: нужен запуск от администратора (будет запрос UAC). Изменение обратимо кнопкой «Снять профиль»."
+                );
+                if msg_box(
+                    hwnd,
+                    "NVIDIA shader heap",
+                    &question,
+                    MB_YESNO | MB_ICONWARNING,
+                ) == IDYES
+                {
+                    let cfg = self.read_config();
+                    match runner::run_nv_profile(
+                        &cfg,
+                        &self.launcher_dir,
+                        NvProfileAction::Apply(mb),
+                    ) {
+                        Ok(msg) => self.refresh_status(Some(&msg)),
+                        Err(e) => {
+                            msg_box(
+                                hwnd,
+                                "NVIDIA shader heap (nv-profile)",
+                                &e,
+                                MB_OK | MB_ICONERROR,
+                            );
+                        }
+                    }
+                }
+            }
+            ID_BTN_NV_REMOVE => {
+                let question = "Снять профиль «VIctory (shader heap)» и вернуть драйверный дефолт (512 МБ)?\n\nВНИМАНИЕ: нужен запуск от администратора (будет запрос UAC).";
+                if msg_box(
+                    hwnd,
+                    "NVIDIA shader heap",
+                    question,
+                    MB_YESNO | MB_ICONWARNING,
+                ) == IDYES
+                {
+                    let cfg = self.read_config();
+                    match runner::run_nv_profile(&cfg, &self.launcher_dir, NvProfileAction::Remove)
+                    {
+                        Ok(msg) => self.refresh_status(Some(&msg)),
+                        Err(e) => {
+                            msg_box(
+                                hwnd,
+                                "NVIDIA shader heap (nv-profile)",
+                                &e,
+                                MB_OK | MB_ICONERROR,
+                            );
+                        }
+                    }
                 }
             }
             ID_BTN_SAVE => {
@@ -845,13 +1056,18 @@ impl AppState {
                     }
                 }
             }
-            ID_GAME_EDIT | ID_SL_EDIT | ID_CACHE_EDIT if notify == EN_CHANGE as u16 => {
+            ID_GAME_EDIT | ID_SL_EDIT | ID_CACHE_EDIT | ID_AFTERMATH_EDIT
+            | ID_AFTERMATH_PATH_EDIT | ID_LEAVE_OUT_EDIT | ID_HOST_RAM_FLOOR_EDIT
+                if notify == EN_CHANGE as u16 =>
+            {
                 self.refresh_status(None);
             }
             ID_CONSOLE_COMBO | ID_RES_COMBO | ID_DISPLAY_COMBO | ID_FPS_COMBO | ID_DLSS_COMBO
             | ID_DLSS_PRESET_COMBO | ID_FSR_UPSCALE_COMBO | ID_FRAMEGEN_COMBO
             | ID_AMBIENT_COMBO | ID_AMBIENT_AIR_COMBO | ID_CARDWIN_COMBO | ID_UPQ_COMBO
             | ID_LAZY_COMBO | ID_NARROW_UAV_COMBO | ID_PLACED_WAIT_COMBO | ID_RESIDENCY_COMBO
+            | ID_KEPT_MIPS_COMBO | ID_TEXTURE_DETAIL_COMBO | ID_PRELOAD_THREADS_COMBO
+            | ID_HOLD_PRIORITY_COMBO | ID_WARM_MANIFEST_COMBO
                 if notify == CBN_SELCHANGE as u16 =>
             {
                 self.refresh_status(None);
@@ -863,7 +1079,11 @@ impl AppState {
             | ID_LDS_LOCKSTEP_CHECK | ID_MESH_ONE_DIM_CHECK | ID_W4_LAND_CAPTURE
             | ID_W4_PRESENT_ASIDE | ID_W4_GPU_DETILE | ID_W4_POOLED_BUFFERS
             | ID_W4_TEXTURE_PARTIAL | ID_W4_TABLE_DEDUPE | ID_W4_OCCLUSION_QUERIES
-            | ID_W4_VIEW_REPOINT | ID_W4_WINDOWS_TILED | ID_W4_LAZY_TWINS | ID_PROFLOG_CHECK => {
+            | ID_W4_VIEW_REPOINT | ID_W4_WINDOWS_TILED | ID_W4_LAZY_TWINS | ID_PROFLOG_CHECK
+            | ID_STACKS_AT_KILL_CHECK | ID_TITLE_WATCHDOG_OFF_CHECK | ID_AGILITY_SYSTEM_CHECK
+            | ID_BYTE_VIEWS_CHECK | ID_CVV_CHECK | ID_RESIDENCY_TIERS_CHECK | ID_AUDIO_LOCK_CHECK
+            | ID_FG_PACE_CHECK | ID_KEEP_DRAWN_CHECK | ID_QUAD_WAIT_CHECK | ID_QUAD_PREWARM_CHECK =>
+            {
                 self.refresh_status(None);
             }
             _ => {}
@@ -1055,9 +1275,11 @@ pub fn run() {
         font_bold,
         dpi,
     );
-    tab_insert(tab_ctrl, 0, "  Графика и Апскейлеры  ");
+    tab_insert(tab_ctrl, 0, "  Графика и апскейлеры  ");
     tab_insert(tab_ctrl, 1, "  Оптимизации (Волны 1–5A)  ");
-    tab_insert(tab_ctrl, 2, "  Экспериментальные (Волна 4) и Логи  ");
+    tab_insert(tab_ctrl, 2, "  Волна 4 и логи  ");
+    tab_insert(tab_ctrl, 3, "  Диагностика (LARP)  ");
+    tab_insert(tab_ctrl, 4, "  VRAM и кэш (LARP)  ");
     unsafe {
         SendMessageW(tab_ctrl, TCM_SETCURSEL, 0, 0);
     }
@@ -1065,6 +1287,8 @@ pub fn run() {
     let mut page0: Vec<HWND> = Vec::new();
     let mut page1: Vec<HWND> = Vec::new();
     let mut page2: Vec<HWND> = Vec::new();
+    let mut page3: Vec<HWND> = Vec::new();
+    let mut page4: Vec<HWND> = Vec::new();
 
     macro_rules! pctrl {
         ($page:expr, $cls:expr, $txt:expr, $ex:expr, $st:expr, $x:expr, $y:expr, $w:expr, $h:expr, $id:expr, $font:expr) => {{
@@ -1202,6 +1426,76 @@ pub fn run() {
     let edit_extra = pctrl!(page2, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 156, 458, 588, 24, ID_EXTRA_EDIT, font_normal);
     pctrl!(page2, "STATIC", "Пример: AMBIENT=constant:0.7; TEXSPK_PASS_MS=4; VICTORY_HOST_FLOAT=0 (переопределяет всё выше)", 0, SS_LEFT, 156, 490, 588, 18, 0, font_normal);
 
+    // ==================== TAB 3: LARP Diagnostics (N2, N7-N11, N17) ====================
+    pctrl!(page3, "BUTTON", "Диагностика LARP (N2, N7–N11) — по умолчанию всё как раньше", 0, BS_GROUPBOX as u32, 24, 202, 732, 222, 0, font_bold);
+    let check_stacks_at_kill = pctrl!(page3, "BUTTON", "Стеки потоков при watchdog-kill (N8)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 228, 346, 22, ID_STACKS_AT_KILL_CHECK, font_normal);
+    let check_title_watchdog_off = pctrl!(page3, "BUTTON", "Отключить watchdog тайтла (N9)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 228, 350, 22, ID_TITLE_WATCHDOG_OFF_CHECK, font_normal);
+    let check_agility_system = pctrl!(page3, "BUTTON", "Системный Agility runtime (N10)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 258, 346, 22, ID_AGILITY_SYSTEM_CHECK, font_normal);
+    let check_byte_views = pctrl!(page3, "BUTTON", "Байтовые offset-вьюхи (N2, Device15)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 258, 350, 22, ID_BYTE_VIEWS_CHECK, font_normal);
+    pctrl!(page3, "STATIC", "N9: реальное зависание останется зависанием. N10: SM 6.6 на Win10 перестаёт работать.", 0, SS_LEFT, 36, 286, 708, 18, 0, font_normal);
+
+    pctrl!(page3, "STATIC", "Aftermath дампы:", 0, SS_LEFT, 36, 316, 116, 20, 0, font_normal);
+    let edit_aftermath = pctrl!(page3, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 156, 312, 480, 24, ID_AFTERMATH_EDIT, font_normal);
+    pctrl!(page3, "BUTTON", "Обзор...", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 642, 312, 102, 24, ID_AFTERMATH_BROWSE, font_normal);
+
+    pctrl!(page3, "STATIC", "Aftermath DLL:", 0, SS_LEFT, 36, 348, 116, 20, 0, font_normal);
+    let edit_aftermath_path = pctrl!(page3, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 156, 344, 480, 24, ID_AFTERMATH_PATH_EDIT, font_normal);
+    pctrl!(page3, "BUTTON", "Обзор...", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 642, 344, 102, 24, ID_AFTERMATH_PATH_BROWSE, font_normal);
+
+    pctrl!(page3, "STATIC", "Пропуск шейдеров:", 0, SS_LEFT, 36, 380, 116, 20, 0, font_normal);
+    let edit_leave_out = pctrl!(page3, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 156, 376, 588, 24, ID_LEAVE_OUT_EDIT, font_normal);
+    pctrl!(page3, "STATIC", "N11: хэши 16-hex через запятую. N7: пусто = выкл; DLL ищется в «Aftermath DLL» или рядом с exe.", 0, SS_LEFT, 36, 404, 708, 16, 0, font_normal);
+
+    pctrl!(page3, "BUTTON", "NVIDIA shader heap (nv-profile, N17)", 0, BS_GROUPBOX as u32, 24, 432, 732, 104, 0, font_bold);
+    pctrl!(page3, "BUTTON", "Показать текущий", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP | WS_GROUP, 36, 456, 160, 28, ID_BTN_NV_SHOW, font_normal);
+    pctrl!(page3, "BUTTON", "Применить 1024 МБ", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 204, 456, 180, 28, ID_BTN_NV_1024, font_normal);
+    pctrl!(page3, "BUTTON", "Применить 2048 МБ", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 392, 456, 180, 28, ID_BTN_NV_2048, font_normal);
+    pctrl!(page3, "BUTTON", "Снять профиль", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 580, 456, 164, 28, ID_BTN_NV_REMOVE, font_normal);
+    pctrl!(page3, "STATIC", "Первый fix для 0x887A0005 на NVIDIA. «Показать» — без Admin; применить/снять — нужен Admin (UAC).", 0, SS_LEFT, 36, 492, 708, 18, 0, font_normal);
+
+    // ==================== TAB 4: LARP VRAM / memory & pipeline cache ====================
+    pctrl!(page4, "BUTTON", "VRAM и память (N1, N3–N6, N22, N23)", 0, BS_GROUPBOX as u32, 24, 202, 732, 196, 0, font_bold);
+    let check_cvv = pctrl!(page4, "BUTTON", "CPU-Visible VRAM (N1, со след. старта)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 228, 346, 22, ID_CVV_CHECK, font_normal);
+    let check_residency_tiers = pctrl!(page4, "BUTTON", "4 тира residency-приоритетов (N3)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 228, 350, 22, ID_RESIDENCY_TIERS_CHECK, font_normal);
+    let check_audio_lock = pctrl!(page4, "BUTTON", "VirtualLock аудио-страниц (N22)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 258, 346, 22, ID_AUDIO_LOCK_CHECK, font_normal);
+    let check_fg_pace = pctrl!(page4, "BUTTON", "FG-пейсинг от готовности GPU (N23)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 258, 350, 22, ID_FG_PACE_CHECK, font_normal);
+
+    pctrl!(page4, "STATIC", "Пол RAM, МБ:", 0, SS_LEFT, 36, 295, 116, 20, 0, font_normal);
+    let edit_host_ram_floor = pctrl!(page4, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | ES_NUMBER as u32 | WS_TABSTOP, 156, 292, 80, 24, ID_HOST_RAM_FLOOR_EDIT, font_normal);
+    pctrl!(page4, "STATIC", "0 = выкл (деф. 768)", 0, SS_LEFT, 244, 295, 140, 18, 0, font_normal);
+
+    pctrl!(page4, "STATIC", "Кэш mip'ов:", 0, SS_LEFT, 394, 295, 100, 20, 0, font_normal);
+    let combo_kept_mips = pctrl!(page4, "COMBOBOX", "", 0, combo_style, 502, 292, 242, 200, ID_KEPT_MIPS_COMBO, font_normal);
+    let kept_labels: Vec<&str> = KEPT_MIPS_PRESETS.iter().map(|(_, l)| *l).collect();
+    combo_add(combo_kept_mips, &kept_labels);
+
+    pctrl!(page4, "STATIC", "Детализация:", 0, SS_LEFT, 36, 327, 116, 20, 0, font_normal);
+    let combo_texture_detail = pctrl!(page4, "COMBOBOX", "", 0, combo_style, 156, 324, 218, 150, ID_TEXTURE_DETAIL_COMBO, font_normal);
+    let detail_labels: Vec<&str> = TEXTURE_DETAIL_PRESETS.iter().map(|(_, l)| *l).collect();
+    combo_add(combo_texture_detail, &detail_labels);
+    pctrl!(page4, "STATIC", "N6: картинка грубее на всех дистанциях", 0, SS_LEFT, 386, 327, 358, 18, 0, font_normal);
+
+    pctrl!(page4, "STATIC", "CVV (N1): только NVIDIA + ReBAR (>256 МБ BAR) без GPU-Upload-heap; применяется со следующего старта.", 0, SS_LEFT, 36, 358, 708, 18, 0, font_normal);
+    pctrl!(page4, "STATIC", "Кэш mip'ов (N5) — агрессивный клапан: «Off» полностью откатывает трим; «0» отключает кэш.", 0, SS_LEFT, 36, 378, 708, 18, 0, font_normal);
+
+    pctrl!(page4, "BUTTON", "Кэш пайплайнов (N18–N21)", 0, BS_GROUPBOX as u32, 24, 406, 732, 130, 0, font_bold);
+    let check_keep_drawn = pctrl!(page4, "BUTTON", "Hot-PSO residency drawn-pipelines (N19)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 430, 346, 22, ID_KEEP_DRAWN_CHECK, font_normal);
+    let check_quad_wait = pctrl!(page4, "BUTTON", "Ждать quad-mask варианты (N20)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 430, 350, 22, ID_QUAD_WAIT_CHECK, font_normal);
+    let check_quad_prewarm = pctrl!(page4, "BUTTON", "Прогрев quad-вариантов (N20, opt-in)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 460, 346, 22, ID_QUAD_PREWARM_CHECK, font_normal);
+
+    pctrl!(page4, "STATIC", "Preload threads:", 0, SS_LEFT, 394, 463, 100, 20, 0, font_normal);
+    let combo_preload_threads = pctrl!(page4, "COMBOBOX", "", 0, combo_style, 502, 460, 242, 220, ID_PRELOAD_THREADS_COMBO, font_normal);
+    let preload_labels: Vec<&str> = PRELOAD_THREADS_PRESETS.iter().map(|(_, l)| *l).collect();
+    combo_add(combo_preload_threads, &preload_labels);
+
+    pctrl!(page4, "STATIC", "Warm-манифест:", 0, SS_LEFT, 36, 495, 116, 20, 0, font_normal);
+    let combo_warm_manifest = pctrl!(page4, "COMBOBOX", "", 0, combo_style, 156, 492, 218, 150, ID_WARM_MANIFEST_COMBO, font_normal);
+    combo_add(combo_warm_manifest, &WarmManifestMode::ALL.map(WarmManifestMode::label));
+
+    pctrl!(page4, "STATIC", "Hold prio:", 0, SS_LEFT, 386, 495, 100, 20, 0, font_normal);
+    let combo_hold_priority = pctrl!(page4, "COMBOBOX", "", 0, combo_style, 502, 492, 242, 150, ID_HOLD_PRIORITY_COMBO, font_normal);
+    combo_add(combo_hold_priority, &PipelineHoldPriority::ALL.map(PipelineHoldPriority::label));
+
     // Push `tab_ctrl` to bottom of Z-order so page controls always paint cleanly on top.
     unsafe {
         SetWindowPos(
@@ -1234,7 +1528,7 @@ pub fn run() {
         font_bold,
         font_launch,
         tab_ctrl,
-        tab_pages: [page0, page1, page2],
+        tab_pages: [page0, page1, page2, page3, page4],
         active_tab: 0,
         edit_game,
         edit_sl,
@@ -1285,6 +1579,26 @@ pub fn run() {
         check_lazy_twins,
         check_proflog,
         edit_extra,
+        check_stacks_at_kill,
+        check_title_watchdog_off,
+        check_agility_system,
+        check_byte_views,
+        edit_aftermath,
+        edit_aftermath_path,
+        edit_leave_out,
+        check_cvv,
+        check_residency_tiers,
+        check_audio_lock,
+        check_fg_pace,
+        edit_host_ram_floor,
+        combo_kept_mips,
+        combo_texture_detail,
+        check_keep_drawn,
+        check_quad_wait,
+        check_quad_prewarm,
+        combo_preload_threads,
+        combo_hold_priority,
+        combo_warm_manifest,
         label_status_main,
         label_status_hint,
         populating: false,

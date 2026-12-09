@@ -140,6 +140,109 @@ pub fn run_upscaler_check(cfg: &LauncherConfig, launcher_dir: &Path) -> Result<S
     Ok("Открыто окно проверки NVIDIA Streamline / DLSS / FrameGen.".to_owned())
 }
 
+/// What the launcher asks `victory nv-profile` to do (plan N17). Showing the
+/// current shader heap needs no Administrator; applying a size or removing the
+/// profile writes driver settings and is launched elevated (`runas`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NvProfileAction {
+    Show,
+    Apply(u32),
+    Remove,
+}
+
+impl NvProfileAction {
+    fn args(self) -> String {
+        match self {
+            Self::Show => "nv-profile".to_owned(),
+            Self::Apply(mb) => format!("nv-profile --mb {mb}"),
+            Self::Remove => "nv-profile --remove".to_owned(),
+        }
+    }
+
+    fn needs_admin(self) -> bool {
+        !matches!(self, Self::Show)
+    }
+}
+
+/// Console command line for `victory nv-profile`; `pause` runs even when the
+/// command fails so its error text stays readable in the window.
+fn nv_profile_console_line(victory_exe: &Path, action: NvProfileAction) -> String {
+    format!(
+        "\"{}\" {} & echo. & pause",
+        victory_exe.display(),
+        action.args()
+    )
+}
+
+/// Runs `victory.exe nv-profile` in a persistent console window (plan N17).
+/// `Show` runs as the current user; `Apply`/`Remove` request elevation.
+pub fn run_nv_profile(
+    cfg: &LauncherConfig,
+    launcher_dir: &Path,
+    action: NvProfileAction,
+) -> Result<String, String> {
+    let victory_exe = find_victory_exe(launcher_dir).ok_or_else(|| {
+        "Не найден victory-3d-rtx-pareto-residency.exe или victory.exe.".to_owned()
+    })?;
+    let work_dir = victory_exe.parent().unwrap_or(launcher_dir);
+    let line = nv_profile_console_line(&victory_exe, action);
+    if action.needs_admin() {
+        return run_nv_profile_elevated(&line, work_dir);
+    }
+    let env = cfg.build_env(launcher_dir);
+    let mut cmd = Command::new("cmd.exe");
+    cmd.current_dir(work_dir).args(["/C", &line]);
+    apply_clean_env(&mut cmd, &env);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NEW_CONSOLE);
+    cmd.spawn()
+        .map_err(|e| format!("Не удалось запустить nv-profile: {e}"))?;
+    Ok("Открыто окно nv-profile (текущее значение NVIDIA shader heap).".to_owned())
+}
+
+#[cfg(windows)]
+fn run_nv_profile_elevated(line: &str, work_dir: &Path) -> Result<String, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    fn wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(Some(0))
+            .collect()
+    }
+
+    let verb = wide("runas");
+    let file = wide("cmd.exe");
+    // `cmd /C` strips the outer quotes; the inner quotes around the exe path stay.
+    let params = wide(&format!("/C \"{line}\""));
+    let dir = wide(&work_dir.to_string_lossy());
+    // SAFETY: all strings are null-terminated UTF-16 buffers kept alive for the call.
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            dir.as_ptr(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if rc as isize <= 32 {
+        return Err(format!(
+            "Не удалось запустить nv-profile с правами администратора (код {}). Повышение прав могло быть отменено.",
+            rc as isize
+        ));
+    }
+    Ok("Открыто окно nv-profile с запросом прав администратора.".to_owned())
+}
+
+#[cfg(not(windows))]
+fn run_nv_profile_elevated(_line: &str, _work_dir: &Path) -> Result<String, String> {
+    Err("nv-profile доступен только на Windows.".to_owned())
+}
+
 /// Summary returned by `victory.exe caches [--delete]`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CacheCleanReport {
@@ -233,5 +336,30 @@ deleted 979147173 256\n";
         assert_eq!(r.total_count, 256);
         assert_eq!(r.deleted_bytes, 979_147_173);
         assert_eq!(r.deleted_count, 256);
+    }
+
+    #[test]
+    fn nv_profile_actions_build_expected_command_lines() {
+        let exe = Path::new(r"C:\game dir\victory.exe");
+        assert_eq!(
+            nv_profile_console_line(exe, NvProfileAction::Show),
+            "\"C:\\game dir\\victory.exe\" nv-profile & echo. & pause"
+        );
+        assert!(
+            nv_profile_console_line(exe, NvProfileAction::Apply(1024))
+                .contains("nv-profile --mb 1024 & echo. & pause")
+        );
+        assert!(
+            nv_profile_console_line(exe, NvProfileAction::Apply(2048))
+                .contains("nv-profile --mb 2048 & echo. & pause")
+        );
+        assert!(
+            nv_profile_console_line(exe, NvProfileAction::Remove)
+                .contains("nv-profile --remove & echo. & pause")
+        );
+        assert!(!NvProfileAction::Show.needs_admin());
+        assert!(NvProfileAction::Apply(1024).needs_admin());
+        assert!(NvProfileAction::Apply(2048).needs_admin());
+        assert!(NvProfileAction::Remove.needs_admin());
     }
 }

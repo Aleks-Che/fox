@@ -450,6 +450,81 @@ impl ResidencyPriorityMode {
     }
 }
 
+/// Warm pipeline-blob manifest policy (plan N18, `VICTORY_WARM_MANIFEST`).
+/// Default `On` matches the runtime default, so nothing is emitted for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WarmManifestMode {
+    Off,
+    #[default]
+    On,
+    Verify,
+}
+
+impl WarmManifestMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::On, Self::Verify];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Off => Some("0"),
+            Self::On => None,
+            Self::Verify => Some("verify"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Выкл (без манифеста)",
+            Self::On => "Вкл (пропуск трансляций, реком.)",
+            Self::Verify => "Verify (сверка имён блобов)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(1)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// Menu-hold pipeline worker priority (plan N21, `VICTORY_PIPELINE_HOLD_PRIORITY`).
+/// Default `Below` matches the runtime default, so nothing is emitted for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PipelineHoldPriority {
+    #[default]
+    Below,
+    Normal,
+}
+
+impl PipelineHoldPriority {
+    pub const ALL: [Self; 2] = [Self::Below, Self::Normal];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Below => None,
+            Self::Normal => Some("normal"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Below => "Below normal (реком.)",
+            Self::Normal => "Normal (конкурирует с системой)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FpsCap {
@@ -535,6 +610,46 @@ pub const LAZY_COMPARE_PRESETS: [(u32, &str); 3] = [
     (128, "128 МБ (+ Narrow, только крупные)"),
 ];
 
+/// Streamed-texture detail levels (plan N6, `VICTORY_TEXTURE_DETAIL=0|1|2`).
+pub const TEXTURE_DETAIL_PRESETS: [(u32, &str); 3] = [
+    (0, "0 — full (штатная детализация)"),
+    (1, "1 — на уровень грубее (-VRAM)"),
+    (2, "2 — на два уровня грубее (-VRAM)"),
+];
+
+/// Kept-mip cache ceiling (plan N5, `VICTORY_KEPT_MIPS_MB`): empty = the
+/// runtime formula `(budget/24).clamp(128, 512)` MiB, `off` = full trim
+/// rollback, `0` = cache disabled, a number = explicit ceiling in MiB.
+pub const KEPT_MIPS_PRESETS: [(&str, &str); 8] = [
+    ("", "Авто (бюджет/24, 128–512 МБ)"),
+    ("off", "Off (полный откат трима)"),
+    ("0", "0 (кэш mip'ов выключен)"),
+    ("128", "128 МБ"),
+    ("256", "256 МБ"),
+    ("512", "512 МБ"),
+    ("1024", "1024 МБ"),
+    ("2048", "2048 МБ"),
+];
+
+/// Pipeline worker count for preload/menu-hold (plan N21, `VICTORY_PRELOAD_THREADS`):
+/// empty = RAM-aware default, named modes, or an explicit count (clamped 1-32).
+pub const PRELOAD_THREADS_PRESETS: [(&str, &str); 10] = [
+    ("", "Авто (RAM-aware)"),
+    ("low", "low (¼ ядер, мин. 1)"),
+    ("medium", "medium (½ ядер, мин. 2)"),
+    ("high", "high (¾ ядер, 2–24)"),
+    ("max", "max (все ядра, 2–32)"),
+    ("4", "4 потока"),
+    ("8", "8 потоков"),
+    ("16", "16 потоков"),
+    ("24", "24 потока"),
+    ("32", "32 потока"),
+];
+
+/// Default free-physical-RAM floor in MiB (plan N4, `VICTORY_HOST_RAM_FLOOR_MB`);
+/// matches the runtime default so it is not emitted unless changed.
+pub const DEFAULT_HOST_RAM_FLOOR_MB: u32 = 768;
+
 /// Hardware-aware worker thread counts `(under_threads, land_threads, thin_threads)`
 /// derived from the host CPU's logical thread count:
 /// - `<= 16` logical threads (e.g., Ryzen 7 7800X3D 8C/16T): `VICTORY_UNDER_THREADS=4`,
@@ -606,6 +721,32 @@ pub struct LauncherConfig {
     pub windows_tiled: bool,
     pub lazy_twins: bool,
     pub profile_log: bool,
+    // LARP capabilities (plan Sprints 1-3, track T-H). Defaults mirror the
+    // runtime defaults so an untouched config emits none of these variables.
+    // Diagnostics (N8, N9, N10, N2, N7, N11)
+    pub stacks_at_kill: bool,
+    pub title_watchdog_off: bool,
+    pub agility_system: bool,
+    pub byte_views: bool,
+    pub aftermath_dir: String,
+    pub aftermath_path: String,
+    pub leave_out: String,
+    // VRAM / memory (N1, N3, N4, N5, N6, N22)
+    pub cvv: bool,
+    pub residency_tiers: bool,
+    pub host_ram_floor_mb: u32,
+    pub kept_mips: String,
+    pub texture_detail: u32,
+    pub audio_lock: bool,
+    // FG pacing (N23)
+    pub fg_pace_made: bool,
+    // Pipeline cache (N19, N20, N21, N18)
+    pub keep_drawn_pipelines: bool,
+    pub quad_variant_wait: bool,
+    pub quad_prewarm: bool,
+    pub preload_threads: String,
+    pub pipeline_hold_priority: PipelineHoldPriority,
+    pub warm_manifest: WarmManifestMode,
     pub extra_env: String,
 }
 
@@ -659,6 +800,26 @@ impl Default for LauncherConfig {
             windows_tiled: false,
             lazy_twins: false,
             profile_log: false,
+            stacks_at_kill: false,
+            title_watchdog_off: false,
+            agility_system: false,
+            byte_views: true,
+            aftermath_dir: String::new(),
+            aftermath_path: String::new(),
+            leave_out: String::new(),
+            cvv: false,
+            residency_tiers: true,
+            host_ram_floor_mb: DEFAULT_HOST_RAM_FLOOR_MB,
+            kept_mips: String::new(),
+            texture_detail: 0,
+            audio_lock: false,
+            fg_pace_made: true,
+            keep_drawn_pipelines: true,
+            quad_variant_wait: false,
+            quad_prewarm: false,
+            preload_threads: String::new(),
+            pipeline_hold_priority: PipelineHoldPriority::Below,
+            warm_manifest: WarmManifestMode::On,
             extra_env: String::new(),
         }
     }
@@ -1123,6 +1284,93 @@ impl LauncherConfig {
             env.insert("VICTORY_LAZY_TWINS".into(), "1".into());
         }
 
+        // LARP diagnostics (plan N8, N9, N10, N2, N7, N11): emitted only when
+        // explicitly changed from the runtime default (unset = as before).
+        if self.stacks_at_kill {
+            env.insert("VICTORY_STACKS_AT_KILL".into(), "1".into());
+        }
+        if self.title_watchdog_off {
+            env.insert("VICTORY_TITLE_WATCHDOG".into(), "0".into());
+        }
+        if self.agility_system {
+            env.insert("VICTORY_AGILITY".into(), "0".into());
+        }
+        if !self.byte_views {
+            env.insert("VICTORY_BYTE_VIEWS".into(), "0".into());
+        }
+        if !self.aftermath_dir.trim().is_empty() {
+            env.insert(
+                "VICTORY_AFTERMATH".into(),
+                self.aftermath_dir.trim().to_owned(),
+            );
+        }
+        if !self.aftermath_path.trim().is_empty() {
+            env.insert(
+                "VICTORY_AFTERMATH_PATH".into(),
+                self.aftermath_path.trim().to_owned(),
+            );
+        }
+        if !self.leave_out.trim().is_empty() {
+            env.insert("VICTORY_LEAVE_OUT".into(), self.leave_out.trim().to_owned());
+        }
+
+        // LARP VRAM / memory valves (plan N1, N3, N4, N5, N6, N22).
+        if self.cvv {
+            env.insert("VICTORY_CVV".into(), "1".into());
+        }
+        if !self.residency_tiers {
+            env.insert("VICTORY_RESIDENCY_TIERS".into(), "0".into());
+        }
+        if self.host_ram_floor_mb != DEFAULT_HOST_RAM_FLOOR_MB {
+            env.insert(
+                "VICTORY_HOST_RAM_FLOOR_MB".into(),
+                self.host_ram_floor_mb.to_string(),
+            );
+        }
+        if !self.kept_mips.trim().is_empty() {
+            env.insert(
+                "VICTORY_KEPT_MIPS_MB".into(),
+                self.kept_mips.trim().to_owned(),
+            );
+        }
+        if self.texture_detail > 0 {
+            env.insert(
+                "VICTORY_TEXTURE_DETAIL".into(),
+                self.texture_detail.min(2).to_string(),
+            );
+        }
+        if self.audio_lock {
+            env.insert("VICTORY_AUDIO_LOCK".into(), "1".into());
+        }
+
+        // FG pacing from GPU-made frames (plan N23, on unless rolled back).
+        if !self.fg_pace_made {
+            env.insert("VICTORY_FG_PACE_MADE".into(), "0".into());
+        }
+
+        // LARP pipeline cache (plan N19, N20, N21, N18).
+        if !self.keep_drawn_pipelines {
+            env.insert("VICTORY_KEEP_DRAWN_PIPELINES".into(), "0".into());
+        }
+        if self.quad_variant_wait {
+            env.insert("VICTORY_QUAD_VARIANT_WAIT".into(), "1".into());
+        }
+        if self.quad_prewarm {
+            env.insert("VICTORY_QUAD_PREWARM".into(), "1".into());
+        }
+        if !self.preload_threads.trim().is_empty() {
+            env.insert(
+                "VICTORY_PRELOAD_THREADS".into(),
+                self.preload_threads.trim().to_owned(),
+            );
+        }
+        if let Some(v) = self.pipeline_hold_priority.env_value() {
+            env.insert("VICTORY_PIPELINE_HOLD_PRIORITY".into(), v.into());
+        }
+        if let Some(v) = self.warm_manifest.env_value() {
+            env.insert("VICTORY_WARM_MANIFEST".into(), v.into());
+        }
+
         // Toggleable Package F switches
         env.insert(
             "VICTORY_WC_NO_BACK".into(),
@@ -1570,6 +1818,26 @@ mod tests {
             windows_tiled: true,
             lazy_twins: true,
             profile_log: false,
+            stacks_at_kill: true,
+            title_watchdog_off: true,
+            agility_system: true,
+            byte_views: false,
+            aftermath_dir: r"D:\dumps\aftermath".into(),
+            aftermath_path: r"C:\sdk\aftermath".into(),
+            leave_out: "0123456789abcdef,fedcba9876543210".into(),
+            cvv: true,
+            residency_tiers: false,
+            host_ram_floor_mb: 1024,
+            kept_mips: "256".into(),
+            texture_detail: 2,
+            audio_lock: true,
+            fg_pace_made: false,
+            keep_drawn_pipelines: false,
+            quad_variant_wait: true,
+            quad_prewarm: true,
+            preload_threads: "high".into(),
+            pipeline_hold_priority: PipelineHoldPriority::Normal,
+            warm_manifest: WarmManifestMode::Verify,
             extra_env: "FOO=bar; RUST_LOG=debug".into(),
         };
         assert_eq!(cfg.wave4_enabled_count(), 10);
@@ -1625,6 +1893,27 @@ extra_env = ""
         assert!(decoded.lds_lockstep);
         assert!(decoded.mesh_one_dim);
         assert_eq!(decoded.wave4_enabled_count(), 0);
+        // LARP Sprint 1-3 fields absent from the legacy TOML take runtime defaults.
+        assert!(!decoded.stacks_at_kill);
+        assert!(!decoded.title_watchdog_off);
+        assert!(!decoded.agility_system);
+        assert!(decoded.byte_views);
+        assert!(decoded.aftermath_dir.is_empty());
+        assert!(decoded.aftermath_path.is_empty());
+        assert!(decoded.leave_out.is_empty());
+        assert!(!decoded.cvv);
+        assert!(decoded.residency_tiers);
+        assert_eq!(decoded.host_ram_floor_mb, DEFAULT_HOST_RAM_FLOOR_MB);
+        assert!(decoded.kept_mips.is_empty());
+        assert_eq!(decoded.texture_detail, 0);
+        assert!(!decoded.audio_lock);
+        assert!(decoded.fg_pace_made);
+        assert!(decoded.keep_drawn_pipelines);
+        assert!(!decoded.quad_variant_wait);
+        assert!(!decoded.quad_prewarm);
+        assert!(decoded.preload_threads.is_empty());
+        assert_eq!(decoded.pipeline_hold_priority, PipelineHoldPriority::Below);
+        assert_eq!(decoded.warm_manifest, WarmManifestMode::On);
     }
 
     #[test]
@@ -1650,6 +1939,31 @@ extra_env = ""
             "VICTORY_LAZY_TWINS",
         ] {
             assert!(!def_env.contains_key(k), "{k} must stay off by default");
+        }
+        // LARP Sprint 1-3 switches: defaults mirror the runtime, so nothing is emitted.
+        for k in [
+            "VICTORY_STACKS_AT_KILL",
+            "VICTORY_TITLE_WATCHDOG",
+            "VICTORY_AGILITY",
+            "VICTORY_BYTE_VIEWS",
+            "VICTORY_AFTERMATH",
+            "VICTORY_AFTERMATH_PATH",
+            "VICTORY_LEAVE_OUT",
+            "VICTORY_CVV",
+            "VICTORY_RESIDENCY_TIERS",
+            "VICTORY_HOST_RAM_FLOOR_MB",
+            "VICTORY_KEPT_MIPS_MB",
+            "VICTORY_TEXTURE_DETAIL",
+            "VICTORY_AUDIO_LOCK",
+            "VICTORY_FG_PACE_MADE",
+            "VICTORY_KEEP_DRAWN_PIPELINES",
+            "VICTORY_QUAD_VARIANT_WAIT",
+            "VICTORY_QUAD_PREWARM",
+            "VICTORY_PRELOAD_THREADS",
+            "VICTORY_PIPELINE_HOLD_PRIORITY",
+            "VICTORY_WARM_MANIFEST",
+        ] {
+            assert!(!def_env.contains_key(k), "{k} must stay unset by default");
         }
 
         // Flipping every Wave 1-5A GUI toggle emits the exact runtime switches.
@@ -1700,6 +2014,127 @@ extra_env = ""
         ] {
             assert_eq!(env.get(k).map(String::as_str), Some("1"), "{k} must be enabled");
         }
+    }
+
+    #[test]
+    fn larp_sprint4_gui_switches_emit_expected_env() {
+        // Flipping every LARP GUI control emits the exact runtime switches.
+        let custom = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            stacks_at_kill: true,
+            title_watchdog_off: true,
+            agility_system: true,
+            byte_views: false,
+            aftermath_dir: r"D:\dumps\aftermath".into(),
+            aftermath_path: r"C:\sdk\aftermath".into(),
+            leave_out: "0123456789abcdef, fedcba9876543210".into(),
+            cvv: true,
+            residency_tiers: false,
+            host_ram_floor_mb: 0,
+            kept_mips: "off".into(),
+            texture_detail: 2,
+            audio_lock: true,
+            fg_pace_made: false,
+            keep_drawn_pipelines: false,
+            quad_variant_wait: true,
+            quad_prewarm: true,
+            preload_threads: "high".into(),
+            pipeline_hold_priority: PipelineHoldPriority::Normal,
+            warm_manifest: WarmManifestMode::Off,
+            ..LauncherConfig::default()
+        };
+        let env = custom.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(env.get("VICTORY_STACKS_AT_KILL").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_TITLE_WATCHDOG").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_AGILITY").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_BYTE_VIEWS").map(String::as_str), Some("0"));
+        assert_eq!(
+            env.get("VICTORY_AFTERMATH").map(String::as_str),
+            Some(r"D:\dumps\aftermath")
+        );
+        assert_eq!(
+            env.get("VICTORY_AFTERMATH_PATH").map(String::as_str),
+            Some(r"C:\sdk\aftermath")
+        );
+        assert_eq!(
+            env.get("VICTORY_LEAVE_OUT").map(String::as_str),
+            Some("0123456789abcdef, fedcba9876543210")
+        );
+        assert_eq!(env.get("VICTORY_CVV").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_RESIDENCY_TIERS").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_HOST_RAM_FLOOR_MB").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_KEPT_MIPS_MB").map(String::as_str), Some("off"));
+        assert_eq!(env.get("VICTORY_TEXTURE_DETAIL").map(String::as_str), Some("2"));
+        assert_eq!(env.get("VICTORY_AUDIO_LOCK").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_FG_PACE_MADE").map(String::as_str), Some("0"));
+        assert_eq!(
+            env.get("VICTORY_KEEP_DRAWN_PIPELINES").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(env.get("VICTORY_QUAD_VARIANT_WAIT").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_QUAD_PREWARM").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_PRELOAD_THREADS").map(String::as_str), Some("high"));
+        assert_eq!(
+            env.get("VICTORY_PIPELINE_HOLD_PRIORITY").map(String::as_str),
+            Some("normal")
+        );
+        assert_eq!(env.get("VICTORY_WARM_MANIFEST").map(String::as_str), Some("0"));
+
+        // Numeric variants: RAM floor override, kept-mip ceiling, detail level 1,
+        // explicit worker count, and manifest verify mode.
+        let numeric = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            host_ram_floor_mb: 1024,
+            kept_mips: "256".into(),
+            texture_detail: 1,
+            preload_threads: "8".into(),
+            warm_manifest: WarmManifestMode::Verify,
+            ..LauncherConfig::default()
+        };
+        let num_env = numeric.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(
+            num_env.get("VICTORY_HOST_RAM_FLOOR_MB").map(String::as_str),
+            Some("1024")
+        );
+        assert_eq!(num_env.get("VICTORY_KEPT_MIPS_MB").map(String::as_str), Some("256"));
+        assert_eq!(num_env.get("VICTORY_TEXTURE_DETAIL").map(String::as_str), Some("1"));
+        assert_eq!(num_env.get("VICTORY_PRELOAD_THREADS").map(String::as_str), Some("8"));
+        assert_eq!(
+            num_env.get("VICTORY_WARM_MANIFEST").map(String::as_str),
+            Some("verify")
+        );
+        assert!(!num_env.contains_key("VICTORY_PIPELINE_HOLD_PRIORITY"));
+
+        // `kept_mips=0` disables the cache; whitespace-only fields stay unset.
+        let zero = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            kept_mips: "0".into(),
+            aftermath_dir: "   ".into(),
+            leave_out: "  ".into(),
+            preload_threads: " ".into(),
+            ..LauncherConfig::default()
+        };
+        let zero_env = zero.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(zero_env.get("VICTORY_KEPT_MIPS_MB").map(String::as_str), Some("0"));
+        assert!(!zero_env.contains_key("VICTORY_AFTERMATH"));
+        assert!(!zero_env.contains_key("VICTORY_LEAVE_OUT"));
+        assert!(!zero_env.contains_key("VICTORY_PRELOAD_THREADS"));
+
+        // User `extra_env` still overrides every LARP switch.
+        let overridden = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            cvv: true,
+            warm_manifest: WarmManifestMode::Off,
+            extra_env: "VICTORY_CVV=0; VICTORY_WARM_MANIFEST=verify; VICTORY_KEPT_MIPS_MB=512".into(),
+            ..LauncherConfig::default()
+        };
+        let ov_env = overridden.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(ov_env.get("VICTORY_CVV").map(String::as_str), Some("0"));
+        assert_eq!(
+            ov_env.get("VICTORY_WARM_MANIFEST").map(String::as_str),
+            Some("verify")
+        );
+        assert_eq!(ov_env.get("VICTORY_KEPT_MIPS_MB").map(String::as_str), Some("512"));
     }
 
     #[test]
