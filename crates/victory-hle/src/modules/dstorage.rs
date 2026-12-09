@@ -2847,6 +2847,8 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+#[cfg(test)] #[path = "dstorage/submit_bench.rs"] mod submit_bench;
+
 #[cfg(test)]
 mod tests {
     use std::os::windows::ffi::OsStrExt;
