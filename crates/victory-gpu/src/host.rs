@@ -13204,6 +13204,19 @@ fn submit_split_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_SPLIT").is_none_or(|v| v != "0"))
 }
 
+/// Whether tearing is forced off (`VICTORY_NO_TEARING=1|on|true`), even where
+/// the OS supports `DXGI_PRESENT_ALLOW_TEARING`. Off by default: the current
+/// auto-enable is unchanged. For focused borderless/direct-flip tear bands or
+/// VRR conflicts; does not change the frame-rate cap. Leave unset when relying
+/// on VRR (tearing off can add judder/latency at fps != refresh).
+fn no_tearing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_NO_TEARING")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+    })
+}
+
 /// Whether empty title lists are left out of their submission (A8,
 /// `VICTORY_SKIP_UNTOUCHED_LISTS=1`). Off by default: enabling needs an A/B on
 /// the rig (`victory-submit` timings and a visual check that no real work was
@@ -15677,6 +15690,11 @@ impl Host {
             crate::compose::fit_span(source_size, output)
         });
         let letterbox = target_size.is_some();
+        let has_overlay = planes.is_some();
+        // Exposure alone (no interface plane, no bars) still needs the composer
+        // draw-pass to brighten the scene; the back buffer keeps the title's
+        // own swap format (not forced to RGBA8, which would drop 10-bit/HDR).
+        let exposure_only = crate::compose::exposure_active() && !has_overlay && !letterbox;
         let composite = if let Some(planes) = planes {
             Some(planes)
         } else if letterbox {
@@ -15688,10 +15706,19 @@ impl Host {
                 return bars_failed();
             };
             Some((texture, D3D12_RESOURCE_STATES(state as i32), view, view))
+        } else if exposure_only {
+            let Some(view) = crate::compose::view(&desc) else {
+                tracing::warn!(
+                    format = desc.Format.0,
+                    "cannot apply exposure to this display format"
+                );
+                return None;
+            };
+            Some((texture, D3D12_RESOURCE_STATES(state as i32), view, view))
         } else {
             None
         };
-        let format = if composite.is_some() {
+        let format = if composite.is_some() && !exposure_only {
             DXGI_FORMAT_R8G8B8A8_UNORM
         } else {
             let Some(format) = swap_format(desc.Format) else {
@@ -16082,7 +16109,8 @@ impl Host {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let fg_proxy = crate::streamline::swap_chain_factory(&factory);
             let fsr_asked = fg_proxy.is_none() && crate::streamline::fsr::asked_from_env();
-            let allow_tearing = !fsr_asked
+            let allow_tearing = !no_tearing()
+                && !fsr_asked
                 && fg_proxy.is_none()
                 && factory.cast::<IDXGIFactory5>().ok().is_some_and(|f5| {
                     let mut allow = 0u32;

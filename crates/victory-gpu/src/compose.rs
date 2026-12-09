@@ -16,7 +16,9 @@ Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
 // `single`: one plane (the picture fitted into bars): no interface over it.
-cbuffer Fit : register(b0) { float2 span; uint fitted; uint single; };
+// `exposure_mul`: 2^EV brightness on the scene in linear light (1.0 = off);
+// the interface plane is never multiplied, so the HUD keeps its brightness.
+cbuffer Fit : register(b0) { float2 span; uint fitted; uint single; float exposure_mul; };
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 V vs(uint id : SV_VertexID) {
     V v;
@@ -32,12 +34,45 @@ float4 ps(V v) : SV_Target {
         uv = (uv - offset) / span;
     }
     float4 s = scene.SampleLevel(smooth_, uv, 0);
+    // Brightness in linear light (not gamma-space, which would shift the
+    // midtones): decode, multiply, re-encode. +EV clips highlights, -EV goes
+    // to black, as on the console's own exposure control.
+    if (exposure_mul != 1.0) {
+        s.rgb = pow(max(s.rgb, 0.0), 2.2) * exposure_mul;
+        s.rgb = pow(saturate(s.rgb), 1.0 / 2.2);
+    }
     // (Blended over itself the picture came out rgb * (2 - alpha): up to
     // twice as bright where the title leaves its alpha below one.)
     float4 o = single != 0 ? float4(0, 0, 0, 0) : over.SampleLevel(smooth_, uv, 0);
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
 }
 "#;
+
+/// User brightness of the final picture, in EV (`VICTORY_EXPOSURE=<-2..2>`),
+/// read once at startup. 0 (the default) leaves the picture as the title made
+/// it. Applied to the scene plane in linear light by the composer; the
+/// interface plane keeps its own brightness. Not the FSR `pre_exposure` input.
+pub(crate) fn exposure_ev() -> f32 {
+    static EV: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *EV.get_or_init(|| parse_exposure(std::env::var("VICTORY_EXPOSURE").ok().as_deref()))
+}
+
+/// Parse and clamp the exposure setting: `-2..+2` EV, malformed/unset → 0.
+fn parse_exposure(raw: Option<&str>) -> f32 {
+    raw.and_then(|v| v.trim().parse::<f32>().ok())
+        .map(|ev| ev.clamp(-2.0, 2.0))
+        .unwrap_or(0.0)
+}
+
+/// Whether the exposure post-pass changes the picture (|EV| above a hair).
+pub(crate) fn exposure_active() -> bool {
+    exposure_ev().abs() > 1e-4
+}
+
+/// The linear-light multiplier the composer applies to the scene: 2^EV.
+fn exposure_mul() -> f32 {
+    exposure_ev().exp2()
+}
 
 pub(crate) fn fit_span(source: (u32, u32), output: (u32, u32)) -> [f32; 2] {
     let (source_width, source_height) = (source.0 as f32, source.1 as f32);
@@ -97,7 +132,7 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
         D3D12_ROOT_PARAMETER1 {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
             Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 4 },
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 5 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
@@ -259,6 +294,7 @@ impl Composer {
                 span[1].to_bits(),
                 u32::from(span != [1.0, 1.0]),
                 u32::from(single),
+                exposure_mul().to_bits(),
             ];
             list.SetGraphicsRoot32BitConstants(1, fit.len() as u32, fit.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(
@@ -299,6 +335,28 @@ pub(crate) fn view(d: &D3D12_RESOURCE_DESC) -> Option<DXGI_FORMAT> {
         90 => Some(DXGI_FORMAT_B8G8R8A8_UNORM),
         10 | 11 | 13 | 24 | 26 | 28 | 29 | 31 | 67 | 87 | 91 => Some(d.Format),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod exposure_tests {
+    use super::*;
+
+    #[test]
+    fn exposure_parses_clamps_and_defaults_to_off() {
+        assert_eq!(parse_exposure(None), 0.0);
+        assert_eq!(parse_exposure(Some("")), 0.0);
+        assert_eq!(parse_exposure(Some("not-a-number")), 0.0);
+        assert_eq!(parse_exposure(Some(" 0.5 ")), 0.5);
+        assert_eq!(parse_exposure(Some("-1.25")), -1.25);
+        assert_eq!(parse_exposure(Some("5")), 2.0);
+        assert_eq!(parse_exposure(Some("-9")), -2.0);
+    }
+
+    #[test]
+    fn zero_exposure_is_the_identity_multiplier() {
+        assert_eq!(parse_exposure(Some("0")).exp2(), 1.0);
+        assert!(!exposure_active() || exposure_ev().abs() > 1e-4);
     }
 }
 

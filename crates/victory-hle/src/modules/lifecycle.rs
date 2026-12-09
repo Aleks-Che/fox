@@ -326,6 +326,7 @@ fn hook(hwnd: HWND) {
         return;
     }
     keep_awake();
+    crate::modules::theme::apply(hwnd);
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
     unsafe {
@@ -533,6 +534,8 @@ extern "system" fn window_proc(
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
             return 1;
         }
+        // The system dark/light theme changed: re-apply the title bar theme.
+        wm::WM_SETTINGCHANGE => crate::modules::theme::apply_for_setting(hwnd, lparam),
         _ => {}
     }
     // A user close (close button, Alt+F4, window or taskbar menu); a

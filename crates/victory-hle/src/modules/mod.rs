@@ -34,6 +34,8 @@ pub mod rpcrt4;
 pub mod speech;
 pub mod storage;
 #[cfg(windows)]
+pub mod theme;
+#[cfg(windows)]
 pub mod waits;
 pub mod xasync;
 pub mod xboxbvh;
