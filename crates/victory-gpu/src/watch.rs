@@ -1336,6 +1336,8 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    #[cfg(feature = "tracy")]
+    let _zone = victory_tracy::zone!("write watch: ask ahead");
     if once_kept() {
         return;
     }
@@ -1742,6 +1744,8 @@ fn guard_view_batch(
 /// `view_ranges` in a single overlapped `spread_each` + journal commit pass,
 /// letting the resulting asking stand until [`ask_once_end`].
 pub(crate) fn ask_once_all(ranges: &[(usize, usize)], view_ranges: &[(usize, usize)]) {
+    #[cfg(feature = "tracy")]
+    let _zone = victory_tracy::zone!("write watch: one asking");
     if !once() {
         return;
     }

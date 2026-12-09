@@ -22,6 +22,7 @@ victory-shader = { path = "crates/victory-shader" }
 victory-formats = { path = "crates/victory-formats" }
 victory-pipeline = { path = "crates/victory-pipeline" }
 victory-game = { path = "crates/victory-game" }
+victory-tracy = { path = "crates/victory-tracy" }
 
 # External crates
 anyhow = "1.0.104"
@@ -98,4 +99,10 @@ codegen-units = 1
 # feature (`cargo build --profile diag -p victory --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
+inherits = "release"
+
+# The profiling build: release code generation plus the `tracy` feature
+# (`cargo build --profile tracy -p victory --features tracy`), in its own
+# folder beside release and diag.
+[profile.tracy]
 inherits = "release"

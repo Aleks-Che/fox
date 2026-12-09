@@ -879,6 +879,8 @@ fn wait(p: &Pending, frame: u64) {
 }
 
 fn wait_with(p: &Pending, frame: u64, kind: WaitKind) {
+    #[cfg(feature = "tracy")]
+    let _zone = victory_tracy::zone!("pipeline: wait in the frame's budget");
     let (slot, budget, screen) = match kind {
         WaitKind::Draw => (0, wait_budget(), false),
         WaitKind::Screen => (1, screen_budget(), true),

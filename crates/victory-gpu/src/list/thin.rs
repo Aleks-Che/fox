@@ -477,6 +477,8 @@ impl Recording {
     }
 
     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
+        #[cfg(feature = "tracy")]
+        let _zone = victory_tracy::zone!("thin list: replay");
         let prof = profiling();
         if prof {
             let _ = crate::draw::thin_prof_take();

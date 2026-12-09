@@ -15,6 +15,9 @@ victory-hle.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
 victory-formats.workspace = true
 victory-game.workspace = true
+# Direct only so the `tracy` feature below can reach it (the run path goes
+# through victory-hle).
+victory-gpu.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
@@ -37,6 +40,10 @@ diagnostics = [
     "victory-loader/diagnostics",
     "victory-shader/diagnostics",
 ]
+# A Tracy profiler client (`victory-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# plain build, where every zone compiles to nothing.
+tracy = ["victory-gpu/tracy"]
 
 [lints]
 workspace = true

@@ -17,6 +17,7 @@ victory-formats.workspace = true
 victory-pipeline.workspace = true
 victory-shader.workspace = true
 mimalloc.workspace = true
+victory-tracy = { workspace = true, optional = true }
 
 [build-dependencies]
 blake3.workspace = true
@@ -30,6 +31,10 @@ tempfile.workspace = true
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
+# A Tracy profiler client (`victory-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# plain build, where every zone compiles to nothing.
+tracy = ["dep:victory-tracy", "victory-tracy/tracy"]
 
 [lints]
 workspace = true
