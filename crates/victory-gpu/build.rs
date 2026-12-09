@@ -71,20 +71,69 @@ mod shader_sources {
     include!("src/shader_sources.rs");
 }
 
+/// How many forms compile at once: `VICTORY_DXC_JOBS` (clamped to 1..16), or at
+/// most four workers by default. D3DCompile is lighter than dxc, but the cap
+/// keeps the compilers' memory peak modest on a many-core host too.
+fn parallel_jobs(value: Option<&str>, cores: usize) -> usize {
+    if let Some(n) = value.and_then(|v| v.trim().parse::<usize>().ok()) {
+        return n.clamp(1, 16);
+    }
+    cores.clamp(1, 4)
+}
+
+/// The order workers take the forms in: largest source first, so the longest
+/// compilations never start last and run alone. Ties keep the forms' own order
+/// (a stable sort), so the pool's work is deterministic.
+fn largest_first(sizes: &[usize]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(sizes[i]));
+    order
+}
+
 /// Writes `$OUT_DIR/precompiled.rs`: every form of [`shader_sources::forms`] with its key and bytes.
 /// Empty where this host cannot compile them (not Windows); the run then compiles them itself.
 fn precompile(here: &Path) {
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
     println!("cargo:rerun-if-changed={}", here.join("src/shader_sources.rs").display());
+    println!("cargo:rerun-if-env-changed=VICTORY_DXC_JOBS");
     let windows_target = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
     let mut table = String::from("pub(crate) static PRECOMPILED: &[([u8; 32], &[u8])] = &[\n");
     if windows_target && cfg!(windows) {
-        for (i, (source, entry, target)) in shader_sources::forms().into_iter().enumerate() {
-            let bytes = compile(&source, entry, target)
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        let forms = shader_sources::forms();
+        let sizes: Vec<usize> = forms.iter().map(|(source, ..)| source.len()).collect();
+        let order = largest_first(&sizes);
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let workers =
+            parallel_jobs(std::env::var("VICTORY_DXC_JOBS").ok().as_deref(), cores).min(order.len());
+        let next = AtomicUsize::new(0);
+        let done = Mutex::new(Vec::new());
+        // D3DCompile (FXC) is thread-safe, and `compile` shares nothing between
+        // calls: every worker owns its names and blobs.
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let slot = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&i) = order.get(slot) else { break };
+                    let (source, entry, target) = &forms[i];
+                    let bytes = compile(source, entry, target);
+                    done.lock().unwrap().push((i, bytes));
+                });
+            }
+        });
+        // By the form's index, not the order the workers finished in: the file
+        // is byte-for-byte what a serial pass writes, and the first failure
+        // reported is the same one a serial pass would hit.
+        let mut done = done.into_inner().unwrap();
+        done.sort_by_key(|(i, _)| *i);
+        for (i, bytes) in done {
+            let (source, entry, target) = &forms[i];
+            let bytes = bytes
                 .unwrap_or_else(|e| panic!("our shader {entry} ({target}) does not compile: {e}"));
             let file = out.join(format!("form-{i}.bin"));
             std::fs::write(&file, &bytes).expect("write a compiled form");
-            let key = shader_sources::form_key(&source, entry, target);
+            let key = shader_sources::form_key(source, entry, target);
             table.push_str(&format!(
                 "    ({key:?}, include_bytes!({:?})),\n",
                 file.display().to_string()
@@ -136,4 +185,45 @@ fn compile(source: &str, entry: &str, target: &str) -> Result<Vec<u8>, String> {
 #[cfg(not(windows))]
 fn compile(_: &str, _: &str, _: &str) -> Result<Vec<u8>, String> {
     Err("not a Windows host".to_owned())
+}
+
+// Named apart from the `tests` of `lockfile.rs`, which this file includes.
+#[cfg(test)]
+mod pool_tests {
+    use super::{largest_first, parallel_jobs};
+
+    #[test]
+    fn jobs_come_from_the_env_clamped_and_trimmed() {
+        assert_eq!(parallel_jobs(Some("1"), 8), 1);
+        assert_eq!(parallel_jobs(Some("4"), 8), 4);
+        assert_eq!(parallel_jobs(Some("16"), 8), 16);
+        assert_eq!(parallel_jobs(Some(" 3 "), 8), 3);
+        assert_eq!(parallel_jobs(Some("0"), 8), 1);
+        assert_eq!(parallel_jobs(Some("99"), 8), 16);
+    }
+
+    #[test]
+    fn jobs_fall_back_to_at_most_four_cores() {
+        assert_eq!(parallel_jobs(None, 1), 1);
+        assert_eq!(parallel_jobs(None, 2), 2);
+        assert_eq!(parallel_jobs(None, 4), 4);
+        assert_eq!(parallel_jobs(None, 32), 4);
+        assert_eq!(parallel_jobs(None, 0), 1);
+        assert_eq!(parallel_jobs(Some(""), 8), 4);
+        assert_eq!(parallel_jobs(Some("junk"), 8), 4);
+        assert_eq!(parallel_jobs(Some("-1"), 8), 4);
+        assert_eq!(parallel_jobs(Some("4.0"), 8), 4);
+    }
+
+    #[test]
+    fn largest_first_starts_the_longest_and_keeps_ties_in_order() {
+        assert_eq!(largest_first(&[10, 900, 30, 900, 1]), vec![1, 3, 2, 0, 4]);
+        assert_eq!(largest_first(&[]), Vec::<usize>::new());
+        assert_eq!(largest_first(&[7]), vec![0]);
+        // Every index exactly once, whatever the sizes.
+        let sizes = [5, 1, 5, 2, 9, 0];
+        let mut order = largest_first(&sizes);
+        order.sort();
+        assert_eq!(order, (0..sizes.len()).collect::<Vec<_>>());
+    }
 }
