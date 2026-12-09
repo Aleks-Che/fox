@@ -113,7 +113,8 @@ fn free_bits() -> [u64; WORDS] {
 pub(crate) enum Kind {
     /// System memory the CPU maps write-back.
     Plain,
-    /// The card's memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`).
+    /// The card's memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`, or NVAPI
+    /// CPU-visible VRAM with `VICTORY_CVV=1`).
     Mapped,
 }
 
@@ -288,26 +289,47 @@ impl Tile {
 /// space, with its buffer placed over it and mapped; `None` if any of that
 /// fails.
 fn make_heap(device: &ID3D12Device, kind: Kind) -> Option<Heap> {
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: heap_bytes(),
-        Properties: kind.properties(),
-        Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+    let heap = if kind == Kind::Mapped && crate::host::mapped_card_is_cvv(device) {
+        // NVAPI CPU-visible VRAM (`VICTORY_CVV=1`): `CreateHeap` cannot make
+        // a `GPU_UPLOAD` heap on this system, `NvAPI_D3D12_CreateHeap2` can.
+        let heap = crate::nvapi::create_cpu_visible_heap(device, heap_bytes()).ok()?;
+        // The residency waits every new heap of ours gets.
+        crate::host::resident(device, &heap).ok()?;
+        crate::host::mapped(device).ok()?;
+        heap
+    } else {
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: heap_bytes(),
+            Properties: kind.properties(),
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation, then the residency waits every new heap
+        // of ours gets; the out pointer is ours.
+        let made = unsafe { device.CreateHeap(&raw const desc, &raw mut heap) }.and_then(|()| {
+            let h = heap.as_ref().ok_or_else(windows::core::Error::empty)?;
+            crate::host::resident(device, h)?;
+            crate::host::mapped(device)?;
+            Ok(())
+        });
+        if let Err(e) = made {
+            tracing::warn!(error = %e, kind = kind.name(), "no heap for tiles of windows");
+            return None;
+        }
+        heap?
     };
-    let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain heap creation, then the residency waits every new heap
-    // of ours gets; the out pointer is ours.
-    let made = unsafe { device.CreateHeap(&raw const desc, &raw mut heap) }.and_then(|()| {
-        let h = heap.as_ref().ok_or_else(windows::core::Error::empty)?;
-        crate::host::resident(device, h)?;
-        crate::host::mapped(device)?;
-        Ok(())
-    });
-    if let Err(e) = made {
-        tracing::warn!(error = %e, kind = kind.name(), "no heap for tiles of windows");
-        return None;
-    }
-    let heap = heap?;
+    // The heap's residency tier (`VICTORY_RESIDENCY_TIERS`): the PC's shared
+    // memory is staging (Low); card memory the CPU maps is above the streamed
+    // textures (Elevated). A no-op with the tiers off.
+    crate::residency_priority::set_heap(
+        device,
+        &heap,
+        match kind {
+            Kind::Plain => crate::residency_priority::Priority::Low,
+            Kind::Mapped => crate::residency_priority::Priority::Elevated,
+        },
+    );
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: heap_bytes(),

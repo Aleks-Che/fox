@@ -560,6 +560,25 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
+/// Whether the free physical RAM floor allows a new card-side shadow copy
+/// (`crate::residency::host_ram_ok`, `VICTORY_HOST_RAM_FLOOR_MB`, default
+/// 768 MiB; `0` turns the gate off). Said once when it first turns one down.
+/// Only optional card-side copies are gated: uploads and copies that return
+/// host memory never are.
+fn host_ram_room() -> bool {
+    let ok = crate::residency::host_ram_ok();
+    if !ok {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "no new card-side shadow copies: free physical RAM is under the floor \
+                 (VICTORY_HOST_RAM_FLOOR_MB, default 768 MiB; 0 turns the gate off)"
+            );
+        });
+    }
+    ok
+}
+
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
@@ -633,6 +652,9 @@ static CARD_OVER_LINE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// [`card_for`] in the card's own memory.
 fn card_room_for(size: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
     if !cards() {
+        return None;
+    }
+    if !host_ram_room() {
         return None;
     }
     let (least, most) = card_limits();
@@ -888,6 +910,9 @@ fn windows_own() -> bool {
 fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     let most = window_card_most();
     if most == 0 || !cards() {
+        return None;
+    }
+    if !host_ram_room() {
         return None;
     }
     let host = host()?;
@@ -8526,7 +8551,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
     let alive = by_address_alive();
-    let on_card = if !room {
+    let on_card = if !room || !host_ram_room() {
         None
     } else if alive {
         by_address_card(len, most, || host.uav_buffer(len))

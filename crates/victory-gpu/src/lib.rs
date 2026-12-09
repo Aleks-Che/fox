@@ -19,6 +19,8 @@
 mod ahead;
 #[cfg(windows)]
 mod ambient;
+#[cfg(windows)]
+mod byteviews;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
@@ -87,6 +89,8 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+#[cfg(windows)]
+mod residency_priority;
 mod rootsig;
 pub mod resource;
 pub mod root;
@@ -102,6 +106,8 @@ pub(crate) mod shader_sources;
 pub(crate) mod shaders;
 #[cfg(windows)]
 mod memory;
+#[cfg(windows)]
+mod nvapi;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]

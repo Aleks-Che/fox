@@ -5412,11 +5412,9 @@ impl HostHeap {
                     },
                 },
             };
-            // SAFETY: a slot of our heap and a live buffer covering the range.
-            unsafe {
-                host.device
-                    .CreateShaderResourceView(buffer, Some(&desc), self.at(index))
-            };
+            // A slot of our heap and a live buffer covering the range; by
+            // byte offset where the device has it (`crate::byteviews`).
+            crate::byteviews::srv(&host.device, buffer, &desc, 4, self.at(index));
             self.put(index);
         }
         // (Bound by its handle, not read by index.)
@@ -5738,8 +5736,8 @@ impl HostHeap {
                         },
                     },
                 };
-                // SAFETY: as above, and a slot of our heaps.
-                unsafe { host.device.CreateShaderResourceView(buffer, Some(&raw), twin) };
+                // A slot of our heaps; by byte offset where the device has it.
+                crate::byteviews::srv(&host.device, buffer, &raw, 4, twin);
             }
             self.twin_made(index, twin.is_some());
         }
@@ -5792,8 +5790,8 @@ impl HostHeap {
         unsafe {
             host.device.CreateConstantBufferView(Some(&cbv), self.at(index));
             self.put(index);
-            host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
         }
+        crate::byteviews::srv(&host.device, buffer, &raw, 4, twin);
         self.twin_made(index, true);
         self.keep(index, Some(buffer.clone()));
         true
@@ -6442,11 +6440,9 @@ fn raw_view_cached_gpu(
                         },
                     },
                 };
-                // SAFETY: thread-local CPU-only slot and live buffer covering the range.
-                unsafe {
-                    host.device
-                        .CreateShaderResourceView(buffer, Some(&desc), handle);
-                }
+                // Thread-local CPU-only slot and live buffer covering the
+                // range; by byte offset where the device has it.
+                crate::byteviews::srv(&host.device, buffer, &desc, 4, handle);
             }
             *cached = RawEntry {
                 res: Some(buffer.clone()),
@@ -6969,11 +6965,9 @@ fn buffer_srv(
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
     let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
-    };
+    // A live buffer and a slot of our heap; by byte offset where the device
+    // has it (`crate::byteviews`), else by element as before.
+    crate::byteviews::srv(&host.device, &shadow.buffer, &desc, element, at);
     let mut twin_same = false;
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
@@ -6995,11 +6989,9 @@ fn buffer_srv(
                     StructureByteStride: 0,
                     Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                 };
-                // SAFETY: a live buffer and a slot of our heap.
-                unsafe {
-                    host.device
-                        .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
-                };
+                // A live buffer and a slot of our heap; the twin is a raw
+                // view (4-byte elements), by byte offset where it can be.
+                crate::byteviews::srv(&host.device, &shadow.buffer, &desc, 4, twin);
                 let start = shadow.base_gpu() + t_first * 4;
                 if by > 0
                     && !(beside_for(twin, by, false)
@@ -7392,7 +7384,7 @@ fn constant_twinned(
             if bytes == 0 {
                 null_buffer_view(twin);
             } else {
-                host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
+                crate::byteviews::srv(&host.device, buffer, &raw, 4, twin);
             }
             crate::port_cbv::twinned();
         }

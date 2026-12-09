@@ -441,6 +441,42 @@ pub(crate) fn scaled_default(found: Option<u64>, small: u64, large: u64) -> u64 
     found.unwrap_or(if small_host_ram() { small } else { large })
 }
 
+/// The least free physical RAM, in MiB, for making new card-side shadow
+/// copies (`VICTORY_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
+/// Ported from Kelvaroq's 0091 host RAM floor: a run there died
+/// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
+/// 147 MB of RAM resident — commit charge is not the resource that ran
+/// out. Unlike [`limited_host_ram`] / [`small_host_ram`] (the machine's
+/// total RAM, decided once), this looks at what is free right now.
+pub(crate) fn host_ram_floor_mb() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| host_ram_floor_from(std::env::var("VICTORY_HOST_RAM_FLOOR_MB").ok().as_deref()))
+}
+
+/// `VICTORY_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to
+/// (default 768, junk reads as the default, clamped to 64 GiB).
+fn host_ram_floor_from(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(768)
+        .min(1 << 26)
+}
+
+/// Whether new card-side shadow copies may be made with `avail` bytes of
+/// free physical RAM: always when the floor is off or RAM could not be
+/// asked (an unanswerable host counts as room, as in Kelvaroq's gate).
+fn host_ram_ok_for(avail: Option<u64>, floor_mb: u64) -> bool {
+    floor_mb == 0 || avail.is_none_or(|a| (a >> 20) >= floor_mb)
+}
+
+/// Whether a new card-side shadow copy may be made now: [`host_ram_ok_for`]
+/// at the run's floor and the RAM available at this moment. Consulted only
+/// where a copy is *optional* (a card-side shadow copy, `crate::shadow`):
+/// paths that return host memory (uploads) are never gated on it.
+pub(crate) fn host_ram_ok() -> bool {
+    host_ram_ok_for(memory_status().map(|s| s.ullAvailPhys), host_ram_floor_mb())
+}
+
 /// `VICTORY_PRESSURE_RELATIVE=1` (off): host memory pressure by the PC's own
 /// sizes ([`next_pressure_relative`]) instead of the fixed 3/4 GB to enter and
 /// 5/6 GB to leave, which a 32 GB PC is under for all of play and a 16 GB
@@ -744,5 +780,32 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn the_ram_floor_is_a_megabyte_count_with_a_sane_default() {
+        assert_eq!(host_ram_floor_from(None), 768);
+        assert_eq!(host_ram_floor_from(Some("512")), 512);
+        assert_eq!(host_ram_floor_from(Some(" 0 ")), 0);
+        assert_eq!(host_ram_floor_from(Some("soon")), 768);
+        assert_eq!(host_ram_floor_from(Some("768")), 768);
+        // A huge count is clamped, not overflowed.
+        assert_eq!(host_ram_floor_from(Some("999999999999")), 1 << 26);
+        assert_eq!(host_ram_floor_from(Some(&u64::MAX.to_string())), 1 << 26);
+    }
+
+    #[test]
+    fn the_measured_death_state_is_not_room() {
+        // 147 MiB resident free with a 768 MiB floor: no new card-side copies.
+        assert!(!host_ram_ok_for(Some(147 << 20), 768));
+        assert!(host_ram_ok_for(Some(768 << 20), 768));
+        assert!(!host_ram_ok_for(Some((768 << 20) - (1 << 20)), 768));
+    }
+
+    #[test]
+    fn unknown_ram_and_a_zero_floor_count_as_room() {
+        assert!(host_ram_ok_for(None, 768));
+        assert!(host_ram_ok_for(Some(0), 0));
+        assert!(host_ram_ok_for(None, 0));
     }
 }
