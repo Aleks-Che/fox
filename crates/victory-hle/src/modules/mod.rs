@@ -12,6 +12,8 @@
 pub mod apu;
 pub mod audio;
 #[cfg(windows)]
+pub mod bink;
+#[cfg(windows)]
 pub mod cpus;
 pub mod d3d12x;
 pub mod display;

@@ -376,6 +376,10 @@ pub fn run(
     // The builder's two methods get wrappers when compacted sizes are
     // answered; every other import binds as before.
     let with_dlls = BuilderWatch(&with_dlls);
+    // Optionally skip the title's Bink movies (`VICTORY_SKIP_BINK`/`SKIP_INTRO`):
+    // the player-loop exports of the title's Bink DLL bind to wrappers that put
+    // a skipped movie on its last frame; every other import binds as before.
+    let with_dlls = victory_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -771,6 +775,8 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                // Late-loaded Bink DLLs are skipped too (`VICTORY_SKIP_BINK`).
+                let resolver = victory_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",
