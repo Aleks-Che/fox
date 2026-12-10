@@ -83,7 +83,9 @@
 ### Волна A
 | Трек | Файлы | Статус |
 |---|---|---|
-| T-INFRA | victory-loader callhook/detour, victory-game KNOWN_BUILDS, apps/victory/run.rs (окно хуков) | субагенты упали в квоту; pending solo |
+| T-INFRA | victory-loader callhook.rs + tls::near pub, victory-game KNOWN_BUILDS | ✅ `e40ed43` (solo): callhook 3 теста, loader 81, game✅ |
+| T-INPUT2 mouse camera | mousehook.rs + gameinput адаптеры + lifecycle/run.rs | ✅ `d22dc37` (solo): hle 244, victory 53+2; дефолт stick opt-in, live-проверка на риге |
+| T-INPUT2 остальное | keyboard driving/vehicle/firstperson/DualSense triggers/LMB/ADS | pending solo (хуки, callhook готов) |
 | T-VISUAL1 | victory-gpu compose.rs/host.rs (no-tearing, exposure), victory-hle theme.rs/lifecycle (dark-title) | ✅ `c8bee9d` (solo): clippy 0, hle 241, gpu 672/1 предсущ. |
 | T-UX1 ч.1 | apps/victory advisor.rs/main.rs/nvprofile.rs (advisor XMP/EXPO+heap, NO_MODS) | ✅ `31dd7ca` (solo): victory 53+2 |
 | T-BINK | victory-hle bink.rs + run.rs SkipMovies (skip-intro/bink) | ✅ `b916e53` (solo): hle 243, victory 53+2 |
