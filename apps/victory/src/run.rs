@@ -416,6 +416,8 @@ pub fn run(
         unsafe { victory_hle::mousehook::install(image.base()) };
         // SAFETY: as above; opt-in (`VICTORY_FIRST_PERSON=1`, F7 toggles).
         unsafe { victory_hle::firstperson::install(image.base()) };
+        // The launcher's live settings (`live.toml` beside us, `VICTORY_LIVE=0` off).
+        victory_hle::live::start();
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given

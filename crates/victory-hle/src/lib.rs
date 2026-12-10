@@ -16,6 +16,8 @@ mod image_watch;
 #[cfg(windows)]
 pub mod firstperson;
 #[cfg(windows)]
+pub mod live;
+#[cfg(windows)]
 pub mod mousehook;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;

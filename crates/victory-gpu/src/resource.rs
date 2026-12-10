@@ -1590,10 +1590,10 @@ static TEXTURE_DETAIL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 const MOST_TEXTURE_DROP: u32 = 2;
 
 /// Sets the player's texture detail (`levels` below the title's choice, held
-/// to 0..=2). Live: the next view asked for reads it.
+/// to 0..=2). Live: the next view asked for reads it. Called by the launcher's
+/// live channel (`victory_hle::live`) while the title runs.
 #[cfg(windows)]
-#[allow(dead_code)] // the launcher's slider (track T-H) calls this
-pub(crate) fn ask_texture_detail(levels: u32) {
+pub fn ask_texture_detail(levels: u32) {
     use std::sync::atomic::Ordering::Relaxed;
     let levels = levels.min(MOST_TEXTURE_DROP);
     if TEXTURE_DETAIL.swap(levels, Relaxed) != levels {
