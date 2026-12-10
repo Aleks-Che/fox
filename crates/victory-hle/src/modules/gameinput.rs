@@ -466,6 +466,41 @@ pub(crate) fn mouse_look_active() -> bool {
     opted_in && controls().mouse
 }
 
+/// Mouse-and-keyboard look is active (the direct camera's opt-in surface):
+/// the same capture opt-in as the emulated right-stick look.
+#[cfg(windows)]
+pub(crate) fn mnk_enabled() -> bool {
+    mouse_look_active()
+}
+
+/// Whether the mouse is captured for look now. When it is not, the direct
+/// camera drops motion gathered meanwhile so the view does not jump.
+#[cfg(windows)]
+pub(crate) fn mouse_captured() -> bool {
+    mouse_look_active()
+}
+
+/// Alt held forces the emulated right stick even while the direct camera is
+/// live (a temporary fallback the player can hold).
+#[cfg(windows)]
+pub(crate) fn right_stick_mouse_active() -> bool {
+    // SAFETY: a plain key query.
+    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x12) < 0 }
+}
+
+/// The player's look sensitivity multiplier for the direct camera (the
+/// controls file's `sensitivity`, 1.0 by default).
+#[cfg(windows)]
+pub(crate) fn camera_look_sensitivity() -> f32 {
+    controls().sensitivity
+}
+
+/// Whether the player inverted the look Y axis (controls file `invert_y`).
+#[cfg(windows)]
+pub(crate) fn look_invert_y() -> bool {
+    controls().invert_y
+}
+
 /// The mouse as the stand-in pad sees it: buttons held, and the right
 /// stick it moves.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1681,6 +1716,10 @@ mod host {
 
         fn mouse(&mut self, c: &Controls) -> Mouse {
             use std::sync::atomic::Ordering::Relaxed;
+            // Refresh the direct camera's radial-wheel hint off the camera thread.
+            if crate::mousehook::active() {
+                crate::mousehook::refresh_radial_wheel_cache();
+            }
             let (dx, dy) = (
                 MOUSE_MOVED[0].swap(0, Relaxed),
                 MOUSE_MOVED[1].swap(0, Relaxed),
@@ -1712,7 +1751,13 @@ mod host {
             let a = (dt / 0.025).min(1.0);
             self.mouse.0 += (dx as f32 / dt - self.mouse.0) * a;
             self.mouse.1 += (dy as f32 / dt - self.mouse.1) * a;
-            let (x, y) = mouse_stick(self.mouse.0, self.mouse.1, c);
+            // The direct 1:1 camera hook owns the look while it is live; the
+            // emulated stick contributes nothing then (no double application).
+            let (x, y) = if crate::mousehook::camera_live() {
+                (0.0, 0.0)
+            } else {
+                mouse_stick(self.mouse.0, self.mouse.1, c)
+            };
             Mouse { buttons, x, y }
         }
 

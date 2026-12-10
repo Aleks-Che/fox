@@ -407,6 +407,14 @@ pub fn run(
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
     }
+    // Direct 1:1 mouse camera (`VICTORY_MOUSE_CAMERA=direct`, opt-in): the look
+    // hook is placed only when the build's prologue matches, before any title
+    // thread runs; otherwise the mouse stays on the emulated right stick.
+    #[cfg(windows)]
+    if execute {
+        // SAFETY: the image stays mapped and no title thread runs yet.
+        unsafe { victory_hle::mousehook::install(image.base()) };
+    }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS

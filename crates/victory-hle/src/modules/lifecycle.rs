@@ -471,6 +471,8 @@ fn raw_mouse(lparam: LPARAM) {
                 input.data.mouse.lLastX,
                 input.data.mouse.lLastY,
             );
+            // The direct 1:1 camera hook accumulates the same raw counts.
+            crate::mousehook::add_motion(input.data.mouse.lLastX, input.data.mouse.lLastY);
         }
     }
 }
