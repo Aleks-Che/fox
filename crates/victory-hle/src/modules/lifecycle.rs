@@ -536,6 +536,11 @@ extern "system" fn window_proc(
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
             return 1;
         }
+        // The wheel steps the weapon / radio D-pad while mouse look is active.
+        wm::WM_MOUSEWHEEL if crate::modules::gameinput::mouse_look_active() => {
+            let delta = ((wparam >> 16) as u16) as i16;
+            crate::modules::gameinput::mouse_wheel(i32::from(delta));
+        }
         // The system dark/light theme changed: re-apply the title bar theme.
         wm::WM_SETTINGCHANGE => crate::modules::theme::apply_for_setting(hwnd, lparam),
         _ => {}

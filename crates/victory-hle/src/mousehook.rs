@@ -161,7 +161,10 @@ pub fn clear_motion() {
 /// title asked for the camera lately, and no weapon / radio wheel is open.
 /// Otherwise the mouse goes to the right stick.
 pub fn camera_live() -> bool {
-    if BASE.load(Ordering::Relaxed) == 0 || gameinput::right_stick_mouse_active() {
+    if BASE.load(Ordering::Relaxed) == 0
+        || gameinput::right_stick_mouse_active()
+        || gameinput::stick_drag_active()
+    {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
@@ -210,7 +213,10 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
         return;
     }
-    if cached_radial_wheel_active() || gameinput::right_stick_mouse_active() {
+    if cached_radial_wheel_active()
+        || gameinput::right_stick_mouse_active()
+        || gameinput::stick_drag_active()
+    {
         clear_motion();
         return;
     }

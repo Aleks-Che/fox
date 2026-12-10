@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -25,6 +25,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 mod hid;
+mod taps;
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -356,6 +357,27 @@ pub(crate) struct Controls {
     /// Mouse counts a second, at sensitivity 1, that push the stick all the
     /// way (`full_at <n>`, 200 to 20000; 1200 by default).
     full_at: f32,
+    /// The wheel steps the weapon / radio D-pad (`wheel 0|1`, on by default
+    /// while a controls file is active; `wheel 0` restores no wheel action).
+    wheel: bool,
+    /// Flip the wheel's direction (`wheel_invert 0|1`).
+    wheel_invert: bool,
+    /// Hold to walk slowly: the left stick is shortened to `walk_scale`
+    /// (`walk <vk> [<vk>]`, unbound unless set here or by `VICTORY_WALK_KEY`).
+    walk: [u8; 2],
+    /// The left stick's length while the walk key is held (`walk_scale <x>`,
+    /// 0.05 to 1; 0.4 by default, or `VICTORY_WALK_SCALE`).
+    walk_scale: f32,
+    /// Hold to place the left stick with the mouse for a minigame (hacking,
+    /// fishing, carjacking); it stays where the mouse leaves it
+    /// (`left_stick_drag <vk> [<vk>]`, unbound by default).
+    left_drag: [u8; 2],
+    /// As [`Controls::left_drag`], for the right stick (`right_stick_drag`).
+    right_drag: [u8; 2],
+    /// Mouse counts from the center to a full stick while dragging
+    /// (`stick_drag_range <n>`, 50 to 5000; 400 by default, about half an inch
+    /// at 800 DPI, or `VICTORY_STICK_DRAG_RANGE`).
+    drag_range: f32,
 }
 
 impl Default for Controls {
@@ -368,6 +390,13 @@ impl Default for Controls {
             deadzone: 0.2,
             curve: 1.0,
             full_at: 1200.0,
+            wheel: true,
+            wheel_invert: false,
+            walk: [0, 0],
+            walk_scale: 0.4,
+            left_drag: [0, 0],
+            right_drag: [0, 0],
+            drag_range: 400.0,
         }
     }
 }
@@ -396,6 +425,17 @@ impl Controls {
                 "full_at" => {
                     c.full_at = number(words.next()).map_or(c.full_at, |v| v.clamp(200.0, 20000.0))
                 }
+                "wheel" => c.wheel = words.next() != Some("0"),
+                "wheel_invert" => c.wheel_invert = words.next() == Some("1"),
+                "walk" => c.walk = key_pair(words),
+                "walk_scale" => {
+                    c.walk_scale = number(words.next()).map_or(c.walk_scale, |v| v.clamp(0.05, 1.0))
+                }
+                "left_stick_drag" => c.left_drag = key_pair(words),
+                "right_stick_drag" => c.right_drag = key_pair(words),
+                "stick_drag_range" => {
+                    c.drag_range = number(words.next()).map_or(c.drag_range, |v| v.clamp(50.0, 5000.0))
+                }
                 _ => {
                     if let Some(i) = FUNCTIONS.iter().position(|(n, ..)| *n == name) {
                         let mut keys = [0u8; 2];
@@ -409,6 +449,61 @@ impl Controls {
         }
         c
     }
+}
+
+/// Up to two virtual keys in hex, as the controls file writes them (0: none).
+fn key_pair<'a>(words: impl Iterator<Item = &'a str>) -> [u8; 2] {
+    let mut keys = [0u8; 2];
+    for (key, word) in keys.iter_mut().zip(words) {
+        *key = u8::from_str_radix(word, 16).unwrap_or(0);
+    }
+    keys
+}
+
+/// Environment fallbacks for the convenience bindings, read once: they fill a
+/// field the controls file left at its default (the file always wins).
+fn with_env(mut c: Controls) -> Controls {
+    struct Env {
+        walk_key: u8,
+        walk_scale: Option<f32>,
+        drag_range: Option<f32>,
+        wheel_invert: bool,
+    }
+    static ENV: std::sync::OnceLock<Env> = std::sync::OnceLock::new();
+    let env = ENV.get_or_init(|| {
+        let num = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite())
+        };
+        Env {
+            walk_key: std::env::var("VICTORY_WALK_KEY")
+                .ok()
+                .and_then(|v| u8::from_str_radix(v.trim(), 16).ok())
+                .unwrap_or(0),
+            walk_scale: num("VICTORY_WALK_SCALE").map(|v| v.clamp(0.05, 1.0)),
+            drag_range: num("VICTORY_STICK_DRAG_RANGE").map(|v| v.clamp(50.0, 5000.0)),
+            wheel_invert: std::env::var("VICTORY_WHEEL_INVERT").is_ok_and(|v| v.trim() == "1"),
+        }
+    });
+    if c.walk == [0, 0] && env.walk_key != 0 {
+        c.walk = [env.walk_key, 0];
+    }
+    if c.walk_scale == 0.4
+        && let Some(v) = env.walk_scale
+    {
+        c.walk_scale = v;
+    }
+    if c.drag_range == 400.0
+        && let Some(v) = env.drag_range
+    {
+        c.drag_range = v;
+    }
+    if !c.wheel_invert && env.wheel_invert {
+        c.wheel_invert = true;
+    }
+    c
 }
 
 /// The controls in effect: the file's, looked at again every half second.
@@ -429,6 +524,13 @@ pub(crate) fn controls() -> Controls {
             deadzone: 0.2,
             curve: 1.0,
             full_at: 1200.0,
+            wheel: true,
+            wheel_invert: false,
+            walk: [0, 0],
+            walk_scale: 0.4,
+            left_drag: [0, 0],
+            right_drag: [0, 0],
+            drag_range: 400.0,
         },
     });
     let mut read = lock(&READ);
@@ -445,8 +547,8 @@ pub(crate) fn controls() -> Controls {
         if first || stamp != read.stamp {
             read.stamp = stamp;
             read.controls = match path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
-                Some(text) => Controls::parse(&text),
-                None => Controls::default(),
+                Some(text) => with_env(Controls::parse(&text)),
+                None => with_env(Controls::default()),
             };
             if !first {
                 tracing::info!("controls read again from VICTORY_CONTROLS_FILE");
@@ -508,6 +610,10 @@ struct Mouse {
     buttons: Vec<u8>,
     x: f32,
     y: f32,
+    /// Raw counts since the last poll (for the puzzle drag, which places a
+    /// stick by distance, not speed).
+    dx: i32,
+    dy: i32,
 }
 
 /// Mouse movement the title's window was told of since the last poll
@@ -520,6 +626,93 @@ static MOUSE_MOVED: [std::sync::atomic::AtomicI32; 2] =
 pub(crate) fn mouse_moved(dx: i32, dy: i32) {
     MOUSE_MOVED[0].fetch_add(dx, Ordering::Relaxed);
     MOUSE_MOVED[1].fetch_add(dy, Ordering::Relaxed);
+}
+
+/// Wheel notches the title's window was told of since the last poll
+/// (`lifecycle`, `WM_MOUSEWHEEL`); the sign steps the weapon / radio D-pad.
+static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(windows)]
+pub(crate) fn mouse_wheel(delta: i32) {
+    WHEEL_ACCUM.fetch_add(delta, Ordering::Relaxed);
+}
+
+/// Whether a controls file is active (the wheel's opt-in surface).
+fn controls_file_active() -> bool {
+    std::env::var_os("VICTORY_CONTROLS_FILE").is_some_and(|v| !v.is_empty())
+}
+
+/// The game's stick dead zone, cleared radially for the puzzle drag so a small
+/// drag already registers its direction.
+const DRAG_DEAD_ZONE: f32 = 0.24;
+/// Drags shorter than this (stick units) stay centered.
+const DRAG_REST: f32 = 0.02;
+
+/// Where the puzzle drag has put each stick (raw, before the dead-zone clear).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct DragSticks {
+    left: Option<(f32, f32)>,
+    right: Option<(f32, f32)>,
+}
+
+static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None });
+/// Whether a drag key is held now (the direct camera yields the mouse to it).
+static DRAG_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Whether a puzzle drag owns the mouse this poll (the direct camera and the
+/// emulated look stick both stand down while it does).
+#[cfg(windows)]
+pub(crate) fn stick_drag_active() -> bool {
+    DRAG_HELD.load(Ordering::Relaxed)
+}
+
+/// The stick's place after `dx`, `dy` mouse counts: `range` counts make a full
+/// stick, mouse up is stick up (unless `invert_y`), and it stays inside the unit
+/// circle, so circling the mouse turns the stick round its rim.
+fn drag_step(pos: (f32, f32), dx: f32, dy: f32, range: f32, invert_y: bool) -> (f32, f32) {
+    let y_sign = if invert_y { 1.0 } else { -1.0 };
+    let (x, y) = (pos.0 + dx / range, pos.1 + dy * y_sign / range);
+    let len = x.hypot(y);
+    if len > 1.0 { (x / len, y / len) } else { (x, y) }
+}
+
+/// The stick a drag place gives the game: centered while short, else its
+/// direction kept and its length lifted past the dead zone.
+fn drag_output(pos: (f32, f32)) -> (f32, f32) {
+    let len = pos.0.hypot(pos.1);
+    if len < DRAG_REST {
+        return (0.0, 0.0);
+    }
+    let out = DRAG_DEAD_ZONE + (1.0 - DRAG_DEAD_ZONE) * len.min(1.0);
+    (pos.0 / len * out, pos.1 / len * out)
+}
+
+/// Advances one stick's drag: held, it starts at the center and follows the
+/// mouse; released, it is gone (the stick recenters).
+fn advance_drag(
+    slot: &mut Option<(f32, f32)>,
+    held: bool,
+    dx: f32,
+    dy: f32,
+    range: f32,
+    invert_y: bool,
+) -> Option<(f32, f32)> {
+    if !held {
+        *slot = None;
+        return None;
+    }
+    let pos = drag_step(slot.unwrap_or((0.0, 0.0)), dx, dy, range, invert_y);
+    *slot = Some(pos);
+    Some(drag_output(pos))
+}
+
+/// The left stick shortened to `scale` (its direction kept) while walking.
+fn walk_stick(x: f32, y: f32, scale: f32) -> (f32, f32) {
+    let len = x.hypot(y);
+    if len <= 0.001 {
+        return (x, y);
+    }
+    (x / len * scale, y / len * scale)
 }
 
 /// Mouse velocity (counts a second, smoothed over about 25 ms) to a stick:
@@ -579,7 +772,46 @@ fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
     if mouse.x.hypot(mouse.y) > pad.right_x.hypot(pad.right_y) {
         (pad.right_x, pad.right_y) = (mouse.x, mouse.y);
     }
+    // The wheel steps the weapon / radio D-pad for one poll (a tap keeps it
+    // visible to the title's next read). Only while a controls file is active.
+    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    if c.wheel && controls_file_active() && wheel != 0 {
+        pad.buttons |= wheel_button(wheel, c.wheel_invert);
+    }
+    // Puzzle drag: while a drag key is held the mouse places that stick, and it
+    // stays where the mouse leaves it; the direct camera yields meanwhile.
+    let left_held = c.left_drag.iter().any(|&vk| down(vk));
+    let right_held = c.right_drag.iter().any(|&vk| down(vk));
+    let was_held = DRAG_HELD.swap(left_held || right_held, Ordering::Relaxed);
+    if (left_held || right_held) && !was_held {
+        #[cfg(windows)]
+        crate::mousehook::clear_motion();
+    }
+    let (left_drag, right_drag) = {
+        let mut d = lock(&DRAG);
+        (
+            advance_drag(&mut d.left, left_held, mouse.dx as f32, mouse.dy as f32, c.drag_range, c.invert_y),
+            advance_drag(&mut d.right, right_held, mouse.dx as f32, mouse.dy as f32, c.drag_range, c.invert_y),
+        )
+    };
+    // Walk: the left stick shortened while its key is held (a drag overrides it).
+    if left_drag.is_none() && c.walk.iter().any(|&vk| down(vk)) {
+        (pad.left_x, pad.left_y) = walk_stick(pad.left_x, pad.left_y, c.walk_scale);
+    }
+    if let Some(l) = left_drag {
+        (pad.left_x, pad.left_y) = l;
+    }
+    if let Some(r) = right_drag {
+        (pad.right_x, pad.right_y) = r;
+    }
     pad
+}
+
+/// The D-pad button a wheel notch steps to: up the wheel is left, down is right
+/// (flipped by `invert`).
+fn wheel_button(wheel: i32, invert: bool) -> u32 {
+    let signed = if invert { -wheel } else { wheel };
+    if signed > 0 { LEFT } else { RIGHT }
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -796,6 +1028,8 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// Short KB/M taps kept visible until the title reads them.
+    taps: taps::Taps,
 }
 
 pub struct Hub {
@@ -843,6 +1077,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                taps: Default::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -936,10 +1171,9 @@ impl State {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         if one_pad {
-            let pad = pads
-                .into_iter()
-                .flatten()
-                .fold(fallback_with(&keys, mouse, c), merged);
+            // Keep short KB/M taps visible until the title reads the merged pad.
+            let kbm = self.taps.poll(fallback_with(&keys, mouse, c), true, now);
+            let pad = pads.into_iter().flatten().fold(kbm, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -948,7 +1182,11 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback_with(&keys, mouse, c)));
+        let fallback = (!any_pad)
+            .then(|| Value::Pad(self.taps.poll(fallback_with(&keys, mouse, c), true, now)));
+        if any_pad {
+            self.taps.poll(PadState::default(), false, now);
+        }
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1519,6 +1757,13 @@ extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bo
         Value::Pad(state) if !out.is_null() => {
             // SAFETY: checked non-null.
             unsafe { out.write(*state) };
+            let device = reading(this).device;
+            // SAFETY: a device we handed out; its hub backpointer is set.
+            let device = unsafe { &*device };
+            if device.index == FALLBACK {
+                // The stand-in's short taps are spent once the title reads them.
+                device.hub().state().taps.read(*state);
+            }
             true
         }
         _ => false,
@@ -1751,14 +1996,15 @@ mod host {
             let a = (dt / 0.025).min(1.0);
             self.mouse.0 += (dx as f32 / dt - self.mouse.0) * a;
             self.mouse.1 += (dy as f32 / dt - self.mouse.1) * a;
-            // The direct 1:1 camera hook owns the look while it is live; the
-            // emulated stick contributes nothing then (no double application).
-            let (x, y) = if crate::mousehook::camera_live() {
+            // The direct 1:1 camera hook owns the look while it is live, and a
+            // puzzle drag owns the mouse while its key is held; the emulated
+            // stick contributes nothing then (no double application).
+            let (x, y) = if crate::mousehook::camera_live() || stick_drag_active() {
                 (0.0, 0.0)
             } else {
                 mouse_stick(self.mouse.0, self.mouse.1, c)
             };
-            Mouse { buttons, x, y }
+            Mouse { buttons, x, y, dx, dy }
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -2290,6 +2536,101 @@ mod tests {
     use crate::HostPolicy;
     use victory_loader::Provenance;
     use victory_pe::ImportSymbol;
+
+    #[test]
+    fn wheel_steps_the_dpad_and_inverts() {
+        assert_eq!(wheel_button(120, false), LEFT);
+        assert_eq!(wheel_button(-120, false), RIGHT);
+        assert_eq!(wheel_button(120, true), RIGHT);
+        assert_eq!(wheel_button(-120, true), LEFT);
+    }
+
+    #[test]
+    fn walk_shortens_the_stick_keeping_its_direction() {
+        assert_eq!(walk_stick(0.0, 0.0, 0.4), (0.0, 0.0));
+        let (x, y) = walk_stick(1.0, 0.0, 0.4);
+        assert!((x - 0.4).abs() < 1e-6 && y.abs() < 1e-6);
+        // A diagonal keeps its direction, shortened to the scale's length.
+        let (x, y) = walk_stick(0.6, 0.8, 0.5);
+        assert!((x.hypot(y) - 0.5).abs() < 1e-6);
+        assert!((x / y - 0.6 / 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn drag_places_a_stick_inside_the_unit_circle_and_lifts_past_the_dead_zone() {
+        // Half the range right: a partial stick, lifted past the dead zone.
+        let pos = drag_step((0.0, 0.0), 200.0, 0.0, 400.0, false);
+        assert!((pos.0 - 0.5).abs() < 1e-6 && pos.1.abs() < 1e-6);
+        let out = drag_output(pos);
+        assert!(out.0 > DRAG_DEAD_ZONE && out.0 < 1.0);
+        // Mouse up is stick up; invert_y flips it.
+        assert!(drag_step((0.0, 0.0), 0.0, -100.0, 400.0, false).1 > 0.0);
+        assert!(drag_step((0.0, 0.0), 0.0, -100.0, 400.0, true).1 < 0.0);
+        // Past the range it stays on the rim (unit circle).
+        let rim = drag_step((0.0, 0.0), 4000.0, 4000.0, 400.0, false);
+        assert!((rim.0.hypot(rim.1) - 1.0).abs() < 1e-6);
+        // A tiny drag stays centered.
+        assert_eq!(drag_output((0.005, 0.0)), (0.0, 0.0));
+    }
+
+    #[test]
+    fn advance_drag_recenters_on_release_and_follows_while_held() {
+        let mut slot = None;
+        assert_eq!(advance_drag(&mut slot, false, 100.0, 0.0, 400.0, false), None);
+        let first = advance_drag(&mut slot, true, 200.0, 0.0, 400.0, false);
+        assert!(first.is_some());
+        // It accumulates from where it was, not from the center each poll.
+        let second = advance_drag(&mut slot, true, 200.0, 0.0, 400.0, false).unwrap();
+        assert!(second.0 > first.unwrap().0);
+        // Released: gone.
+        assert_eq!(advance_drag(&mut slot, false, 0.0, 0.0, 400.0, false), None);
+    }
+
+    #[test]
+    fn controls_parse_the_convenience_lines() {
+        let c = Controls::parse(
+            "wheel 0\nwheel_invert 1\nwalk 10 A0\nwalk_scale 0.3\n\
+             left_stick_drag 05\nright_stick_drag 06\nstick_drag_range 800\n",
+        );
+        assert!(!c.wheel);
+        assert!(c.wheel_invert);
+        assert_eq!(c.walk, [0x10, 0xA0]);
+        assert!((c.walk_scale - 0.3).abs() < 1e-6);
+        assert_eq!(c.left_drag, [0x05, 0]);
+        assert_eq!(c.right_drag, [0x06, 0]);
+        assert!((c.drag_range - 800.0).abs() < 1e-6);
+        // Clamps and defaults.
+        let d = Controls::parse("walk_scale 9\nstick_drag_range 10\n");
+        assert!((d.walk_scale - 1.0).abs() < 1e-6);
+        assert!((d.drag_range - 50.0).abs() < 1e-6);
+        let e = Controls::default();
+        assert!(e.wheel && !e.wheel_invert);
+        assert_eq!(e.walk, [0, 0]);
+        assert!((e.walk_scale - 0.4).abs() < 1e-6 && (e.drag_range - 400.0).abs() < 1e-6);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn walk_and_drag_apply_in_the_fallback_pad() {
+        let c = Controls {
+            walk: [0x10, 0],      // Shift
+            left_drag: [0x05, 0], // Mouse4
+            ..Default::default()
+        };
+        // Walking: W held (left stick up) + Shift -> shortened.
+        let keys = [key(b'W'), key(0xA0)];
+        let p = fallback_with(&keys, &Mouse::default(), &c);
+        assert!((p.left_y - 0.4).abs() < 1e-6, "walk shortened the stick: {}", p.left_y);
+        // Drag held (Mouse4 in mouse.buttons): the mouse places the left stick.
+        let mouse = Mouse { buttons: vec![0x05], dx: 200, dy: 0, ..Default::default() };
+        let p = fallback_with(&[], &mouse, &c);
+        assert!(p.left_x > DRAG_DEAD_ZONE, "drag placed the stick: {}", p.left_x);
+        assert!(stick_drag_active());
+        // Release: the drag recenters and the flag clears.
+        let p = fallback_with(&[], &Mouse::default(), &c);
+        assert_eq!((p.left_x, p.left_y), (0.0, 0.0));
+        assert!(!stick_drag_active());
+    }
 
     #[derive(Default)]
     struct FakeHost {
