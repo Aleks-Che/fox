@@ -19,6 +19,7 @@ mod shader;
 mod translate;
 #[cfg(windows)]
 mod warm;
+mod ziplogs;
 
 use std::path::PathBuf;
 
@@ -180,6 +181,13 @@ enum Command {
         #[arg(long)]
         delete: bool,
     },
+    /// Bundle the latest logs and settings into one `.zip` for a bug report,
+    /// with profile paths redacted. Nothing is uploaded; the archive is
+    /// written where you say (beside victory.exe by default).
+    ZipLogs {
+        /// Where to write the archive.
+        out: Option<PathBuf>,
+    },
     /// Probe NVIDIA Streamline (DLSS Super Resolution and Frame Generation).
     /// With --device, makes the host device and runs DLSS once on stand-in
     /// textures; with --present too, three seconds of presents with frame
@@ -323,6 +331,7 @@ fn main() -> Result<()> {
         Command::Config => show_config(),
         #[cfg(windows)]
         Command::Caches { delete } => caches::run(delete),
+        Command::ZipLogs { out } => ziplogs::run(out),
         #[cfg(windows)]
         Command::UpscalerCheck {
             output,
