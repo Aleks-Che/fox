@@ -541,6 +541,10 @@ extern "system" fn window_proc(
             let delta = ((wparam >> 16) as u16) as i16;
             crate::modules::gameinput::mouse_wheel(i32::from(delta));
         }
+        // F7 (not a key repeat): toggle the first-person view while its hook is in.
+        wm::WM_KEYDOWN if wparam == 0x76 && lparam & (1 << 30) == 0 => {
+            crate::firstperson::toggle();
+        }
         // The system dark/light theme changed: re-apply the title bar theme.
         wm::WM_SETTINGCHANGE => crate::modules::theme::apply_for_setting(hwnd, lparam),
         _ => {}
