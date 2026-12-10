@@ -335,6 +335,11 @@ enum Does {
     Right(i8, i8),
 }
 
+/// The `move_up` / `move_down` rows of [`FUNCTIONS`] (W / S): the gas and the
+/// brake at the wheel. Checked against the table by a test.
+const MOVE_UP: usize = 16;
+const MOVE_DOWN: usize = 17;
+
 /// The keyboard and mouse controls (`VICTORY_CONTROLS_FILE`, read again when
 /// it changes): keys per pad function, and the mouse moving the right stick.
 #[derive(Clone, Debug, PartialEq)]
@@ -603,6 +608,41 @@ pub(crate) fn look_invert_y() -> bool {
     controls().invert_y
 }
 
+/// Whether unarmed LMB also presses X (melee): `VICTORY_LMB_MELEE=1`.
+#[cfg(windows)]
+fn lmb_melee_on() -> bool {
+    std::env::var("VICTORY_LMB_MELEE").is_ok_and(|v| v.trim() == "1")
+}
+
+/// The look sensitivity multiplier while aiming an armed weapon
+/// (`VICTORY_ADS_SENS`, 0.1 to 2.0; 1.0, no change, by default).
+#[cfg(windows)]
+fn ads_multiplier() -> f32 {
+    static MULT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *MULT.get_or_init(|| {
+        std::env::var("VICTORY_ADS_SENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map_or(1.0, |v| v.clamp(0.1, 2.0))
+    })
+}
+
+/// Whether the player is on foot, armed and holding the aim trigger: the look
+/// sensitivity is then scaled by [`ads_multiplier`].
+#[cfg(windows)]
+static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
+
+/// The look sensitivity factor now: the aiming multiplier while aiming.
+#[cfg(windows)]
+pub(crate) fn look_scale() -> f32 {
+    if ARMED_AIMING.load(Ordering::Relaxed) {
+        ads_multiplier()
+    } else {
+        1.0
+    }
+}
+
 /// The mouse as the stand-in pad sees it: buttons held, and the right
 /// stick it moves.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -747,9 +787,35 @@ fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
         _ => has(vk),
     };
     let mut pad = PadState::default();
+    // At the wheel with keyboard driving on: W / S are gas / brake, Shift / Ctrl
+    // lean, and the mouse buttons are the shoulders; none does its on-foot job.
+    #[cfg(windows)]
+    let driving = crate::vehicle::keyboard_driving()
+        && crate::vehicle::seat() == crate::vehicle::Seat::Driver;
+    #[cfg(not(windows))]
+    let driving = false;
+    #[cfg(windows)]
+    let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    #[cfg(not(windows))]
+    let cinematic = false;
     for (i, (_, does, _)) in FUNCTIONS.iter().enumerate() {
         if !c.keys[i].iter().any(|&vk| down(vk)) {
             continue;
+        }
+        if driving {
+            // W / S are the triggers below, not the left stick.
+            if i == MOVE_UP || i == MOVE_DOWN {
+                continue;
+            }
+            let lean = c.keys[i].iter().any(|&vk| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3));
+            let mouse_button = c.keys[i].iter().any(|&vk| matches!(vk, 0x01 | 0x02));
+            match does {
+                // Lean keys lean instead of pressing their button.
+                Does::Button(_) if lean => continue,
+                // The mouse buttons are the shoulders, not the triggers.
+                Does::LeftTrigger | Does::RightTrigger if mouse_button && !cinematic => continue,
+                _ => {}
+            }
         }
         match *does {
             Does::Button(bit) => pad.buttons |= bit,
@@ -762,6 +828,25 @@ fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
             Does::Right(x, y) => {
                 pad.right_x += f32::from(x);
                 pad.right_y += f32::from(y);
+            }
+        }
+    }
+    if driving {
+        let on = |i: usize| -> f32 {
+            if c.keys[i].iter().any(|&vk| down(vk)) { 1.0 } else { 0.0 }
+        };
+        let axis = |vk: u8| if down(vk) { 1.0 } else { 0.0 };
+        pad.left_trigger = pad.left_trigger.max(on(MOVE_DOWN));
+        pad.right_trigger = pad.right_trigger.max(on(MOVE_UP));
+        pad.left_y = axis(0x10) - axis(0x11);
+        if !cinematic {
+            // In Cinematic Camera the mouse buttons stay the triggers, so the
+            // title's `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work beside W / S.
+            if mouse.buttons.contains(&0x01) {
+                pad.buttons |= RIGHT_SHOULDER;
+            }
+            if mouse.buttons.contains(&0x02) {
+                pad.buttons |= LEFT_SHOULDER;
             }
         }
     }
@@ -803,6 +888,27 @@ fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
     }
     if let Some(r) = right_drag {
         (pad.right_x, pad.right_y) = r;
+    }
+    // Weapon-aware extras (off unless asked): unarmed LMB melee, and the aiming
+    // flag the look sensitivity scales by. The weapon is read only when one of
+    // them is on. Unknown weapon state: nothing, so hip fire never reloads.
+    #[cfg(windows)]
+    {
+        let extras = lmb_melee_on() || ads_multiplier() != 1.0;
+        let on_foot = extras && crate::vehicle::seat() == crate::vehicle::Seat::None;
+        let unarmed = if on_foot { crate::vehicle::is_unarmed() } else { None };
+        if lmb_melee_on()
+            && on_foot
+            && unarmed == Some(true)
+            && mouse.buttons.contains(&0x01)
+            && !crate::mousehook::is_radial_wheel_active()
+        {
+            pad.buttons |= X;
+        }
+        ARMED_AIMING.store(
+            on_foot && unarmed == Some(false) && pad.left_trigger > 0.5,
+            Ordering::Relaxed,
+        );
     }
     pad
 }
@@ -2002,7 +2108,9 @@ mod host {
             let (x, y) = if crate::mousehook::camera_live() || stick_drag_active() {
                 (0.0, 0.0)
             } else {
-                mouse_stick(self.mouse.0, self.mouse.1, c)
+                // Slower while aiming an armed weapon (`VICTORY_ADS_SENS`).
+                let scale = look_scale();
+                mouse_stick(self.mouse.0 * scale, self.mouse.1 * scale, c)
             };
             Mouse { buttons, x, y, dx, dy }
         }
@@ -2536,6 +2644,14 @@ mod tests {
     use crate::HostPolicy;
     use victory_loader::Provenance;
     use victory_pe::ImportSymbol;
+
+    #[test]
+    fn move_rows_are_where_the_driving_overrides_think_they_are() {
+        assert_eq!(FUNCTIONS[MOVE_UP].0, "move_up");
+        assert_eq!(FUNCTIONS[MOVE_DOWN].0, "move_down");
+        assert_eq!(FUNCTIONS[MOVE_UP].1, Does::Left(0, 1));
+        assert_eq!(FUNCTIONS[MOVE_DOWN].1, Does::Left(0, -1));
+    }
 
     #[test]
     fn wheel_steps_the_dpad_and_inverts() {

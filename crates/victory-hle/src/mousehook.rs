@@ -226,7 +226,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     }
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
-        let sens = *CAMERA_SENS * gameinput::camera_look_sensitivity();
+        let sens = *CAMERA_SENS * gameinput::camera_look_sensitivity() * gameinput::look_scale();
         let invert_y = gameinput::look_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
         // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.

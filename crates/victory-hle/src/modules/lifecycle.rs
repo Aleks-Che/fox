@@ -473,6 +473,9 @@ fn raw_mouse(lparam: LPARAM) {
             );
             // The direct 1:1 camera hook accumulates the same raw counts.
             crate::mousehook::add_motion(input.data.mouse.lLastX, input.data.mouse.lLastY);
+            // `VICTORY_VEHICLE_AUTO_CENTER=auto` holds the vehicle camera free
+            // for 1.5 s after motion.
+            crate::vehicle::note_mouse_motion();
         }
     }
 }
@@ -544,6 +547,12 @@ extern "system" fn window_proc(
         // F7 (not a key repeat): toggle the first-person view while its hook is in.
         wm::WM_KEYDOWN if wparam == 0x76 && lparam & (1 << 30) == 0 => {
             crate::firstperson::toggle();
+        }
+        // F8 (not a key repeat): cycle the vehicle camera auto-center while hooked.
+        wm::WM_KEYDOWN if wparam == 0x77 && lparam & (1 << 30) == 0 => {
+            if crate::vehicle::auto_center_hook_active() {
+                crate::vehicle::cycle_auto_center();
+            }
         }
         // The system dark/light theme changed: re-apply the title bar theme.
         wm::WM_SETTINGCHANGE => crate::modules::theme::apply_for_setting(hwnd, lparam),
