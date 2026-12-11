@@ -112,6 +112,40 @@ pub fn launch_game(cfg: &LauncherConfig, launcher_dir: &Path) -> Result<String, 
     }
 }
 
+/// Runs `victory.exe zip-logs <launcher dir>`: bundles the logs and settings
+/// beside the launcher into one redacted `.zip`; returns the archive's path.
+pub fn run_zip_logs(launcher_dir: &Path) -> Result<String, String> {
+    let victory_exe = find_victory_exe(launcher_dir).ok_or_else(|| {
+        format!(
+            "Не найден victory.exe рядом с лаунчером ({})",
+            launcher_dir.display()
+        )
+    })?;
+    let mut cmd = Command::new(&victory_exe);
+    cmd.current_dir(launcher_dir).arg("zip-logs").arg(launcher_dir);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Не удалось запустить {}: {e}", victory_exe.display()))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let archive = text
+        .lines()
+        .find(|line| line.trim_end().ends_with(".zip"))
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if !out.status.success() || archive.is_empty() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!(
+            "zip-logs завершился с кодом {:?}: {}",
+            out.status.code(),
+            err.trim()
+        ));
+    }
+    Ok(format!("Логи собраны: {archive}"))
+}
+
 /// Runs `victory.exe upscaler-check --device --present` in a persistent console
 /// window so the user can verify NVIDIA Streamline / DLSS / FrameGen status.
 pub fn run_upscaler_check(cfg: &LauncherConfig, launcher_dir: &Path) -> Result<String, String> {

@@ -40,15 +40,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const SS_LEFT: u32 = 0;
 
 use crate::config::{
-    AMBIENT_AIR_PRESETS, AMBIENT_PRESETS, CARD_WINDOWS_PRESETS, CONFIG_FILE_NAME, ConsoleProfile,
-    DEFAULT_HOST_RAM_FLOOR_MB, DESCRIPTOR_STRIPES_PRESETS, DisplayMode, DlssMode, DlssPreset,
-    FpsCap, FrameGenMode, FsrUpscaleMode, KEPT_MIPS_PRESETS, LAZY_COMPARE_PRESETS, LauncherConfig,
-    MAX_WAIT_SPIN_US, NarrowUavBufMode, NvidiaShadowReplace, PRELOAD_THREADS_PRESETS,
-    PipelineHoldPriority, PlacedWaitMode, ResidencyPriorityMode, ResolutionPreset,
-    STREAMLINE_RELEASE_URL, TEXTURE_DETAIL_PRESETS, UPLOAD_QUEUE_PRESETS, WarmManifestMode,
-    cpu_thread_budget, detected_logical_threads, find_game_exe, find_victory_exe, hags_enabled,
-    inspect_streamline,
+    ADS_SENS_PRESETS, AMBIENT_AIR_PRESETS, AMBIENT_PRESETS, CARD_WINDOWS_PRESETS, CONFIG_FILE_NAME,
+    ConsoleProfile, DEFAULT_HOST_RAM_FLOOR_MB, DESCRIPTOR_STRIPES_PRESETS, DarkTitle, DisplayMode,
+    DlssMode, DlssPreset, EXPOSURE_PRESETS, FpsCap, FrameGenMode, FsrUpscaleMode, KEPT_MIPS_PRESETS,
+    LAZY_COMPARE_PRESETS, LauncherConfig, MAX_WAIT_SPIN_US, MouseCameraMode, NarrowUavBufMode,
+    NvidiaShadowReplace, PRELOAD_THREADS_PRESETS, PipelineHoldPriority, PlacedWaitMode,
+    ResidencyPriorityMode, ResolutionPreset, STREAMLINE_RELEASE_URL, SkipBink, TEXTURE_DETAIL_PRESETS,
+    UPLOAD_QUEUE_PRESETS, VehicleAutoCenter, WarmManifestMode, cpu_thread_budget,
+    detected_logical_threads, find_game_exe, find_victory_exe, hags_enabled, inspect_streamline,
 };
+use crate::live;
 use crate::runner::{self, NvProfileAction};
 
 const BST_CHECKED: usize = 1;
@@ -157,6 +158,23 @@ const ID_RELEASE_HELD_CHECK: i32 = 904;
 const ID_DESCRIPTOR_STRIPES_COMBO: i32 = 905;
 const ID_WAIT_SPIN_EDIT: i32 = 906;
 
+// Tab 6: convenience round 3 (input / display / UX)
+const ID_MOUSE_CAMERA_COMBO: i32 = 1001;
+const ID_FIRST_PERSON_CHECK: i32 = 1002;
+const ID_KEYBOARD_DRIVING_CHECK: i32 = 1003;
+const ID_AUTO_CENTER_COMBO: i32 = 1004;
+const ID_LMB_MELEE_CHECK: i32 = 1005;
+const ID_ADS_SENS_COMBO: i32 = 1006;
+const ID_EXPOSURE_COMBO: i32 = 1007;
+const ID_NO_TEARING_CHECK: i32 = 1008;
+const ID_DARK_TITLE_COMBO: i32 = 1009;
+const ID_SKIP_INTRO_CHECK: i32 = 1010;
+const ID_SKIP_BINK_COMBO: i32 = 1011;
+const ID_NO_ADVISOR_CHECK: i32 = 1012;
+const ID_NO_MODS_CHECK: i32 = 1013;
+const ID_BTN_LIVE_DETAIL: i32 = 1014;
+const ID_BTN_ZIP_LOGS: i32 = 1015;
+
 // Action bar
 const ID_BTN_LAUNCH: i32 = 501;
 const ID_BTN_SAVE: i32 = 502;
@@ -188,7 +206,7 @@ struct AppState {
     font_bold: HFONT,
     font_launch: HFONT,
     tab_ctrl: HWND,
-    tab_pages: [Vec<HWND>; 6],
+    tab_pages: [Vec<HWND>; 7],
     active_tab: usize,
     edit_game: HWND,
     edit_sl: HWND,
@@ -273,6 +291,20 @@ struct AppState {
     check_release_held: HWND,
     combo_descriptor_stripes: HWND,
     edit_wait_spin: HWND,
+    // Tab 6: convenience round 3 (input / display / UX)
+    combo_mouse_camera: HWND,
+    check_first_person: HWND,
+    check_keyboard_driving: HWND,
+    combo_auto_center: HWND,
+    check_lmb_melee: HWND,
+    combo_ads_sens: HWND,
+    combo_exposure: HWND,
+    check_no_tearing: HWND,
+    combo_dark_title: HWND,
+    check_skip_intro: HWND,
+    combo_skip_bink: HWND,
+    check_no_advisor: HWND,
+    check_no_mods: HWND,
     // Status
     label_status_main: HWND,
     label_status_hint: HWND,
@@ -672,6 +704,27 @@ impl AppState {
         combo_set(self.combo_descriptor_stripes, stripes_idx);
         set_text(self.edit_wait_spin, &cfg.wait_spin_us.to_string());
 
+        // Tab 6: convenience round 3
+        combo_set(self.combo_mouse_camera, cfg.mouse_camera.index());
+        set_checked(self.check_first_person, cfg.first_person);
+        set_checked(self.check_keyboard_driving, cfg.keyboard_driving);
+        combo_set(self.combo_auto_center, cfg.vehicle_auto_center.index());
+        set_checked(self.check_lmb_melee, cfg.lmb_melee);
+        combo_set(
+            self.combo_ads_sens,
+            (cfg.ads_sens as usize).min(ADS_SENS_PRESETS.len() - 1),
+        );
+        combo_set(
+            self.combo_exposure,
+            (cfg.exposure as usize).min(EXPOSURE_PRESETS.len() - 1),
+        );
+        set_checked(self.check_no_tearing, cfg.no_tearing);
+        combo_set(self.combo_dark_title, cfg.dark_title.index());
+        set_checked(self.check_skip_intro, cfg.skip_intro);
+        combo_set(self.combo_skip_bink, cfg.skip_bink.index());
+        set_checked(self.check_no_advisor, cfg.no_advisor);
+        set_checked(self.check_no_mods, cfg.no_mods);
+
         self.populating = false;
         self.refresh_status(None);
     }
@@ -796,6 +849,19 @@ impl AppState {
                 self.combo_shadow_replace,
             )),
             extra_env: get_text(self.edit_extra).trim().to_owned(),
+            mouse_camera: MouseCameraMode::from_index(combo_get(self.combo_mouse_camera)),
+            first_person: is_checked(self.check_first_person),
+            keyboard_driving: is_checked(self.check_keyboard_driving),
+            vehicle_auto_center: VehicleAutoCenter::from_index(combo_get(self.combo_auto_center)),
+            lmb_melee: is_checked(self.check_lmb_melee),
+            ads_sens: combo_get(self.combo_ads_sens) as u32,
+            exposure: combo_get(self.combo_exposure) as u32,
+            no_tearing: is_checked(self.check_no_tearing),
+            dark_title: DarkTitle::from_index(combo_get(self.combo_dark_title)),
+            skip_intro: is_checked(self.check_skip_intro),
+            skip_bink: SkipBink::from_index(combo_get(self.combo_skip_bink)),
+            no_advisor: is_checked(self.check_no_advisor),
+            no_mods: is_checked(self.check_no_mods),
         }
     }
 
@@ -989,6 +1055,28 @@ impl AppState {
                     }
                 }
             }
+            ID_BTN_LIVE_DETAIL => {
+                let cfg = self.read_config();
+                let dir = find_victory_exe(&self.launcher_dir)
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+                    .unwrap_or_else(|| self.launcher_dir.clone());
+                match live::write_texture_detail(&dir, cfg.texture_detail) {
+                    Ok(()) => self.refresh_status(Some(&format!(
+                        "Live: детализация текстур {} записана в {}",
+                        cfg.texture_detail,
+                        live::live_file(&dir).display()
+                    ))),
+                    Err(e) => {
+                        msg_box(hwnd, "Live-канал", &e, MB_OK | MB_ICONERROR);
+                    }
+                }
+            }
+            ID_BTN_ZIP_LOGS => match runner::run_zip_logs(&self.launcher_dir) {
+                Ok(msg) => self.refresh_status(Some(&msg)),
+                Err(e) => {
+                    msg_box(hwnd, "Логи", &e, MB_OK | MB_ICONERROR);
+                }
+            },
             ID_BTN_SAVE => {
                 let cfg = self.read_config();
                 match cfg.save_to(&self.config_path) {
@@ -1133,7 +1221,8 @@ impl AppState {
             | ID_LAZY_COMBO | ID_NARROW_UAV_COMBO | ID_PLACED_WAIT_COMBO | ID_RESIDENCY_COMBO
             | ID_KEPT_MIPS_COMBO | ID_TEXTURE_DETAIL_COMBO | ID_PRELOAD_THREADS_COMBO
             | ID_HOLD_PRIORITY_COMBO | ID_WARM_MANIFEST_COMBO | ID_SHADOW_REPLACE_COMBO
-            | ID_DESCRIPTOR_STRIPES_COMBO
+            | ID_DESCRIPTOR_STRIPES_COMBO | ID_MOUSE_CAMERA_COMBO | ID_AUTO_CENTER_COMBO
+            | ID_ADS_SENS_COMBO | ID_EXPOSURE_COMBO | ID_DARK_TITLE_COMBO | ID_SKIP_BINK_COMBO
                 if notify == CBN_SELCHANGE as u16 =>
             {
                 self.refresh_status(None);
@@ -1150,7 +1239,9 @@ impl AppState {
             | ID_BYTE_VIEWS_CHECK | ID_CVV_CHECK | ID_RESIDENCY_TIERS_CHECK | ID_AUDIO_LOCK_CHECK
             | ID_FG_PACE_CHECK | ID_KEEP_DRAWN_CHECK | ID_QUAD_WAIT_CHECK | ID_QUAD_PREWARM_CHECK
             | ID_LOOP_REPORT_CHECK | ID_STATE_POOL_CHECK | ID_SKIP_UNTOUCHED_CHECK
-            | ID_VIEW_MIRROR_CHECK | ID_RELEASE_HELD_CHECK =>
+            | ID_VIEW_MIRROR_CHECK | ID_RELEASE_HELD_CHECK | ID_FIRST_PERSON_CHECK
+            | ID_KEYBOARD_DRIVING_CHECK | ID_LMB_MELEE_CHECK | ID_NO_TEARING_CHECK
+            | ID_SKIP_INTRO_CHECK | ID_NO_ADVISOR_CHECK | ID_NO_MODS_CHECK =>
             {
                 self.refresh_status(None);
             }
@@ -1352,6 +1443,7 @@ pub fn run() {
     tab_insert(tab_ctrl, 3, "  Диагностика (LARP)  ");
     tab_insert(tab_ctrl, 4, "  VRAM и кэш (LARP)  ");
     tab_insert(tab_ctrl, 5, "  Производительность (LARP)  ");
+    tab_insert(tab_ctrl, 6, "  Удобства (раунд 3)  ");
     unsafe {
         SendMessageW(tab_ctrl, TCM_SETCURSEL, 0, 0);
     }
@@ -1362,6 +1454,7 @@ pub fn run() {
     let mut page3: Vec<HWND> = Vec::new();
     let mut page4: Vec<HWND> = Vec::new();
     let mut page5: Vec<HWND> = Vec::new();
+    let mut page6: Vec<HWND> = Vec::new();
 
     macro_rules! pctrl {
         ($page:expr, $cls:expr, $txt:expr, $ex:expr, $st:expr, $x:expr, $y:expr, $w:expr, $h:expr, $id:expr, $font:expr) => {{
@@ -1596,6 +1689,48 @@ pub fn run() {
     pctrl!(page5, "STATIC", "0 = выкл (деф.), макс. 200", 0, SS_LEFT, 244, 353, 140, 18, 0, font_normal);
     pctrl!(page5, "STATIC", "WAIT_SPIN_US может воровать CPU у workers на 8C/16T — включайте только после A/B. 0 = хуки не ставятся.", 0, SS_LEFT, 36, 382, 708, 18, 0, font_normal);
 
+    // ==================== TAB 6: Convenience round 3 ====================
+    pctrl!(page6, "BUTTON", "Камера, управление и ввод", 0, BS_GROUPBOX as u32, 24, 202, 732, 150, 0, font_bold);
+    pctrl!(page6, "STATIC", "Камера мыши:", 0, SS_LEFT, 36, 229, 116, 20, 0, font_normal);
+    let combo_mouse_camera = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 156, 226, 240, 160, ID_MOUSE_CAMERA_COMBO, font_normal);
+    combo_add(combo_mouse_camera, &MouseCameraMode::ALL.map(MouseCameraMode::label));
+    let check_first_person = pctrl!(page6, "BUTTON", "Вид от первого лица (F7 в игре)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 410, 228, 330, 22, ID_FIRST_PERSON_CHECK, font_normal);
+
+    let check_keyboard_driving = pctrl!(page6, "BUTTON", "Вождение с клавиатуры (W/S — газ/тормоз)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 258, 330, 22, ID_KEYBOARD_DRIVING_CHECK, font_normal);
+    pctrl!(page6, "STATIC", "Авто-центр камеры:", 0, SS_LEFT, 386, 261, 130, 20, 0, font_normal);
+    let combo_auto_center = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 520, 258, 220, 150, ID_AUTO_CENTER_COMBO, font_normal);
+    combo_add(combo_auto_center, &VehicleAutoCenter::ALL.map(VehicleAutoCenter::label));
+
+    let check_lmb_melee = pctrl!(page6, "BUTTON", "ЛКМ = удар, когда без оружия", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 288, 250, 22, ID_LMB_MELEE_CHECK, font_normal);
+    pctrl!(page6, "STATIC", "Чувств. в прицеле:", 0, SS_LEFT, 300, 291, 120, 20, 0, font_normal);
+    let combo_ads_sens = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 424, 288, 200, 150, ID_ADS_SENS_COMBO, font_normal);
+    let ads_labels: Vec<&str> = ADS_SENS_PRESETS.iter().map(|(_, l)| *l).collect();
+    combo_add(combo_ads_sens, &ads_labels);
+    pctrl!(page6, "STATIC", "Хуки геймплея ставятся только для билда 1.0.2.1 (хеш сверяется); на другом билде они сами отключаются.", 0, SS_LEFT, 36, 318, 708, 18, 0, font_normal);
+
+    pctrl!(page6, "BUTTON", "Картинка, окно и ролики", 0, BS_GROUPBOX as u32, 24, 362, 732, 122, 0, font_bold);
+    pctrl!(page6, "STATIC", "Яркость:", 0, SS_LEFT, 36, 389, 116, 20, 0, font_normal);
+    let combo_exposure = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 156, 386, 240, 160, ID_EXPOSURE_COMBO, font_normal);
+    let exposure_labels: Vec<&str> = EXPOSURE_PRESETS.iter().map(|(_, l)| *l).collect();
+    combo_add(combo_exposure, &exposure_labels);
+    let check_no_tearing = pctrl!(page6, "BUTTON", "Без разрывов (vsync, без tearing)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 410, 388, 330, 22, ID_NO_TEARING_CHECK, font_normal);
+
+    pctrl!(page6, "STATIC", "Заголовок окна:", 0, SS_LEFT, 36, 421, 116, 20, 0, font_normal);
+    let combo_dark_title = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 156, 418, 240, 160, ID_DARK_TITLE_COMBO, font_normal);
+    combo_add(combo_dark_title, &DarkTitle::ALL.map(DarkTitle::label));
+    let check_skip_intro = pctrl!(page6, "BUTTON", "Пропустить интро (сразу в меню)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 410, 420, 330, 22, ID_SKIP_INTRO_CHECK, font_normal);
+
+    pctrl!(page6, "STATIC", "Ролики Bink:", 0, SS_LEFT, 36, 453, 116, 20, 0, font_normal);
+    let combo_skip_bink = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 156, 450, 240, 160, ID_SKIP_BINK_COMBO, font_normal);
+    combo_add(combo_skip_bink, &SkipBink::ALL.map(SkipBink::label));
+
+    pctrl!(page6, "BUTTON", "Запуск и диагностика", 0, BS_GROUPBOX as u32, 24, 494, 732, 118, 0, font_bold);
+    let check_no_advisor = pctrl!(page6, "BUTTON", "Без советника при старте (XMP/EXPO, heap)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 520, 330, 22, ID_NO_ADVISOR_CHECK, font_normal);
+    let check_no_mods = pctrl!(page6, "BUTTON", "Не загружать сторонние DLL (моды)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 386, 520, 330, 22, ID_NO_MODS_CHECK, font_normal);
+    pctrl!(page6, "BUTTON", "Применить детализацию текстур в игре (live)", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 36, 550, 330, 28, ID_BTN_LIVE_DETAIL, font_normal);
+    pctrl!(page6, "BUTTON", "Собрать логи (zip)", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 386, 550, 200, 28, ID_BTN_ZIP_LOGS, font_normal);
+    pctrl!(page6, "STATIC", "Live: игра читает live.toml рядом с victory.exe раз в 0.5 с; уровень берётся с вкладки «VRAM и кэш».", 0, SS_LEFT, 36, 586, 708, 18, 0, font_normal);
+
     // Push `tab_ctrl` to bottom of Z-order so page controls always paint cleanly on top.
     unsafe {
         SetWindowPos(
@@ -1630,7 +1765,7 @@ pub fn run() {
         font_bold,
         font_launch,
         tab_ctrl,
-        tab_pages: [page0, page1, page2, page3, page4, page5],
+        tab_pages: [page0, page1, page2, page3, page4, page5, page6],
         active_tab: 0,
         edit_game,
         edit_sl,
@@ -1709,6 +1844,19 @@ pub fn run() {
         check_release_held,
         combo_descriptor_stripes,
         edit_wait_spin,
+        combo_mouse_camera,
+        check_first_person,
+        check_keyboard_driving,
+        combo_auto_center,
+        check_lmb_melee,
+        combo_ads_sens,
+        combo_exposure,
+        check_no_tearing,
+        combo_dark_title,
+        check_skip_intro,
+        combo_skip_bink,
+        check_no_advisor,
+        check_no_mods,
         label_status_main,
         label_status_hint,
         populating: false,

@@ -569,6 +569,180 @@ impl NvidiaShadowReplace {
     }
 }
 
+/// Mouse camera (convenience round 3): the emulated right stick, the runtime
+/// default, or the direct 1:1 hook (`VICTORY_MOUSE_CAMERA=direct`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MouseCameraMode {
+    #[default]
+    Stick,
+    Direct,
+}
+
+impl MouseCameraMode {
+    pub const ALL: [Self; 2] = [Self::Stick, Self::Direct];
+
+    /// `None` for the runtime default (nothing is emitted).
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Stick => None,
+            Self::Direct => Some("direct"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stick => "Стик (эмуляция, дефолт)",
+            Self::Direct => "Прямая 1:1 (хук камеры)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// The vehicle camera's auto-center (`VICTORY_VEHICLE_AUTO_CENTER`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VehicleAutoCenter {
+    #[default]
+    On,
+    Auto,
+    Off,
+}
+
+impl VehicleAutoCenter {
+    pub const ALL: [Self; 3] = [Self::On, Self::Auto, Self::Off];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::On => None,
+            Self::Auto => Some("auto"),
+            Self::Off => Some("off"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::On => "Вкл (камера тайтла, дефолт)",
+            Self::Auto => "Авто (1.5 с после мыши)",
+            Self::Off => "Выкл (камера где оставили)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// The window title bar's theme (`VICTORY_DARK_TITLE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DarkTitle {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl DarkTitle {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::On, Self::Off];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::On => Some("1"),
+            Self::Off => Some("0"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Авто (тема Windows, дефолт)",
+            Self::On => "Всегда тёмный",
+            Self::Off => "Не трогать",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// Which Bink movies are skipped (`VICTORY_SKIP_BINK`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SkipBink {
+    #[default]
+    Off,
+    NotLooping,
+    All,
+}
+
+impl SkipBink {
+    pub const ALL: [Self; 3] = [Self::Off, Self::NotLooping, Self::All];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::NotLooping => Some("1"),
+            Self::All => Some("all"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Выкл (ролики играют, дефолт)",
+            Self::NotLooping => "Логотипы и интро (не зацикленные)",
+            Self::All => "Все (фон меню останется тёмным)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// Brightness of the final picture, in EV (`VICTORY_EXPOSURE`); the index is
+/// what the config keeps, so the struct stays comparable.
+pub const EXPOSURE_PRESETS: [(f32, &str); 9] = [
+    (-2.0, "-2 EV"),
+    (-1.5, "-1.5 EV"),
+    (-1.0, "-1 EV"),
+    (-0.5, "-0.5 EV"),
+    (0.0, "0 (без изменений, дефолт)"),
+    (0.5, "+0.5 EV"),
+    (1.0, "+1 EV"),
+    (1.5, "+1.5 EV"),
+    (2.0, "+2 EV"),
+];
+
+/// Look sensitivity while aiming an armed weapon (`VICTORY_ADS_SENS`).
+pub const ADS_SENS_PRESETS: [(f32, &str); 5] = [
+    (1.0, "1.0 (без изменений, дефолт)"),
+    (0.75, "0.75"),
+    (0.5, "0.5"),
+    (0.35, "0.35"),
+    (0.2, "0.2"),
+];
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FpsCap {
@@ -816,6 +990,23 @@ pub struct LauncherConfig {
     pub loop_report: bool,
     pub nvidia_shadow_replace: NvidiaShadowReplace,
     pub extra_env: String,
+    // Convenience round 3 (input / display / UX). Only what differs from the
+    // runtime default is emitted into the environment.
+    pub mouse_camera: MouseCameraMode,
+    pub first_person: bool,
+    pub keyboard_driving: bool,
+    pub vehicle_auto_center: VehicleAutoCenter,
+    pub lmb_melee: bool,
+    /// Index into [`ADS_SENS_PRESETS`].
+    pub ads_sens: u32,
+    /// Index into [`EXPOSURE_PRESETS`].
+    pub exposure: u32,
+    pub no_tearing: bool,
+    pub dark_title: DarkTitle,
+    pub skip_intro: bool,
+    pub skip_bink: SkipBink,
+    pub no_advisor: bool,
+    pub no_mods: bool,
 }
 
 impl Default for LauncherConfig {
@@ -897,6 +1088,19 @@ impl Default for LauncherConfig {
             loop_report: false,
             nvidia_shadow_replace: NvidiaShadowReplace::Auto,
             extra_env: String::new(),
+            mouse_camera: MouseCameraMode::Stick,
+            first_person: false,
+            keyboard_driving: false,
+            vehicle_auto_center: VehicleAutoCenter::On,
+            lmb_melee: false,
+            ads_sens: 0,
+            exposure: 4,
+            no_tearing: false,
+            dark_title: DarkTitle::Auto,
+            skip_intro: false,
+            skip_bink: SkipBink::Off,
+            no_advisor: false,
+            no_mods: false,
         }
     }
 }
@@ -1482,6 +1686,52 @@ impl LauncherConfig {
             env.insert("VICTORY_NVIDIA_SHADOW_REPLACE".into(), v.into());
         }
 
+        // Convenience round 3: emitted only when changed from the runtime
+        // default (unset = the title behaves as before).
+        if let Some(v) = self.mouse_camera.env_value() {
+            env.insert("VICTORY_MOUSE_CAMERA".into(), v.into());
+        }
+        if self.first_person {
+            env.insert("VICTORY_FIRST_PERSON".into(), "1".into());
+        }
+        if self.keyboard_driving {
+            env.insert("VICTORY_KEYBOARD_DRIVING".into(), "1".into());
+        }
+        if let Some(v) = self.vehicle_auto_center.env_value() {
+            env.insert("VICTORY_VEHICLE_AUTO_CENTER".into(), v.into());
+        }
+        if self.lmb_melee {
+            env.insert("VICTORY_LMB_MELEE".into(), "1".into());
+        }
+        if let Some((value, _)) = ADS_SENS_PRESETS.get(self.ads_sens as usize)
+            && *value != 1.0
+        {
+            env.insert("VICTORY_ADS_SENS".into(), value.to_string());
+        }
+        if let Some((value, _)) = EXPOSURE_PRESETS.get(self.exposure as usize)
+            && *value != 0.0
+        {
+            env.insert("VICTORY_EXPOSURE".into(), value.to_string());
+        }
+        if self.no_tearing {
+            env.insert("VICTORY_NO_TEARING".into(), "1".into());
+        }
+        if let Some(v) = self.dark_title.env_value() {
+            env.insert("VICTORY_DARK_TITLE".into(), v.into());
+        }
+        if self.skip_intro {
+            env.insert("VICTORY_SKIP_INTRO".into(), "1".into());
+        }
+        if let Some(v) = self.skip_bink.env_value() {
+            env.insert("VICTORY_SKIP_BINK".into(), v.into());
+        }
+        if self.no_advisor {
+            env.insert("VICTORY_NO_ADVISOR".into(), "1".into());
+        }
+        if self.no_mods {
+            env.insert("VICTORY_NO_MODS".into(), "1".into());
+        }
+
         // Toggleable Package F switches
         env.insert(
             "VICTORY_WC_NO_BACK".into(),
@@ -1958,6 +2208,19 @@ mod tests {
             loop_report: true,
             nvidia_shadow_replace: NvidiaShadowReplace::O3,
             extra_env: "FOO=bar; RUST_LOG=debug".into(),
+            mouse_camera: MouseCameraMode::Direct,
+            first_person: true,
+            keyboard_driving: true,
+            vehicle_auto_center: VehicleAutoCenter::Auto,
+            lmb_melee: true,
+            ads_sens: 3,
+            exposure: 2,
+            no_tearing: true,
+            dark_title: DarkTitle::Off,
+            skip_intro: true,
+            skip_bink: SkipBink::NotLooping,
+            no_advisor: true,
+            no_mods: true,
         };
         assert_eq!(cfg.wave4_enabled_count(), 10);
         let encoded = toml::to_string_pretty(&cfg).unwrap();
@@ -2741,5 +3004,83 @@ extra_env = ""
         assert!(status.summary().contains("FrameGen OK"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn convenience_round3_switches_emit_expected_env() {
+        // The defaults emit nothing: the title behaves as before.
+        let def = LauncherConfig::default().build_env(Path::new("."));
+        for key in [
+            "VICTORY_MOUSE_CAMERA",
+            "VICTORY_FIRST_PERSON",
+            "VICTORY_KEYBOARD_DRIVING",
+            "VICTORY_VEHICLE_AUTO_CENTER",
+            "VICTORY_LMB_MELEE",
+            "VICTORY_ADS_SENS",
+            "VICTORY_EXPOSURE",
+            "VICTORY_NO_TEARING",
+            "VICTORY_DARK_TITLE",
+            "VICTORY_SKIP_INTRO",
+            "VICTORY_SKIP_BINK",
+            "VICTORY_NO_ADVISOR",
+            "VICTORY_NO_MODS",
+        ] {
+            assert!(!def.contains_key(key), "{key} must not be emitted by default");
+        }
+
+        let cfg = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            mouse_camera: MouseCameraMode::Direct,
+            first_person: true,
+            keyboard_driving: true,
+            vehicle_auto_center: VehicleAutoCenter::Off,
+            lmb_melee: true,
+            ads_sens: 2,
+            exposure: 6,
+            no_tearing: true,
+            dark_title: DarkTitle::On,
+            skip_intro: true,
+            skip_bink: SkipBink::All,
+            no_advisor: true,
+            no_mods: true,
+            ..LauncherConfig::default()
+        };
+        let env = cfg.build_env(Path::new("."));
+        assert_eq!(env.get("VICTORY_MOUSE_CAMERA").map(String::as_str), Some("direct"));
+        assert_eq!(env.get("VICTORY_FIRST_PERSON").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_KEYBOARD_DRIVING").map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get("VICTORY_VEHICLE_AUTO_CENTER").map(String::as_str),
+            Some("off")
+        );
+        assert_eq!(env.get("VICTORY_LMB_MELEE").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_ADS_SENS").map(String::as_str), Some("0.5"));
+        assert_eq!(env.get("VICTORY_EXPOSURE").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_NO_TEARING").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_DARK_TITLE").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_SKIP_INTRO").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_SKIP_BINK").map(String::as_str), Some("all"));
+        assert_eq!(env.get("VICTORY_NO_ADVISOR").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_NO_MODS").map(String::as_str), Some("1"));
+
+        // The preset indices are clamped to the tables (out of range = default).
+        let odd = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            ads_sens: 99,
+            exposure: 99,
+            vehicle_auto_center: VehicleAutoCenter::Auto,
+            dark_title: DarkTitle::Off,
+            skip_bink: SkipBink::NotLooping,
+            ..LauncherConfig::default()
+        };
+        let odd_env = odd.build_env(Path::new("."));
+        assert!(!odd_env.contains_key("VICTORY_ADS_SENS"));
+        assert!(!odd_env.contains_key("VICTORY_EXPOSURE"));
+        assert_eq!(
+            odd_env.get("VICTORY_VEHICLE_AUTO_CENTER").map(String::as_str),
+            Some("auto")
+        );
+        assert_eq!(odd_env.get("VICTORY_DARK_TITLE").map(String::as_str), Some("0"));
+        assert_eq!(odd_env.get("VICTORY_SKIP_BINK").map(String::as_str), Some("1"));
     }
 }
