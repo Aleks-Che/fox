@@ -89,9 +89,24 @@
 | T-VISUAL1 | victory-gpu compose.rs/host.rs (no-tearing, exposure), victory-hle theme.rs/lifecycle (dark-title) | ✅ `c8bee9d` (solo): clippy 0, hle 241, gpu 672/1 предсущ. |
 | T-UX1 ч.1 | apps/victory advisor.rs/main.rs/nvprofile.rs (advisor XMP/EXPO+heap, NO_MODS) | ✅ `31dd7ca` (solo): victory 53+2 |
 | T-BINK | victory-hle bink.rs + run.rs SkipMovies (skip-intro/bink) | ✅ `b916e53` (solo): hle 243, victory 53+2 |
-| T-UX1 ч.2 | zip-logs, live-канал launcher→runtime | pending solo |
+| T-INPUT1 | gameinput: колесо→оружие, walk, puzzle-drag, taps (чистый HLE) | ✅ `35e6490` (solo): hle 252 (+8 тестов) |
+| firstperson | hle firstperson.rs (хук селектора камеры, F7) | ✅ `5149fd1` (solo): hle 253 |
+| T-UX1 ч.2 | apps/victory ziplogs.rs (`victory zip-logs`) | ✅ `4009612` (solo): victory 60 (+7 тестов) |
+| T-UX1 ч.3 | live-канал: hle live.rs + gpu ask_texture_detail pub + launcher live.rs | ✅ `f5b3ac6` (solo): hle 255, launcher 13; слайдер — в GUI-проходе |
+| T-INPUT2 остальное | vehicle: keyboard driving + auto-center + weapon-read (LMB melee/ADS) | ✅ `d789dd0` (solo): hle 261; flight-клавиши не портированы |
+| GUI-финал | launcher: вкладка «Удобства (раунд 3)», кнопки live-детализации и zip-logs | ✅ `e06fc00` (solo): launcher 14; clippy workspace 0 |
+| Релиз | `cargo build --release -p victory -p victory-launcher` | ✅ victory.exe 18 365 440 B, launcher 1 068 032 B; `victory --version` → `0.1.0 (e06fc00, 2026-12-11)` |
+| T-INPUT2 DualSense | adaptive triggers/lightbar/PS5 rumble + haptics (WASAPI) + touchpad | pending (см. ниже) |
 
-### Волна B (после A): T-BINK (skip-intro/bink, run.rs после T-INFRA), T-INPUT1 (gameinput без хуков: колесо/walk/puzzle/taps/haptics/touchpad)
-### Волна C (после A+B): T-INPUT2 (gameinput хуки: direct mouse camera, keyboard driving, vehicle, firstperson, LMB/ADS/flight, DualSense triggers), T-HUD (draw.rs viewport)
-### Волна D: T-HDR (host.rs composite RGBA8 + display.rs HDR10 + dxgi), T-PROMPTS (victory-formats gfx.rs + prompts ~4300)
-### Волна E: T-MAPMOUSE (gameinput ~15 сайтов), GUI-финал (новые флаги), полный workspace-гейт + релиз
+## Что осталось (следующая сессия)
+| Трек | Объём | Заметки |
+|---|---|---|
+| **T-MAPMOUSE** | ~1300 | `larp-hle/src/mapmouse.rs`: ~15 хук-сайтов карты (константы в c-input.md §3.5), handoff захвата мыши в `lifecycle`/`gameinput`; `VICTORY_MAP_MOUSE=full\|wheel\|0`. Самый плотный по хукам — делать после обкатки vehicle на риге |
+| **T-PROMPTS** | ~4300 | порт `larp-formats/gfx.rs` (35 КБ) в victory-formats + `larp-game/prompts/{hook,playstation,font}.rs` в victory-game; `string_assign` 0xEB_BA60 требует detour (у нас только callhook — проверить пролог), слот `movie_address_builder` 0x62F3388; `VICTORY_PROMPTS=auto\|keys\|playstation\|xbox` |
+| **T-HDR** | ~500 | блокер: composite форсит RGBA8 (`host.rs:15694`, сейчас снят только для exposure-only пути); `SetColorSpace1(G2084_P2020)`, EDID через `IDXGIOutput6`; нужно HDR-железо для проверки |
+| **DualSense** | ~2250 + haptics ~950 | триггеры/lightbar: подмена .data-слота `0x65F1CF0` + разбор effect-объектов тайтла (+0x10), 11-байтные payload'ы; notch и PS5-rumble — в victory-loader; haptics: хук микшера `0x4E59960` (свой трамплин) + WASAPI-плеер. Непроверяемо без пада |
+| **T-HUD** | ~300 | viewport-хук радарных draw'ов по хешам билда (каркас `draw.rs:6114`); experimental, нужна капчура-верификация |
+| **flight-клавиши** | ~400 | `flight_*`-строки controls-файла + `seat()==AircraftPilot`; не портированы вместе с vehicle |
+
+## Проверки на риге (отложены, машина без GPU)
+- mouse camera (1:1 ощущение), exposure/HDR, skip-intro/bink, firstperson (пешком/в машине), vehicle (seat, газ/тормоз, auto-center), advisor-вывод, live-канал (texture_detail), zip-logs (содержимое/редакция), B12 на 5090/617.42, холодный прогрев нового штампа кэша, все opt-in'ы раунда 2.
