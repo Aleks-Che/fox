@@ -418,6 +418,8 @@ pub fn run(
         unsafe { victory_hle::firstperson::install(image.base()) };
         // SAFETY: as above; the vehicle controls check the build hash themselves.
         unsafe { victory_hle::vehicle::install(&hash, image.base()) };
+        // SAFETY: as above; every map hook checks its prologue inside the image.
+        unsafe { victory_hle::mapmouse::install(image.base()) };
         // The launcher's live settings (`live.toml` beside us, `VICTORY_LIVE=0` off).
         victory_hle::live::start();
     }

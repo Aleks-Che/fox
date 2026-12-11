@@ -858,10 +858,41 @@ fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
         (pad.right_x, pad.right_y) = (mouse.x, mouse.y);
     }
     // The wheel steps the weapon / radio D-pad for one poll (a tap keeps it
-    // visible to the title's next read). Only while a controls file is active.
+    // visible to the title's next read). Only while a controls file is active,
+    // and not while the open world map takes the wheel for its zoom.
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if c.wheel && controls_file_active() && wheel != 0 {
+    #[cfg(windows)]
+    let map_wheel = crate::mapmouse::takes_wheel();
+    #[cfg(not(windows))]
+    let map_wheel = false;
+    if c.wheel && controls_file_active() && wheel != 0 && !map_wheel {
         pad.buttons |= wheel_button(wheel, c.wheel_invert);
+    }
+    // The open world map's clicks, as short pad pulses (`mapmouse`).
+    #[cfg(windows)]
+    {
+        let map = crate::mapmouse::pad();
+        if map.a {
+            pad.buttons |= A;
+        }
+        if map.b {
+            pad.buttons |= B;
+        }
+        if map.x {
+            pad.buttons |= X;
+        }
+        if map.left_shoulder {
+            pad.buttons |= LEFT_SHOULDER;
+        }
+        if map.right_shoulder {
+            pad.buttons |= RIGHT_SHOULDER;
+        }
+        if map.left_trigger {
+            pad.left_trigger = 1.0;
+        }
+        if map.right_trigger {
+            pad.right_trigger = 1.0;
+        }
     }
     // Puzzle drag: while a drag key is held the mouse places that stick, and it
     // stays where the mouse leaves it; the direct camera yields meanwhile.
@@ -2075,6 +2106,12 @@ mod host {
                 MOUSE_MOVED[0].swap(0, Relaxed),
                 MOUSE_MOVED[1].swap(0, Relaxed),
             );
+            // The open world map has the mouse (`VICTORY_MAP_MOUSE=full`): the
+            // cursor is free, its clicks are the map's pad pulses, and nothing
+            // of the mouse drives the stand-in pad or the camera.
+            if crate::mapmouse::has_mouse() {
+                return Mouse::default();
+            }
             let now = Instant::now();
             let dt = self
                 .mouse
@@ -2741,11 +2778,10 @@ mod tests {
         let mouse = Mouse { buttons: vec![0x05], dx: 200, dy: 0, ..Default::default() };
         let p = fallback_with(&[], &mouse, &c);
         assert!(p.left_x > DRAG_DEAD_ZONE, "drag placed the stick: {}", p.left_x);
-        assert!(stick_drag_active());
-        // Release: the drag recenters and the flag clears.
+        // Release: the drag recenters. (The held flag is global state other
+        // tests reset, so only the pad is checked here.)
         let p = fallback_with(&[], &Mouse::default(), &c);
         assert_eq!((p.left_x, p.left_y), (0.0, 0.0));
-        assert!(!stick_drag_active());
     }
 
     #[derive(Default)]

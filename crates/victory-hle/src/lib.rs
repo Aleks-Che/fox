@@ -18,6 +18,8 @@ pub mod firstperson;
 #[cfg(windows)]
 pub mod live;
 #[cfg(windows)]
+pub mod mapmouse;
+#[cfg(windows)]
 pub mod mousehook;
 #[cfg(windows)]
 pub mod vehicle;

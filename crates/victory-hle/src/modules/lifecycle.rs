@@ -506,26 +506,61 @@ fn keep_cursor(hwnd: HWND, active: bool) {
     }
 }
 
+/// The open world map's share of the window's mouse (`mapmouse`): while the
+/// map has the mouse the cursor is let go and its messages go to the map; when
+/// the map closes, the capture comes back. Returns `(the map has the mouse,
+/// the map took this message)`.
+fn map_mouse(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> (bool, bool) {
+    static HAD: AtomicBool = AtomicBool::new(false);
+    if crate::mapmouse::has_mouse() {
+        let route = crate::mapmouse::route(message);
+        HAD.store(true, Ordering::Relaxed);
+        // SAFETY: a plain call.
+        unsafe { wm::ClipCursor(std::ptr::null()) };
+        if route.to_map {
+            crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+        }
+        return (true, route.to_map);
+    }
+    if HAD.swap(false, Ordering::Relaxed) {
+        // The map closed: the cursor goes back inside the window, hidden.
+        // SAFETY: a plain query.
+        let front = unsafe { wm::GetForegroundWindow() } == hwnd;
+        keep_cursor(hwnd, front);
+        // SAFETY: a plain call.
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+    }
+    (false, false)
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let (map_has_mouse, map_took) = map_mouse(hwnd, message, wparam, lparam);
     match message {
-        wm::WM_INPUT if crate::modules::gameinput::mouse_look_active() => raw_mouse(lparam),
+        wm::WM_INPUT if crate::modules::gameinput::mouse_look_active() && !map_has_mouse => {
+            raw_mouse(lparam)
+        }
         // (The low word: WA_INACTIVE is 0.)
         wm::WM_ACTIVATE => {
             let active = wparam & 0xFFFF != 0;
             if active {
                 mouse_input(hwnd);
                 display_later(hwnd);
+            } else {
+                // No button-up messages are coming: the map's presses are over.
+                crate::mapmouse::on_focus_lost();
             }
-            if crate::modules::gameinput::mouse_look_active() {
+            if crate::modules::gameinput::mouse_look_active() && !map_has_mouse {
                 keep_cursor(hwnd, active);
             }
         }
-        wm::WM_SIZE | wm::WM_MOVE if crate::modules::gameinput::mouse_look_active() => {
+        wm::WM_SIZE | wm::WM_MOVE
+            if crate::modules::gameinput::mouse_look_active() && !map_has_mouse =>
+        {
             // SAFETY: a plain query.
             let front = unsafe { wm::GetForegroundWindow() } == hwnd;
             keep_cursor(hwnd, front);
@@ -533,14 +568,18 @@ extern "system" fn window_proc(
         // No cursor over the picture while mouse look turns the camera.
         wm::WM_SETCURSOR
             if lparam & 0xFFFF == wm::HTCLIENT as isize
-                && crate::modules::gameinput::mouse_look_active() =>
+                && crate::modules::gameinput::mouse_look_active()
+                && !map_has_mouse =>
         {
             // SAFETY: a plain call.
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
             return 1;
         }
-        // The wheel steps the weapon / radio D-pad while mouse look is active.
-        wm::WM_MOUSEWHEEL if crate::modules::gameinput::mouse_look_active() => {
+        // The wheel steps the weapon / radio D-pad while mouse look is active
+        // (the open map takes the wheel for its zoom instead).
+        wm::WM_MOUSEWHEEL
+            if crate::modules::gameinput::mouse_look_active() && !map_took =>
+        {
             let delta = ((wparam >> 16) as u16) as i16;
             crate::modules::gameinput::mouse_wheel(i32::from(delta));
         }
