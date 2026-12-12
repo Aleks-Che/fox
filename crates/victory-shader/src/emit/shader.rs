@@ -220,6 +220,8 @@ pub(crate) mod flags {
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
+    /// Inline ray queries (`crate::emit::sites`).
+    pub const RAYTRACING_TIER_1_1: u64 = 1 << 25;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
@@ -527,6 +529,32 @@ impl Shader {
         h
     }
 
+    /// The handle of the host ray-tracing structure `t<slot>` in [`ROOT_CBV_SPACE`]
+    /// (`crate::emit::sites::SLOT_RTAS`), made in the entry block.
+    pub fn rtas_handle(&mut self, slot: u8) -> V {
+        if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(slot));
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        // (shape 16: a ray-tracing acceleration structure — not a raw/structured buffer)
+        let h = self.annotate(block, h, 16, 0);
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        self.root_srvs.push((slot, h));
+        h
+    }
+
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
     /// `u<slot>` in [`ROOT_CBV_SPACE`].
     pub fn root_uav_handle(&mut self, slot: u8) -> V {
@@ -816,6 +844,17 @@ impl Shader {
                 let u = self.m.undef(p);
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
+                    // A host ray-tracing structure (`crate::emit::sites`): shape 16, its element
+                    // type (tag 0) i32 (4), as the HLSL compiler declares one.
+                    let rtas = super::sites::is_rtas_slot(slot);
+                    let (u, shape, extra) = if rtas {
+                        let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                        let p = self.m.ptr(ty);
+                        let extra = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
+                        (self.m.undef(p), 16, Some(self.m.md_node(extra)))
+                    } else {
+                        (u, 11, None)
+                    };
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
@@ -823,16 +862,16 @@ impl Shader {
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, shape)),
                         Some(i32c(&mut self, 0)),
-                        None,
+                        extra,
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
-                        dxil_kind: 11,
+                        dxil_kind: shape,
                     });
                 }
                 srvs = Some(self.m.md_node(list));
@@ -1100,6 +1139,9 @@ impl Shader {
         }
         if self.flags & flags::ATOMIC_HEAP64 != 0 {
             features |= 0x1000_0000;
+        }
+        if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
+            features |= 0x10_0000;
         }
         let sfi0 = features.to_le_bytes();
         let isg1 = container::signature(&self.inputs, true);

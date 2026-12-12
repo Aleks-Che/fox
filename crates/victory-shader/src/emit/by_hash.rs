@@ -43,6 +43,13 @@ pub(crate) mod write_only;
 /// [`rules_for`] of a program nothing applies to.
 pub const NO_RULES: [u8; 32] = [0; 32];
 
+/// The hash `c` is known by, as a number (the first 16 hex digits of the
+/// BLAKE3 of its container bytes, matching `sites::TABLE`).
+pub(super) fn hash(c: &Container) -> u64 {
+    let h = blake3::hash(c.raw);
+    u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
 /// B12: the title's `CS_ShadowRenderTiledCascades` compute program, by the
 /// 16 hex digits of its container's BLAKE3 (`with_program`'s format). The
 /// hash is not named anywhere in our tree, but the same title's container
@@ -199,6 +206,16 @@ fn scoped_buffer_store() -> &'static [u8; 32] {
 fn scoped_memory() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
     scoped_digest(&DIGEST, crate::SCOPED_MEMORY)
+}
+
+fn scoped_rayquery() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_RAYQUERY)
+}
+
+fn scoped_sites_plan() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_SITES_PLAN)
 }
 
 /// The program `translate` builds from a container: its first vertex, pixel,
@@ -424,24 +441,65 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     ) {
         any = true;
     }
+    // C2 HWRT: per-program ray-query sites (`emit/sites/table.rs`, tag 8) and
+    // scoped lowering/planning (`emit/rayquery.rs` and `emit/sites/plan.rs`,
+    // tag 21), keyed ONLY when `VICTORY_HW_RT=1` and the program is listed in
+    // `sites::TABLE`. Toggling `VICTORY_HW_RT` preserves every non-RT entry.
+    if feed_hw_rt(&mut f, self::hash(&c), super::sites::hw_rt(), scoped_rayquery(), scoped_sites_plan()) {
+        any = true;
+    }
 
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
+/// Feeds the C2 HWRT per-program site data (tag 8) and scoped subsystem
+/// digests (`SCOPED_RAYQUERY`, `SCOPED_SITES_PLAN`, tag 21) when `hw_rt` is on
+/// and `h` is listed in `sites::TABLE`. Returns whether anything was fed.
+fn feed_hw_rt(
+    f: &mut Feed,
+    h: u64,
+    hw_rt: bool,
+    rayquery_digest: &[u8; 32],
+    sites_plan_digest: &[u8; 32],
+) -> bool {
+    if !hw_rt || !super::sites::feed(h, f) {
+        return false;
+    }
+    f.u64(21);
+    f.bytes(rayquery_digest);
+    f.bytes(sites_plan_digest);
+    true
+}
+
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian,
 /// a list with its length first, bytes as they are.
-struct Feed(blake3::Hasher);
+pub(super) struct Feed(blake3::Hasher);
 
 impl Feed {
-    fn u64(&mut self, v: u64) {
+    pub(super) fn u64(&mut self, v: u64) {
         self.0.update(&v.to_le_bytes());
     }
 
-    fn usize(&mut self, v: usize) {
+    pub(super) fn usize(&mut self, v: usize) {
         self.u64(v as u64);
     }
 
-    fn bytes(&mut self, v: &[u8]) {
+    pub(super) fn u32(&mut self, v: u32) {
+        self.u64(u64::from(v));
+    }
+
+    pub(super) fn u8(&mut self, v: u8) {
+        self.u64(u64::from(v));
+    }
+
+    pub(super) fn list<T>(&mut self, items: &[T], mut each: impl FnMut(&mut Self, &T)) {
+        self.usize(items.len());
+        for item in items {
+            each(self, item);
+        }
+    }
+
+    pub(super) fn bytes(&mut self, v: &[u8]) {
         self.usize(v.len());
         self.0.update(v);
     }
@@ -542,5 +600,75 @@ mod tests {
         super::super::set_host_nvidia_shadow(true, Some(61742));
         assert_eq!(rules_for(b"not a container"), NO_RULES);
         super::super::set_host_nvidia_shadow(false, None);
+    }
+
+    /// C2 HWRT: `VICTORY_HW_RT` is registered in `SWITCHES`, off by default,
+    /// and every entry in `sites::TABLE` has a unique hash and consistent
+    /// lookup metadata.
+    #[test]
+    fn hw_rt_defaults_off_and_table_is_consistent() {
+        assert!(
+            super::super::switches().any(|s| s == "VICTORY_HW_RT"),
+            "VICTORY_HW_RT must be captured in SWITCHES"
+        );
+        if std::env::var_os("VICTORY_HW_RT").is_none() {
+            assert!(!super::super::sites::hw_rt(), "VICTORY_HW_RT must default to off");
+        }
+        let hashes = super::super::sites::table_hashes();
+        assert_eq!(hashes.len(), super::super::sites::PROGRAMS);
+        assert!(hashes.len() >= 7);
+        for (i, &h) in hashes.iter().enumerate() {
+            assert_ne!(h, 0);
+            assert!(super::super::sites::listed(h));
+            assert_eq!(super::super::sites::program(h), Some(i));
+            assert_eq!(super::super::sites::program_hash(i), Some(h));
+            assert!(
+                !hashes[..i].contains(&h),
+                "duplicate hash {h:#018x} in sites::TABLE"
+            );
+        }
+        let total = super::super::sites::sites_listed();
+        assert!(total > 0);
+        for n in 0..total {
+            assert!(super::super::sites::counter_site(n).is_some());
+            let k = super::super::sites::view_slot(n as u32).expect("view slot");
+            assert!(k < u32::from(super::super::sites::RTAS_VIEWS));
+        }
+    }
+
+    /// C2 HWRT scoped keying: when `VICTORY_HW_RT` is off, nothing is fed even
+    /// for listed RT programs; when on, ONLY listed RT programs receive tag 8
+    /// and the scoped `SCOPED_RAYQUERY` / `SCOPED_SITES_PLAN` digests, and
+    /// flipping either scoped digest changes ONLY listed programs.
+    #[test]
+    fn hw_rt_rules_key_only_listed_programs_when_enabled() {
+        let listed = super::super::sites::first_table_hash();
+        let unlisted = 0xdead_beef_cafe_babe;
+        assert!(!super::super::sites::listed(unlisted));
+        let rq = *scoped_rayquery();
+        let plan = *scoped_sites_plan();
+        let mut rq_flipped = rq;
+        rq_flipped[0] ^= 0xff;
+        let mut plan_flipped = plan;
+        plan_flipped[0] ^= 0xff;
+
+        let digest = |h: u64, on: bool, r: &[u8; 32], p: &[u8; 32]| -> Option<[u8; 32]> {
+            let mut f = Feed(blake3::Hasher::new());
+            feed_hw_rt(&mut f, h, on, r, p).then(|| *f.0.finalize().as_bytes())
+        };
+
+        // Off: neither listed nor unlisted carries any HWRT rule.
+        assert_eq!(digest(listed, false, &rq, &plan), None);
+        assert_eq!(digest(unlisted, false, &rq, &plan), None);
+
+        // On: unlisted still carries none; listed gets a digest sensitive to
+        // both SCOPED_RAYQUERY and SCOPED_SITES_PLAN.
+        assert_eq!(digest(unlisted, true, &rq, &plan), None);
+        assert_eq!(digest(unlisted, true, &rq_flipped, &plan), None);
+        assert_eq!(digest(unlisted, true, &rq, &plan_flipped), None);
+
+        let base = digest(listed, true, &rq, &plan).expect("listed hash must feed");
+        assert_ne!(base, digest(listed, true, &rq_flipped, &plan).expect("rq flip"));
+        assert_ne!(base, digest(listed, true, &rq, &plan_flipped).expect("plan flip"));
     }
 }

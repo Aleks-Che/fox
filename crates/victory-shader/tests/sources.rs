@@ -67,6 +67,8 @@ const SCOPED: &[&str] = &[
     "emit/lower/pair.rs",
     "emit/lower/round16.rs",
     "emit/own_bits.rs",
+    "emit/rayquery.rs",
+    "emit/sites/plan.rs",
     "emit/water_tile_append.rs",
 ];
 
@@ -123,8 +125,8 @@ fn sources_holds_every_source_but_the_data_entries_once() {
         let in_aux = aux.iter().any(|s| *s == text);
         if text.starts_with(DATA_ENTRIES) {
             assert!(
-                name.starts_with("emit/by_hash/"),
-                "{name}: data entries outside `emit/by_hash/`"
+                name.starts_with("emit/by_hash/") || name == "emit/sites/table.rs",
+                "{name}: data entries outside `emit/by_hash/` and `emit/sites/table.rs`"
             );
             assert!(
                 !in_core && !in_scoped && !in_aux,
@@ -182,6 +184,8 @@ fn core_reaches_scoped_only_at_known_sites() {
     const PATTERNS: &[&str] = &[
         "own_bits::",
         "intersect::",
+        "rayquery::",
+        "self.synthetic(",
         "pair::",
         "cube_array::",
         "cube_arrays(",
@@ -200,6 +204,9 @@ fn core_reaches_scoped_only_at_known_sites() {
         "mod cube_array;",
         "pub(super) mod pair;",
         "pub(super) mod intersect;",
+        "pub(super) mod rayquery;",
+        "mod plan;",
+        "plan::",
         "use cube_array::cube_arrays;",
     ];
 
@@ -214,6 +221,7 @@ fn core_reaches_scoped_only_at_known_sites() {
         if SCOPED.contains(&name.as_str())
             || AUX.contains(&name.as_str())
             || name.starts_with("emit/by_hash/")
+            || name == "emit/sites/table.rs"
             || text.starts_with(DATA_ENTRIES)
         {
             continue;
@@ -231,6 +239,7 @@ fn core_reaches_scoped_only_at_known_sites() {
 
     let expected_refs: Vec<(String, String)> = vec![
         ("emit/lower.rs", "pub(super) mod intersect;"),
+        ("emit/lower.rs", "pub(super) mod rayquery;"),
         ("emit/lower.rs", "mod round16;"),
         ("emit/lower.rs", "mod buffer_store;"),
         ("emit/lower.rs", "mod memory;"),
@@ -238,6 +247,7 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "mod minmax;"),
         ("emit/lower.rs", "mod cube_array;"),
         ("emit/lower.rs", "use cube_array::cube_arrays;"),
+        ("emit/lower.rs", "ray_queries: HashMap<u32, rayquery::OpenQuery>,"),
         ("emit/lower.rs", "own_bits: super::own_bits::OwnBits,"),
         ("emit/lower.rs", "mode16: round16::Mode,"),
         ("emit/lower.rs", "s.lds_dwords += (9 + pair::AREA_DWORDS) * pair_waves;"),
@@ -251,6 +261,7 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "round16::Mode::Explicit(0) => self.f16_nearest(f),"),
         ("emit/lower.rs", "round16::Mode::Explicit(3) => self.f16_toward_zero(f),"),
         ("emit/lower.rs", "None if op == \"sub_u32\" => self.lds_sub(p, v0),"),
+        ("emit/lower.rs", "return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));"),
         ("emit/lower.rs", "\"v_max_f32\" => self.max_min(true, a, bb),"),
         ("emit/lower.rs", "_ => self.max_min(false, a, bb),"),
         ("emit/lower.rs", "let t = self.max_min(true, a, bb);"),
@@ -279,6 +290,9 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/mod.rs", "water_tile_append::rewrite(&mut native)?;"),
         ("emit/mod.rs", "if several && !wide_on && !wide_off && lower::pair::pair_allowed() {"),
         ("emit/mod.rs", "if groups && lower::pair::pair_allowed() && cs.threads.iter().product::<u32>() % 64 == 0"),
+        ("emit/sites.rs", "mod plan;"),
+        ("emit/sites.rs", "pub(crate) use plan::note;"),
+        ("emit/sites.rs", "plan::substituted(c, native, p)"),
     ]
     .into_iter()
     .map(|(f, s)| (f.to_owned(), s.to_owned()))
@@ -301,13 +315,15 @@ fn core_reaches_scoped_only_at_known_sites() {
         "SCOPED_ROUND16",
         "SCOPED_BUFFER_STORE",
         "SCOPED_MEMORY",
+        "SCOPED_RAYQUERY",
+        "SCOPED_SITES_PLAN",
     ] {
         assert!(
             rules.contains(name),
             "{name} is not fed in `rules_for`: its programs would keep stale translations"
         );
     }
-    assert_eq!(victory_shader::scoped_sources().len(), 9);
+    assert_eq!(victory_shader::scoped_sources().len(), 11);
 }
 
 /// Only a module its parent declares for tests (or a submodule of one) is

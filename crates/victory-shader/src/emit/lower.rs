@@ -28,6 +28,9 @@ mod descriptor_data;
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
 pub(super) mod intersect;
+/// Host ray queries in place of structure walks (`emit::sites`), a child module likewise.
+#[path = "rayquery.rs"]
+pub(super) mod rayquery;
 mod round16;
 
 /// DexNom PR 62's size handle (AMD compiler crash on RDNA 4).
@@ -440,6 +443,9 @@ struct Lower<'a> {
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
+    /// The queries of the sites with a candidate body, by site ordinal
+    /// ([`rayquery::OpenQuery`]).
+    ray_queries: HashMap<u32, rayquery::OpenQuery>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -1838,6 +1844,7 @@ impl<'a> Lower<'a> {
             marked_slots: HashMap::new(),
             pending_marks: Vec::new(),
             strides: HashMap::new(),
+            ray_queries: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -7043,6 +7050,9 @@ impl<'a> Lower<'a> {
             && super::builder_fences();
         if ordered && !uav_barrier_emitted {
             self.memory_fence();
+        }
+        if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
+            return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
         }
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),

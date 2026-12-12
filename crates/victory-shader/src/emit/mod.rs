@@ -118,6 +118,7 @@ mod rect;
 mod sample_offsets_tests;
 mod sampler;
 mod shader;
+pub mod sites;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
@@ -155,6 +156,9 @@ pub use shader::{
     LOOP_REPORT_ENTRIES, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MEMORY_REFUSED, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_CODE_TABLE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, SLOT_WAVE_SCRATCH, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_GROUPS_X, USER_GROUPS_Y, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK, WAVE_SCRATCH_BYTES,
     constants_raw, loop_report_read, loop_report_slot, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+};
+pub use sites::{
+    RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, hw_rt, is_rtas_slot, set_host_hw_rt,
 };
 
 /// Whether atomic subtractions are written as compare-exchange loops
@@ -694,6 +698,40 @@ impl HostShader {
     pub fn uses_wave_scratch(&self) -> bool {
         self.root_uavs.contains(&SLOT_WAVE_SCRATCH)
     }
+
+    /// Whether the shader queries at least one host ray-tracing acceleration
+    /// structure (`t<SLOT_RTAS + k>` in [`ROOT_CBV_SPACE`]).
+    pub fn uses_rtas(&self) -> bool {
+        self.root_srvs.iter().any(|&s| sites::is_rtas_slot(s))
+    }
+
+    /// Whether the shader records hardware ray-query candidate/hit counters
+    /// and samples to `u<SLOT_RT_COUNTS>` in [`ROOT_CBV_SPACE`].
+    pub fn uses_rt_counts(&self) -> bool {
+        self.root_uavs.contains(&sites::SLOT_RT_COUNTS)
+    }
+
+    /// For each host structure view `k` (`0..RTAS_VIEWS`), the title root
+    /// parameter slot and table dword named by `USER_RTAS + k` in
+    /// [`HostShader::user_data`], if this shader queries view `k`.
+    pub fn rtas_user_data(&self) -> [Option<(u8, u32)>; sites::RTAS_VIEWS as usize] {
+        std::array::from_fn(|k| {
+            self.user_data
+                .iter()
+                .find(|u| u.root == RootType::Other(sites::USER_RTAS + k as u32))
+                .map(|u| (u.slot, u.dword))
+        })
+    }
+}
+
+/// Whether [`translate`] of `container` can differ between builds with and
+/// without the `diagnostics` feature: in a diagnostics build with
+/// `VICTORY_HW_RT=1`, for a program with a site with a candidate body in
+/// [`sites`]' table, which such a build counts ([`sites::counted`]).
+pub fn differs_by_diagnostics(container: &[u8]) -> bool {
+    sites::hw_rt()
+        && sites::counted()
+        && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
 /// One dword of user data and the root parameter that fills it.
@@ -772,13 +810,30 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
         water_tile_append::rewrite(&mut native)?;
     }
     let p = crate::spill::build(&native)?;
+    // C2 HWRT: host inline ray queries in place of listed console structure
+    // walks (`VICTORY_HW_RT=1`, `emit::sites`); falls back to the software
+    // BVH walks if disabled, unlisted, or if substitution/translation fails.
+    if let Some(q) = sites::substituted(&c, &native, &p) {
+        match translate_built(&c, &native, &q) {
+            Ok(shader) => return Ok(shader),
+            Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
+        }
+    }
+    translate_built(&c, &native, &p)
+}
+
+fn translate_built(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
+    let st = structure::structure(p);
+    let res = resource::track(p, &native.layout, native.stage, st.as_ref().ok())?;
+    let io = io::raise(p, native)?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    emit(c, native, p, &st, &io, &res)
 }
 
 /// Meet sites the face-relocation compute emitted, or 0 before it is translated.

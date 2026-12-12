@@ -44,6 +44,8 @@ pub(crate) const SCOPED_MINMAX: &str = include_str!("emit/lower/minmax.rs");
 pub(crate) const SCOPED_ROUND16: &str = include_str!("emit/lower/round16.rs");
 pub(crate) const SCOPED_BUFFER_STORE: &str = include_str!("emit/lower/buffer_store.rs");
 pub(crate) const SCOPED_MEMORY: &str = include_str!("emit/lower/memory.rs");
+pub(crate) const SCOPED_RAYQUERY: &str = include_str!("emit/rayquery.rs");
+pub(crate) const SCOPED_SITES_PLAN: &str = include_str!("emit/sites/plan.rs");
 
 /// The translator's core sources, by which translations kept on disk tell
 /// whether this translator made them (`victory-gpu`'s `shader_cache`): a
@@ -77,6 +79,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/mod.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
+        include_str!("emit/sites.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/wave.rs"),
         include_str!("fold.rs"),
@@ -107,6 +110,8 @@ pub fn scoped_sources() -> &'static [&'static str] {
         SCOPED_ROUND16,
         SCOPED_BUFFER_STORE,
         SCOPED_MEMORY,
+        SCOPED_RAYQUERY,
+        SCOPED_SITES_PLAN,
     ]
 }
 

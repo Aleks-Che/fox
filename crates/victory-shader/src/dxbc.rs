@@ -61,6 +61,9 @@ pub struct Container<'a> {
     pub digest: [u8; 16],
     pub version: (u16, u16),
     pub parts: Vec<Part<'a>>,
+    /// The container's bytes (`total` of them): what the hash a program is
+    /// known by (`emit::by_hash::hash`) is taken of.
+    pub raw: &'a [u8],
 }
 
 const HEADER_SIZE: usize = 0x20;
@@ -111,6 +114,7 @@ impl<'a> Container<'a> {
             digest,
             version,
             parts,
+            raw: data,
         })
     }
 
