@@ -388,6 +388,13 @@ pub(crate) struct Stage {
     pub(crate) code_table: u64,
     /// Precomputed: whether this stage binds `SLOT_MEMORY`.
     pub(crate) uses_memory: bool,
+    /// Precomputed: whether this stage binds at least one hardware RTAS slot (`t245..=t248`).
+    pub(crate) uses_rtas: bool,
+    /// Precomputed: for each host RTAS view `k` (`0..RTAS_VIEWS`), the title root
+    /// parameter slot and descriptor-table dword named by `USER_RTAS + k`.
+    pub(crate) structure_user: [Option<(u8, u32)>; victory_shader::emit::RTAS_VIEWS as usize],
+    /// Precomputed: whether this stage is in `sites::TABLE` but translated without RTAS slots.
+    pub(crate) walks_listed: bool,
     /// Precomputed bitmask of title root slots `< 128` that carry a
     /// `USER_VIEW_BIAS` user-data word (avoids per-draw linear scans).
     pub(crate) biased_srvs: u128,
@@ -585,6 +592,7 @@ impl HostPipeline {
                     biased_srvs |= 1u128 << u.slot;
                 }
             }
+            let uses_rtas = t.uses_rtas();
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -593,6 +601,11 @@ impl HostPipeline {
                 root_uavs: Vec::new(),
                 code_table: 0,
                 uses_memory: t.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY),
+                uses_rtas,
+                structure_user: t.rtas_user_data(),
+                walks_listed: !uses_rtas
+                    && u64::from_str_radix(&shader.hash, 16)
+                        .is_ok_and(victory_shader::emit::sites::listed),
                 biased_srvs,
             };
             if !t.code_table.is_empty() {
@@ -642,12 +655,14 @@ impl HostPipeline {
                             || slot == victory_shader::emit::SLOT_PAIR_MISSES
                             || slot == victory_shader::emit::SLOT_SAMPLED
                             || slot == victory_shader::emit::SLOT_WAVE_SCRATCH
+                            || slot == victory_shader::emit::SLOT_RT_COUNTS
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
                             || slot == victory_shader::emit::SLOT_VIEW_ADDRESSES
                             || slot == victory_shader::emit::SLOT_MEMORY
                             || slot == victory_shader::emit::SLOT_CODE_TABLE
+                            || victory_shader::emit::is_rtas_slot(slot)
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV)
                         && !ours
@@ -685,11 +700,14 @@ impl HostPipeline {
                         continue;
                     }
                     out.push((slot, params.len() as u32));
-                    let flags = if !uav && ours {
+                    let rtas = !uav && victory_shader::emit::is_rtas_slot(slot);
+                    let flags = if !uav && ours && !rtas {
                         // Host-managed metadata SRVs (`SLOT_STRIDES`,
                         // `SLOT_TABLE_STRIDES`, `SLOT_VIEW_ADDRESSES`,
                         // `SLOT_MEMORY`, `SLOT_CODE_TABLE`) are updated only
                         // before submission, never written during execution.
+                        // TLAS root SRVs (`SLOT_RTAS..+RTAS_VIEWS`) can be built
+                        // on the same command list, so they stay DATA_VOLATILE.
                         D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                     } else {
                         D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE

@@ -11,20 +11,47 @@ use crate::host::Host;
 
 // The root signature is made by `root_signature`, not taken from the shader:
 // under Wine `D3DCompile` is vkd3d-shader's, which embeds no `[RootSignature]`.
-const SOURCE: &str = r#"
+pub(crate) const SOURCE: &str = r#"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
-// `single`: one plane (the picture fitted into bars): no interface over it.
+// `single`: one plane (the picture fitted into bars or exposure-only): no interface over it.
 // `exposure_mul`: 2^EV brightness on the scene in linear light (1.0 = off);
 // the interface plane is never multiplied, so the HUD keeps its brightness.
-cbuffer Fit : register(b0) { float2 span; uint fitted; uint single; float exposure_mul; };
+// `paper_white_nits`: SDR interface white level in nits when presenting HDR10.
+// `flags`: bit 0 = HDR10 PQ scene/output, bit 1 = `over` is SDR sRGB/BT.709 needing BT.2020/PQ conversion.
+cbuffer Fit : register(b0) {
+    float2 span;
+    uint fitted;
+    uint single;
+    float exposure_mul;
+    float paper_white_nits;
+    uint flags;
+};
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 V vs(uint id : SV_VertexID) {
     V v;
     v.uv = float2((id << 1) & 2, id & 2);
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
+}
+float3 pq_to_linear(float3 pq) {
+    float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
+    float3 num = max(p - 0.8359375, 0.0);
+    float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
+    return pow(num / den, 1.0 / 0.1593017578125) * 10000.0;
+}
+float3 linear_to_pq(float3 nits) {
+    float3 y = saturate(nits / 10000.0);
+    float3 p = pow(y, 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
+float3 bt709_to_bt2020(float3 c) {
+    return float3(
+        0.6274039 * c.r + 0.3292830 * c.g + 0.0433131 * c.b,
+        0.0690973 * c.r + 0.9195404 * c.g + 0.0113623 * c.b,
+        0.0163914 * c.r + 0.0880133 * c.g + 0.8955953 * c.b
+    );
 }
 float4 ps(V v) : SV_Target {
     float2 uv = v.uv;
@@ -34,6 +61,28 @@ float4 ps(V v) : SV_Target {
         uv = (uv - offset) / span;
     }
     float4 s = scene.SampleLevel(smooth_, uv, 0);
+    if ((flags & 1u) != 0u) {
+        if (single != 0) {
+            if (exposure_mul != 1.0) {
+                s.rgb = linear_to_pq(pq_to_linear(s.rgb) * exposure_mul);
+            }
+            return float4(saturate(s.rgb), 1);
+        }
+        float4 o = over.SampleLevel(smooth_, uv, 0);
+        if (exposure_mul == 1.0 && all(o == 0.0)) {
+            return float4(saturate(s.rgb), 1);
+        }
+        float3 s_nits = pq_to_linear(s.rgb) * exposure_mul;
+        float3 o_nits;
+        if ((flags & 2u) != 0u) {
+            float3 lin709 = pow(saturate(o.rgb), 2.2);
+            o_nits = bt709_to_bt2020(lin709) * paper_white_nits;
+        } else {
+            o_nits = pq_to_linear(o.rgb);
+        }
+        float a = saturate(o.a);
+        return float4(linear_to_pq(o_nits + s_nits * (1.0 - a)), 1);
+    }
     // Brightness in linear light (not gamma-space, which would shift the
     // midtones): decode, multiply, re-encode. +EV clips highlights, -EV goes
     // to black, as on the console's own exposure control.
@@ -109,8 +158,19 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<Vec<u8>> {
     crate::host::compile(SOURCE, entry, target)
 }
 
+/// Flags passed to the composer pixel shader (`cbuffer Fit::flags`).
+/// Bit 0: HDR10 PQ scene/output.
+/// Bit 1: overlay plane is SDR sRGB/BT.709 needing BT.2020/PQ conversion at paper white.
+fn compose_flags(hdr: bool, single: bool, over_format: DXGI_FORMAT) -> u32 {
+    if !hdr {
+        return 0;
+    }
+    let sdr_overlay = !single && over_format != DXGI_FORMAT_R10G10B10A2_UNORM;
+    1 | if sdr_overlay { 2 } else { 0 }
+}
+
 /// The composer's root signature: the two planes as a table of two SRVs at
-/// t0 for the pixel shader, four root constants at b0 (`Fit`), and a linear,
+/// t0 for the pixel shader, seven root constants at b0 (`Fit`), and a linear,
 /// clamping sampler at s0.
 fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
     let range = D3D12_DESCRIPTOR_RANGE1 {
@@ -132,7 +192,7 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
         D3D12_ROOT_PARAMETER1 {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
             Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 5 },
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 7 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
@@ -289,12 +349,15 @@ impl Composer {
             // One plane given as both (the picture fitted into bars, with no
             // interface plane): none is blended over it.
             let single = planes[0].0.as_raw() == planes[1].0.as_raw();
+            let flags = compose_flags(crate::hdr::hdr_active(), single, planes[1].1);
             let fit = [
                 span[0].to_bits(),
                 span[1].to_bits(),
                 u32::from(span != [1.0, 1.0]),
                 u32::from(single),
                 exposure_mul().to_bits(),
+                crate::hdr::paper_white().to_bits(),
+                flags,
             ];
             list.SetGraphicsRoot32BitConstants(1, fit.len() as u32, fit.as_ptr().cast(), 0);
             list.IASetPrimitiveTopology(
@@ -477,7 +540,10 @@ mod tests {
 
 #[cfg(test)]
 mod fit_tests {
-    use super::{compile, fit_rect, fit_span};
+    use super::{Composer, SOURCE, compile, compose_flags, fit_rect, fit_span};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+    };
     use windows::core::s;
 
     #[test]
@@ -503,8 +569,31 @@ mod fit_tests {
     }
 
     #[test]
+    fn compose_flags_cover_sdr_and_hdr_combinations() {
+        assert_eq!(compose_flags(false, true, DXGI_FORMAT_R8G8B8A8_UNORM), 0);
+        assert_eq!(compose_flags(false, false, DXGI_FORMAT_R8G8B8A8_UNORM), 0);
+        assert_eq!(compose_flags(true, true, DXGI_FORMAT_R10G10B10A2_UNORM), 1);
+        assert_eq!(compose_flags(true, false, DXGI_FORMAT_R8G8B8A8_UNORM), 3);
+        assert_eq!(compose_flags(true, false, DXGI_FORMAT_B8G8R8A8_UNORM), 3);
+        assert_eq!(compose_flags(true, false, DXGI_FORMAT_R10G10B10A2_UNORM), 1);
+    }
+
+    #[test]
+    fn compose_source_matches_shader_sources() {
+        assert_eq!(SOURCE, crate::shader_sources::COMPOSE);
+    }
+
+    #[test]
     fn presentation_shaders_compile() {
         compile(s!("vs"), s!("vs_5_1")).unwrap();
         compile(s!("ps"), s!("ps_5_1")).unwrap();
+    }
+
+    #[test]
+    fn composer_builds_for_hdr10_format() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        Composer::new(host, DXGI_FORMAT_R10G10B10A2_UNORM).unwrap();
     }
 }

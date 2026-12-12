@@ -694,6 +694,10 @@ pub(crate) struct State {
     host_targets: Option<([TargetKey; 8], u8, Option<TargetKey>)>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
+    /// Tracks whether HUD draws belong to the radar stencil group (`hud_layout`).
+    hud_radar_group: u8,
+    /// Scratch buffer for HUD-mapped scissor rects, reused across draws (`hud_layout`).
+    hud_scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
@@ -725,10 +729,6 @@ pub(crate) struct State {
     /// on repeated PSO switches within the same list.
     bound_psos: [usize; 16],
     bound_pso_next: u8,
-    /// Cached `(title_pso, host_pso_ptr)` for the currently bound `self.pipeline`
-    /// only (cleared whenever `self.pipeline` changes, on `reset`, or `replay`),
-    /// avoiding repeated `pipeline::host_pipeline` checks across consecutive draws.
-    resolved_pipeline: (usize, usize),
     /// Graphics, compute.
     host_roots: [usize; 2],
     host_heaps: [usize; 2],
@@ -1700,6 +1700,8 @@ impl State {
         self.host_targets = None;
         self.viewports.clear();
         self.scissors.clear();
+        self.hud_radar_group = 0;
+        self.hud_scissors.clear();
         self.blend = None;
         self.stencil = None;
         self.depth_bounds = None;
@@ -1713,7 +1715,6 @@ impl State {
         self.host_pipeline = 0;
         self.bound_psos = [0; 16];
         self.bound_pso_next = 0;
-        self.resolved_pipeline = (0, 0);
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
@@ -1750,7 +1751,6 @@ impl State {
     /// allocations and tables needed by previously recorded commands.
     pub(crate) fn clear_state(&mut self, pipeline: This) {
         self.pipeline = pipeline as usize;
-        self.resolved_pipeline = (0, 0);
         self.heaps = [0; 2];
         self.graphics.clear();
         self.compute.clear();
@@ -1767,6 +1767,8 @@ impl State {
         self.host_targets = None;
         self.viewports.clear();
         self.scissors.clear();
+        self.hud_radar_group = 0;
+        self.hud_scissors.clear();
         self.blend = None;
         self.stencil = None;
         self.depth_bounds = None;
@@ -1820,29 +1822,16 @@ impl State {
         if self.pipeline != next {
             self.rebound(OTHERS, true);
             self.pipeline = next;
-            self.resolved_pipeline = (0, 0);
         }
     }
 
-    /// Resolves `self.pipeline` to its host pipeline, caching hits for the
-    /// currently bound title pipeline only (cleared on `set_pipeline`, `reset`,
-    /// and `replay`). Never caches `None` so pending pipelines pick up readiness.
+    /// Resolves `self.pipeline` via the lock-free `OnceLock` lookup in
+    /// [`crate::pipeline::host_pipeline`], so a released and reused title
+    /// pipeline address can never produce a stale pointer or bypass
+    /// [`crate::pipeline::is_skipped`].
     #[inline]
-    fn current_pipeline<'a>(&mut self) -> Option<&'a HostPipeline> {
-        let title = self.pipeline;
-        if title == 0 {
-            return None;
-        }
-        if self.resolved_pipeline.0 == title && self.resolved_pipeline.1 != 0 {
-            // SAFETY: `resolved_pipeline` is cleared whenever `self.pipeline`
-            // changes (`set_pipeline`, `reset`, `replay`), so this points to
-            // the same live `HostPipeline` that `crate::pipeline::host_pipeline`
-            // returned for this currently bound title pipeline.
-            return Some(unsafe { &*(self.resolved_pipeline.1 as *const HostPipeline) });
-        }
-        let p = crate::pipeline::host_pipeline(title as This)?;
-        self.resolved_pipeline = (title, std::ptr::from_ref(p) as usize);
-        Some(p)
+    fn current_pipeline<'a>(&self) -> Option<&'a HostPipeline> {
+        crate::pipeline::host_pipeline(self.pipeline as This)
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -2112,7 +2101,6 @@ impl State {
         self.host_pipeline = 0;
         self.bound_psos = [0; 16];
         self.bound_pso_next = 0;
-        self.resolved_pipeline = (0, 0);
         self.host_roots = [0; 2];
         self.clear_root_bindings(false);
         self.clear_root_bindings(true);
@@ -2223,6 +2211,11 @@ impl State {
                 _ => 0,
             };
         }
+        if kind.wrapping_sub(victory_shader::emit::USER_RTAS) < u32::from(victory_shader::emit::RTAS_VIEWS) {
+            // Host TLAS view marker for inline ray queries (`bind_grid` binds `t<SLOT_RTAS + k>`);
+            // the shader does not read this user-data dword.
+            return 0;
+        }
         if kind != USER_VIEW_ADDRESS && kind != USER_VIEW_ADDRESS + 1 {
             once!(kind, "a shader reads a host value this build does not know");
             return 0;
@@ -2258,6 +2251,17 @@ impl State {
                 .unwrap_or(0),
             _ => 0,
         }
+    }
+
+    /// The title address of the ray-tracing acceleration structure named by the
+    /// SRV at dword `dword` of the descriptor table in root slot `slot`.
+    fn structure_view_address(&self, compute: bool, slot: u8, dword: u32) -> Option<u64> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        crate::descriptor::view(table + u64::from(dword) * 4)
+            .as_ref()
+            .and_then(crate::bvh::structure_view)
     }
 
     /// For a shader that reads title memory by address
@@ -2726,6 +2730,18 @@ impl State {
         prof_end(PROF_PIPE, t_pipe);
         for stage in &p.stages {
             let t = stage.translated();
+            if crate::bvh::active() {
+                #[cfg(feature = "diagnostics")]
+                if stage.uses_memory || stage.uses_rtas {
+                    crate::bvh::walker_bound(&stage.shader.hash);
+                }
+                if stage.walks_listed {
+                    crate::rt::walks_bound(&stage.shader.hash);
+                }
+                if stage.uses_memory && !stage.uses_rtas {
+                    crate::rt::walks_unbuilt(&stage.shader.hash);
+                }
+            }
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
@@ -2834,6 +2850,18 @@ impl State {
                         if let Some(m) = &memory {
                             self.set_root_srv(l, compute, param, m.directory);
                         }
+                        continue;
+                    }
+                    if srv && victory_shader::emit::is_rtas_slot(slot) {
+                        // Ours: host TLAS GPU virtual address for inline hardware ray queries.
+                        let k = u32::from(slot - victory_shader::emit::SLOT_RTAS);
+                        let title = stage.structure_user[k as usize]
+                            .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
+                        let Some(gpu) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
+                            prof_end(PROF_ROOTS, t_roots);
+                            return false;
+                        };
+                        self.set_root_srv(l, compute, param, gpu);
                         continue;
                     }
                     if srv && slot == victory_shader::emit::SLOT_CODE_TABLE {
@@ -2959,6 +2987,15 @@ impl State {
                     {
                         self.set_root_uav(l, true, param, gpu);
                     }
+                    continue;
+                }
+                if slot == victory_shader::emit::SLOT_RT_COUNTS {
+                    // Ours: hardware ray-query diagnostic counters & hit samples (`crate::rt`).
+                    let Some(gpu) = crate::rt::counters(list) else {
+                        prof_end(PROF_ROOTS, t_roots);
+                        return false;
+                    };
+                    self.set_root_uav(l, compute, param, gpu);
                     continue;
                 }
                 if slot == victory_shader::emit::SLOT_FAULTS {
@@ -4464,7 +4501,7 @@ impl State {
         use crate::host::rtstamps::Kind;
         if crate::pipeline::is_builder(self.pipeline as This) {
             Kind::Builder
-        } else if p.stages.iter().any(|s| s.translated().host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY)) {
+        } else if p.stages.iter().any(|s| s.uses_memory || s.uses_rtas) {
             Kind::Walks
         } else {
             Kind::Other
@@ -6051,11 +6088,17 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
-            let frontend = if count == 3 && instances == 1 {
-                self.native_frontend_viewport()
-            } else {
-                None
-            };
+            let hud = self.hud_viewport();
+            let frontend = hud.or_else(|| {
+                if count == 3 && instances == 1 {
+                    self.native_frontend_viewport()
+                } else {
+                    None
+                }
+            });
+            if let Some(viewport) = hud {
+                self.set_hud_scissors(list, viewport);
+            }
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
@@ -6066,6 +6109,9 @@ impl State {
                     .DrawInstanced(count, instances, from, first_instance)
             };
             prof_end(PROF_API, t_api);
+            if hud.is_some() && !self.scissors.is_empty() {
+                scissors(list, &self.scissors);
+            }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -6102,6 +6148,87 @@ impl State {
             return;
         }
         crate::streamline::before_target_draw(list, target as This, p, triangle);
+    }
+
+    /// Maps title scissors into `viewport` for HUD layout overrides.
+    /// Ported from larp-main (`crates/larp-gpu/src/draw.rs`, GPL-3.0-or-later).
+    fn set_hud_scissors(&mut self, list: &HostList, viewport: D3D12_VIEWPORT) {
+        if self.scissors.is_empty() {
+            return;
+        }
+        map_hud_scissors_into(&mut self.hud_scissors, &self.scissors, viewport);
+        scissors(list, &self.hud_scissors);
+    }
+
+    /// Experimental radar placement and scale (`VICTORY_HUD_PLACEMENT`,
+    /// `VICTORY_HUD_SCALE`) on native ultrawide / custom outputs.
+    /// Ported from larp-main (`crates/larp-gpu/src/draw.rs`, GPL-3.0-or-later).
+    fn hud_viewport(&mut self) -> Option<D3D12_VIEWPORT> {
+        if !crate::hud_layout::active() {
+            return None;
+        }
+        let &[target] = self.targets.as_slice() else {
+            return None;
+        };
+        let resource = crate::resource::made_copy(target as This)?;
+        // SAFETY: the shared host copy remains live for this query.
+        let desc = unsafe { resource.texture.GetDesc() };
+        let [viewport] = self.viewports.as_slice() else {
+            return None;
+        };
+        if (desc.Width, desc.Height, desc.Format.0) != (3840, 2160, 28)
+            || (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height)
+                != (0.0, 0.0, 3840.0, 2160.0)
+        {
+            return None;
+        }
+        let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
+        // A stencil quad begins the radar background group. Identify its
+        // geometry as well as its shader, since menus use the same shader.
+        if pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f") {
+            self.hud_radar_group = (|| {
+                let Root::Table(table) = self.roots_ref(false).first()? else {
+                    return None;
+                };
+                let View::Constant(address, 768) = crate::descriptor::view(*table)? else {
+                    return None;
+                };
+                let mut bytes = [0u8; 16];
+                if !crate::host::read_into(address as *const u8, &mut bytes) {
+                    return None;
+                }
+                let x = f32::from_le_bytes(bytes[..4].try_into().ok()?);
+                let translation = f32::from_le_bytes(bytes[12..].try_into().ok()?);
+                Some((x - 0.3229167).abs() < 0.0001 && (translation + 0.97083336).abs() < 0.0001)
+            })()
+            .is_some_and(|matched| matched) as u8;
+        }
+        let minimap = (|| {
+            if !pipeline.stages.iter().any(|s| s.shader.hash == "67e814f3c3be6dac")
+                || !pipeline.stages.iter().any(|s| s.shader.hash == "46447d58f4954cd1")
+            {
+                return None;
+            }
+            let Root::Table(table) = self.roots_ref(false).first()? else {
+                return None;
+            };
+            let View::Shader(source, _) = crate::descriptor::view(*table)? else {
+                return None;
+            };
+            let source = crate::resource::made_copy(source as This)?;
+            // SAFETY: the shared host copy remains live for this query.
+            let source = unsafe { source.texture.GetDesc() };
+            // The isolated radar surface observed in the retail Series X capture.
+            Some((source.Width, source.Height, source.Format.0) == (994, 624, 87))
+        })()
+        .unwrap_or(false);
+        let radar_group = self.hud_radar_group != 0;
+        if minimap {
+            // The adjacent clock and mouse glyph are submitted after the
+            // radar texture, until the next stencil group starts.
+            self.hud_radar_group = 2;
+        }
+        crate::hud_layout::viewport(*viewport, minimap || radar_group)
     }
 
     /// With a 1440p output (`VICTORY_NATIVE_1440P=1`, set by the runner when
@@ -6251,6 +6378,11 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            let hud = self.hud_viewport();
+            if let Some(viewport) = hud {
+                self.set_hud_scissors(list, viewport);
+                viewports(list, &[viewport]);
+            }
             let t_api = prof_start();
             // SAFETY: an open list with everything set.
             unsafe {
@@ -6258,6 +6390,12 @@ impl State {
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
             prof_end(PROF_API, t_api);
+            if hud.is_some() {
+                if !self.scissors.is_empty() {
+                    scissors(list, &self.scissors);
+                }
+                viewports(list, &self.viewports);
+            }
             self.drew(p);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -6823,6 +6961,7 @@ pub(crate) fn raymiss_left_out() -> bool {
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     !*KEEP.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_KEEP").is_some_and(|v| v == "1"))
         && !crate::pipeline::builder_runs()
+        && !crate::rt::active()
 }
 
 /// Before something is recorded into `list` for an indirect execution (a
@@ -8206,6 +8345,8 @@ mod recycle_clear_tests {
         assert!(s.host_targets.is_none());
         assert!(s.viewports.is_empty());
         assert!(s.scissors.is_empty());
+        assert_eq!(s.hud_radar_group, d.hud_radar_group);
+        assert!(s.hud_scissors.is_empty());
         assert_eq!(s.blend, d.blend);
         assert_eq!(s.stencil, d.stencil);
         assert_eq!(s.depth_bounds, d.depth_bounds);
@@ -8219,7 +8360,6 @@ mod recycle_clear_tests {
         assert_eq!(s.host_pipeline, d.host_pipeline);
         assert_eq!(s.bound_psos, d.bound_psos);
         assert_eq!(s.bound_pso_next, d.bound_pso_next);
-        assert_eq!(s.resolved_pipeline, d.resolved_pipeline);
         assert_eq!(s.host_roots, d.host_roots);
         assert_eq!(s.host_heaps, d.host_heaps);
         assert_eq!(s.host_heaps_set, d.host_heaps_set);
@@ -8280,6 +8420,8 @@ mod recycle_clear_tests {
         s.host_targets = Some(([TargetKey::default(); 8], 3, Some(TargetKey::default())));
         s.viewports.push(D3D12_VIEWPORT::default());
         s.scissors.push(RECT::default());
+        s.hud_radar_group = 2;
+        s.hud_scissors.push(RECT::default());
         s.blend = Some([1.0, 2.0, 3.0, 4.0]);
         s.stencil = Some(5);
         s.depth_bounds = Some([1.0, 2.0]);
@@ -8291,7 +8433,6 @@ mod recycle_clear_tests {
         s.host_pipeline = 13;
         s.bound_psos = [0x55; 16];
         s.bound_pso_next = 2;
-        s.resolved_pipeline = (14, 15);
         s.host_roots = [16, 17];
         s.host_heaps = [18, 19];
         s.host_heaps_set = true;
@@ -8339,6 +8480,7 @@ mod recycle_clear_tests {
             s.target_handles.push(i);
             s.viewports.push(D3D12_VIEWPORT::default());
             s.scissors.push(RECT::default());
+            s.hud_scissors.push(RECT::default());
             s.ambient_tables.push((i as u8, i as u32));
             s.root_views.insert(i, i);
             s.root_tails.insert(i as usize, (i, i));
@@ -8346,38 +8488,40 @@ mod recycle_clear_tests {
             s.root_srv_slots.insert((i as usize, i), (i as u32, None));
             s.root_uav_slots.insert((i as usize, i), (i as u32, None));
         }
-        let cap = (
+        let cap = [
             s.graphics.capacity(),
             s.compute.capacity(),
             s.targets.capacity(),
             s.target_handles.capacity(),
             s.viewports.capacity(),
             s.scissors.capacity(),
+            s.hud_scissors.capacity(),
             s.ambient_tables.capacity(),
             s.root_views.capacity(),
             s.root_tails.capacity(),
             s.fresh_by_content.capacity(),
             s.root_srv_slots.capacity(),
             s.root_uav_slots.capacity(),
-        );
-        assert!(cap.0 > 0 && cap.7 > 0, "containers grew");
+        ];
+        assert!(cap[0] > 0 && cap[8] > 0, "containers grew");
         s.recycle_clear();
         assert_default(&s);
         assert_eq!(
-            (
+            [
                 s.graphics.capacity(),
                 s.compute.capacity(),
                 s.targets.capacity(),
                 s.target_handles.capacity(),
                 s.viewports.capacity(),
                 s.scissors.capacity(),
+                s.hud_scissors.capacity(),
                 s.ambient_tables.capacity(),
                 s.root_views.capacity(),
                 s.root_tails.capacity(),
                 s.fresh_by_content.capacity(),
                 s.root_srv_slots.capacity(),
                 s.root_uav_slots.capacity(),
-            ),
+            ],
             cap,
             "capacity kept"
         );
@@ -8769,5 +8913,101 @@ void main() { output.Store(0, a); output.Store(4, b); }
         // `tables_done` returns the remaining 14 slots with zero leak.
         state.tables_done();
         assert_eq!(h.dynamic_free(), free_before);
+    }
+}
+
+/// Maps 4K-authored HUD scissor rects into `viewport` without reallocating
+/// `output`. Ported from larp-main (`crates/larp-gpu/src/draw.rs`, GPL-3.0-or-later).
+fn map_hud_scissors_into(output: &mut Vec<RECT>, source: &[RECT], viewport: D3D12_VIEWPORT) {
+    output.clear();
+    output.extend(source.iter().map(|r| RECT {
+        left: (viewport.TopLeftX + r.left as f32 * viewport.Width / 3840.0).floor() as i32,
+        right: (viewport.TopLeftX + r.right as f32 * viewport.Width / 3840.0).ceil() as i32,
+        top: (viewport.TopLeftY + r.top as f32 * viewport.Height / 2160.0).floor() as i32,
+        bottom: (viewport.TopLeftY + r.bottom as f32 * viewport.Height / 2160.0).ceil() as i32,
+    }));
+}
+
+#[cfg(test)]
+mod hud_scissors_reuse_tests {
+    use super::{RECT, State, map_hud_scissors_into};
+    use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+    #[test]
+    fn reuses_capacity_and_clears_previous_scissors() {
+        let source = [RECT {
+            left: 10,
+            top: 20,
+            right: 30,
+            bottom: 40,
+        }];
+        let viewport = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: 1920.0,
+            Height: 1080.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let mut output = Vec::new();
+
+        map_hud_scissors_into(&mut output, &source, viewport);
+        let capacity = output.capacity();
+        assert_eq!(output.len(), 1);
+        assert_eq!(
+            (output[0].left, output[0].top, output[0].right, output[0].bottom),
+            (5, 10, 15, 20)
+        );
+
+        map_hud_scissors_into(&mut output, &source, viewport);
+        assert_eq!(output.capacity(), capacity);
+        map_hud_scissors_into(&mut output, &[], viewport);
+        assert!(output.is_empty());
+        assert_eq!(output.capacity(), capacity);
+    }
+
+    #[test]
+    fn current_pipeline_delegates_without_stale_raw_pointer_cache() {
+        let mut s = State::default();
+        assert!(s.current_pipeline().is_none());
+
+        // Create a compute pipeline with an untranslatable / skipped payload and
+        // verify `current_pipeline` always queries `pipeline::host_pipeline`.
+        let iid = crate::object::guid(
+            0x765a30f3,
+            0xf624,
+            0x4c6f,
+            [0xa8, 0x28, 0xac, 0xe9, 0x48, 0x62, 0x24, 0x45],
+        );
+        let fake_hair = b"CS_VisHair_Wrapped\0\0\0\0";
+        #[repr(C)]
+        struct ComputeDesc {
+            root: crate::object::This,
+            code: *const u8,
+            size: usize,
+        }
+        let desc = ComputeDesc {
+            root: std::ptr::null(),
+            code: fake_hair.as_ptr(),
+            size: fake_hair.len(),
+        };
+        let mut pso: crate::object::This = std::ptr::null();
+        assert_eq!(
+            crate::pipeline::create_compute(
+                std::ptr::null(),
+                (&raw const desc).cast(),
+                &iid,
+                &mut pso,
+            ),
+            crate::object::S_OK
+        );
+        assert!(!pso.is_null());
+
+        s.set_pipeline(pso);
+        assert!(s.current_pipeline().is_none());
+        s.clear_state(std::ptr::null());
+        assert!(s.current_pipeline().is_none());
+
+        assert_eq!(crate::object::release(pso), 0);
     }
 }

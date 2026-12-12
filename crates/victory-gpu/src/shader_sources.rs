@@ -8,14 +8,43 @@ pub(crate) const COMPOSE: &str = r#"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
-// `single`: one plane (the picture fitted into bars): no interface over it.
-cbuffer Fit : register(b0) { float2 span; uint fitted; uint single; };
+// `single`: one plane (the picture fitted into bars or exposure-only): no interface over it.
+// `exposure_mul`: 2^EV brightness on the scene in linear light (1.0 = off);
+// the interface plane is never multiplied, so the HUD keeps its brightness.
+// `paper_white_nits`: SDR interface white level in nits when presenting HDR10.
+// `flags`: bit 0 = HDR10 PQ scene/output, bit 1 = `over` is SDR sRGB/BT.709 needing BT.2020/PQ conversion.
+cbuffer Fit : register(b0) {
+    float2 span;
+    uint fitted;
+    uint single;
+    float exposure_mul;
+    float paper_white_nits;
+    uint flags;
+};
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 V vs(uint id : SV_VertexID) {
     V v;
     v.uv = float2((id << 1) & 2, id & 2);
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
+}
+float3 pq_to_linear(float3 pq) {
+    float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
+    float3 num = max(p - 0.8359375, 0.0);
+    float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
+    return pow(num / den, 1.0 / 0.1593017578125) * 10000.0;
+}
+float3 linear_to_pq(float3 nits) {
+    float3 y = saturate(nits / 10000.0);
+    float3 p = pow(y, 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
+float3 bt709_to_bt2020(float3 c) {
+    return float3(
+        0.6274039 * c.r + 0.3292830 * c.g + 0.0433131 * c.b,
+        0.0690973 * c.r + 0.9195404 * c.g + 0.0113623 * c.b,
+        0.0163914 * c.r + 0.0880133 * c.g + 0.8955953 * c.b
+    );
 }
 float4 ps(V v) : SV_Target {
     float2 uv = v.uv;
@@ -25,6 +54,35 @@ float4 ps(V v) : SV_Target {
         uv = (uv - offset) / span;
     }
     float4 s = scene.SampleLevel(smooth_, uv, 0);
+    if ((flags & 1u) != 0u) {
+        if (single != 0) {
+            if (exposure_mul != 1.0) {
+                s.rgb = linear_to_pq(pq_to_linear(s.rgb) * exposure_mul);
+            }
+            return float4(saturate(s.rgb), 1);
+        }
+        float4 o = over.SampleLevel(smooth_, uv, 0);
+        if (exposure_mul == 1.0 && all(o == 0.0)) {
+            return float4(saturate(s.rgb), 1);
+        }
+        float3 s_nits = pq_to_linear(s.rgb) * exposure_mul;
+        float3 o_nits;
+        if ((flags & 2u) != 0u) {
+            float3 lin709 = pow(saturate(o.rgb), 2.2);
+            o_nits = bt709_to_bt2020(lin709) * paper_white_nits;
+        } else {
+            o_nits = pq_to_linear(o.rgb);
+        }
+        float a = saturate(o.a);
+        return float4(linear_to_pq(o_nits + s_nits * (1.0 - a)), 1);
+    }
+    // Brightness in linear light (not gamma-space, which would shift the
+    // midtones): decode, multiply, re-encode. +EV clips highlights, -EV goes
+    // to black, as on the console's own exposure control.
+    if (exposure_mul != 1.0) {
+        s.rgb = pow(max(s.rgb, 0.0), 2.2) * exposure_mul;
+        s.rgb = pow(saturate(s.rgb), 1.0 / 2.2);
+    }
     // (Blended over itself the picture came out rgb * (2 - alpha): up to
     // twice as bright where the title leaves its alpha below one.)
     float4 o = single != 0 ? float4(0, 0, 0, 0) : over.SampleLevel(smooth_, uv, 0);
@@ -1255,6 +1313,115 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// Mirrors `rt.rs::DECODE` byte-for-byte.
+pub(crate) const RT_DECODE: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), UAV(u0)"
+cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint unused; };
+ByteAddressBuffer ib : register(t0);
+RWByteAddressBuffer outb : register(u0);
+uint u16at(uint o) {
+    uint a = bias + o;
+    uint w = ib.Load(a & ~3u);
+    return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
+}
+uint3 corners(uint t, uint first, uint words) {
+    if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
+    uint tri = ib.Load(bias + first + 4u * t);
+    uint2 rec = ib.Load2(bias + 12u + 16u * (tri >> 21));
+    uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
+    uint at = first + 4u * words;
+    uint c0 = tri & 0x7Fu;
+    uint c1 = (tri >> 7) & 0x7Fu;
+    uint c2 = (tri >> 14) & 0x7Fu;
+    if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
+    return uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+}
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint p = id.x;
+    if (2u * p >= triangles) return;
+    uint blocks = ib.Load(bias) & 0x1FFFFu;
+    uint words = ib.Load(bias + 4u);
+    uint first = 12u + 16u * blocks;
+    uint3 a = corners(2u * p, first, words);
+    uint3 b = corners(2u * p + 1u, first, words);
+    outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
+}
+"#;
+
+/// Mirrors `rt.rs::POSITIONS` byte-for-byte.
+pub(crate) const RT_POSITIONS: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), UAV(u0)"
+cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
+ByteAddressBuffer vb : register(t0);
+RWByteAddressBuffer outb : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint v = id.x;
+    if (v >= vertices) return;
+    uint4 head = vb.Load4(bias);
+    float3 offset = asfloat(head.xyz);
+    float3 scale = asfloat(vb.Load3(bias + 16u));
+    uint2 d = vb.Load2(bias + 32u + stride * v);
+    float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
+    float3 p = q * scale + offset;
+    float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
+    outb.Store3(12u * v, asuint(o));
+}
+"#;
+
+/// Mirrors `rt.rs::INSTANCES` byte-for-byte.
+pub(crate) const RT_INSTANCES: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
+ByteAddressBuffer src : register(t0);
+ByteAddressBuffer table : register(t1);
+RWByteAddressBuffer outb : register(u0);
+RWByteAddressBuffer misses : register(u1);
+bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint i = id.x;
+    if (i >= count) return;
+    uint at = bias + 64u * i;
+    uint4 d0 = src.Load4(at);
+    uint4 d1 = src.Load4(at + 16u);
+    uint4 d2 = src.Load4(at + 32u);
+    uint4 d3 = src.Load4(at + 48u);
+    // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
+    d3.y &= 0x0FFFFFFFu;
+    uint2 blas = d3.zw;
+    if (blas.x != 0u || blas.y != 0u) {
+        uint lo = 0u;
+        uint hi = entries;
+        while (lo < hi) {
+            uint mid = (lo + hi) / 2u;
+            if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
+        }
+        bool found = false;
+        if (lo < entries) {
+            uint2 k = table.Load2(16u * lo);
+            found = k.x == blas.x && k.y == blas.y;
+        }
+        if (found) {
+            d3.zw = table.Load2(16u * lo + 8u);
+        } else {
+            d3.x &= 0x00FFFFFFu;
+            d3.zw = uint2(0u, 0u);
+            uint was;
+            misses.InterlockedAdd(0, 1u, was);
+        }
+    }
+    outb.Store4(64u * i, d0);
+    outb.Store4(64u * i + 16u, d1);
+    outb.Store4(64u * i + 32u, d2);
+    outb.Store4(64u * i + 48u, d3);
+}
+"#;
+
 /// The ambient passes: the `#define` that selects a pass's part of [`AMBIENT`], and its entry.
 #[allow(dead_code)]
 pub(crate) const AMBIENT_PASSES: [(&str, &str); 9] = [
@@ -1306,6 +1473,9 @@ pub(crate) fn forms() -> Vec<(String, &'static str, &'static str)> {
         (PLANE_STEPS.to_owned(), "plane", "ps_5_1"),
         (PLANE_FLOATS.to_owned(), "plane", "ps_5_1"),
         (SEND_SCATTER.to_owned(), "main", "cs_5_1"),
+        (RT_DECODE.to_owned(), "main", "cs_5_1"),
+        (RT_POSITIONS.to_owned(), "main", "cs_5_1"),
+        (RT_INSTANCES.to_owned(), "main", "cs_5_1"),
     ];
     for clean in [false, true] {
         for (part, entry) in AMBIENT_PASSES {

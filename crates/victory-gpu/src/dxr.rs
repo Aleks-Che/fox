@@ -33,10 +33,11 @@ pub fn parse_answers(value: Option<&str>) -> bool {
 /// Whether compacted sizes are answered at the builder's call.
 pub fn answers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        parse_answers(std::env::var("VICTORY_BVH_SIZE_ANSWER").ok().as_deref())
-            && crate::pipeline::builder_allowed()
-    })
+    !crate::bvh::wanted()
+        && *ON.get_or_init(|| {
+            parse_answers(std::env::var("VICTORY_BVH_SIZE_ANSWER").ok().as_deref())
+                && crate::pipeline::builder_allowed()
+        })
 }
 
 /// `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC`, as the title

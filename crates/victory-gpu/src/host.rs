@@ -1828,6 +1828,22 @@ fn create() -> windows::core::Result<Host> {
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // C2 HWRT: query D3D12 Raytracing Tier 1.1 support and gate inline hardware
+        // ray queries cleanly (falls back to software BVH when unsupported).
+        let rt_tier = raytracing_tier(&device);
+        let hw_rt_supported = raytracing_supported(rt_tier);
+        victory_shader::emit::set_host_hw_rt(hw_rt_supported);
+        if std::env::var("VICTORY_HW_RT").is_ok_and(|v| v.trim() == "1") {
+            let tier = tier_text(rt_tier.unwrap_or(D3D12_RAYTRACING_TIER_NOT_SUPPORTED.0));
+            if hw_rt_supported {
+                tracing::info!(tier, "VICTORY_HW_RT=1: host GPU supports DXR tier 1.1+ inline ray queries");
+            } else {
+                tracing::warn!(
+                    tier,
+                    "VICTORY_HW_RT=1 requested, but host GPU is below D3D12 Raytracing Tier 1.1; falling back to software BVH"
+                );
+            }
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -4832,6 +4848,11 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Arbitrary Rust handles (e.g. DXR acceleration-structure leases, TLAS
+    /// holds, and post-build buffers) kept alive until the list is reset.
+    held: Vec<Box<dyn std::any::Any + Send>>,
+    /// Deduplication keys for [`HostList::first_rt`] (e.g. `Arc<Holds>` pointers).
+    rt_keys: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Per host copy, the index in `copies` of the latest mergeable
@@ -11230,6 +11251,15 @@ impl HostList {
         }
     }
 
+    /// Flushes any held indirect execution and discards the active indirect
+    /// merge run before `ClearState(None)` wipes command-list bindings.
+    pub(crate) fn clear_indirect(&self) {
+        let mut run = self.indirect_run();
+        self.record_held(&mut run);
+        self.holding.store(false, Ordering::Relaxed);
+        *run = None;
+    }
+
     /// As [`HostList::flush_indirect`], with the list's run in hand.
     pub(crate) fn record_held(
         &self,
@@ -11952,6 +11982,7 @@ impl HostList {
                 && deferred.prelude_uploads.is_empty()
                 && deferred.shared_uploads.is_empty()
                 && deferred.kept.is_empty()
+                && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
@@ -12882,6 +12913,18 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Keeps a Rust handle alive until the list is reset (after GPU completion
+    /// and any `Late::Write` callbacks have finished).
+    pub(crate) fn hold(&self, object: Box<dyn std::any::Any + Send>) {
+        self.deferred().held.push(object);
+    }
+
+    /// Whether this is the first time since reset that `key` is registered for
+    /// ray-tracing lifetime tracking on this list.
+    pub(crate) fn first_rt(&self, key: usize) -> bool {
+        self.deferred().rt_keys.insert(key)
     }
 
     /// Whether this is the first time since the reset that the list asks
@@ -15237,6 +15280,26 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// Swap chain format for `present_planes`: preserves `R10G10B10A2_UNORM` when
+/// HDR10 is active on a 10-bit base plane (even when compositing an SDR UI
+/// plane or black bars), while keeping SDR paths unchanged.
+fn present_swap_format(
+    desc_format: DXGI_FORMAT,
+    composite: bool,
+    exposure_only: bool,
+    hdr_display: bool,
+) -> Option<DXGI_FORMAT> {
+    let base_swap = swap_format(desc_format);
+    if hdr_display && base_swap == Some(DXGI_FORMAT_R10G10B10A2_UNORM) {
+        return Some(DXGI_FORMAT_R10G10B10A2_UNORM);
+    }
+    if composite && !exposure_only {
+        Some(DXGI_FORMAT_R8G8B8A8_UNORM)
+    } else {
+        base_swap
+    }
+}
+
 const BUFFERS: u32 = 3;
 
 struct Presenter {
@@ -15718,14 +15781,14 @@ impl Host {
         } else {
             None
         };
-        let format = if composite.is_some() && !exposure_only {
-            DXGI_FORMAT_R8G8B8A8_UNORM
-        } else {
-            let Some(format) = swap_format(desc.Format) else {
-                tracing::warn!(format = desc.Format.0, "cannot present this format");
-                return None;
-            };
-            format
+        let Some(format) = present_swap_format(
+            desc.Format,
+            composite.is_some(),
+            exposure_only,
+            crate::hdr::display_info().is_some(),
+        ) else {
+            tracing::warn!(format = desc.Format.0, "cannot present this format");
+            return None;
         };
         let (width, height) = target_size.unwrap_or(source_size);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
@@ -15751,24 +15814,27 @@ impl Host {
             });
         }
         if composite.is_some() && p.composer.is_none() {
-            let Some(made) = composer_for(self, format) else {
-                if letterbox {
+            match composer_for(self, format) {
+                Some(Ok(c)) => p.composer = Some(c),
+                None if exposure_only => {}
+                None => {
+                    if letterbox {
+                        drop(presenter);
+                        return None;
+                    }
+                    // Being made aside: the first plane alone meanwhile.
                     drop(presenter);
-                    return None;
+                    return self.present_planes(texture, state_u32, None, frame);
                 }
-                // Being made aside: the first plane alone meanwhile.
-                drop(presenter);
-                return self.present_planes(texture, state_u32, None, frame);
-            };
-            match made {
-                Ok(c) => p.composer = Some(c),
-                Err(e) => {
+                Some(Err(e)) => {
                     tracing::warn!(error = %e, "display composer not made");
                     if letterbox {
                         return bars_failed();
                     }
-                    drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    if !exposure_only {
+                        drop(presenter);
+                        return self.present_planes(texture, state_u32, None, frame);
+                    }
                 }
             }
         }
@@ -15795,6 +15861,7 @@ impl Host {
                         p.composer = None;
                     }
                     (p.width, p.height, p.format) = (width, height, format);
+                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     // SAFETY: the swap chain was just resized to `BUFFERS` buffers.
                     p.buffers = (0..BUFFERS)
                         .filter_map(|i| unsafe { p.swap_chain.GetBuffer::<ID3D12Resource>(i).ok() })
@@ -15815,23 +15882,26 @@ impl Host {
             }
         }
         if composite.is_some() && p.composer.is_none() {
-            let Some(made) = composer_for(self, format) else {
-                if letterbox {
+            match composer_for(self, format) {
+                Some(Ok(c)) => p.composer = Some(c),
+                None if exposure_only => {}
+                None => {
+                    if letterbox {
+                        drop(presenter);
+                        return None;
+                    }
                     drop(presenter);
-                    return None;
+                    return self.present_planes(texture, state_u32, None, frame);
                 }
-                drop(presenter);
-                return self.present_planes(texture, state_u32, None, frame);
-            };
-            match made {
-                Ok(c) => p.composer = Some(c),
-                Err(e) => {
+                Some(Err(e)) => {
                     tracing::warn!(error = %e, "display composer not made after resize");
                     if letterbox {
                         return bars_failed();
                     }
-                    drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    if !exposure_only {
+                        drop(presenter);
+                        return self.present_planes(texture, state_u32, None, frame);
+                    }
                 }
             }
         }
@@ -16091,6 +16161,7 @@ impl Host {
         present_aside::wait();
         settle_now(WHY_SYNC);
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        crate::hdr::reset_active();
     }
 
     fn presenter(
@@ -16188,6 +16259,7 @@ impl Host {
                     }
                 }
             };
+            crate::hdr::apply_swap_chain(&swap_chain, format);
             let buffers: Vec<ID3D12Resource> = (0..BUFFERS)
                 .filter_map(|i| swap_chain.GetBuffer::<ID3D12Resource>(i).ok())
                 .collect();
@@ -16993,6 +17065,55 @@ impl Host {
         }
     }
 
+    /// A device-local UAV buffer for DXR acceleration structures or build
+    /// scratch/staging, created directly in `state` and aligned to 256 bytes.
+    pub(crate) fn rt_buffer(&self, size: u64, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
+        let width = size.max(256).next_multiple_of(256);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(width, Ordering::Relaxed);
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: width,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a device-local buffer for ray tracing.
+        let made = unsafe {
+            self.device.CreateCommittedResource(
+                &heap,
+                not_resident(),
+                &desc,
+                state,
+                None,
+                &mut buffer,
+            )
+        };
+        #[cfg(feature = "diagnostics")]
+        if let Some(b) = &buffer {
+            crate::book::made(b, || "a ray-tracing buffer".into());
+        }
+        let made = made
+            .and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b)))
+            .and_then(|()| mapped(&self.device));
+        match made {
+            Ok(()) => buffer,
+            Err(e) => {
+                tracing::warn!(error = %e, size = width, "no ray-tracing buffer");
+                None
+            }
+        }
+    }
+
     /// Creates up to `shared_count` CPU-mapped shared buffers and `card_count`
     /// device-local UAV buffers of `size` bytes, making the entire batch
     /// resident in a single `MakeResident` call and mapped in a single
@@ -17413,6 +17534,51 @@ pub(crate) fn transition(
                 Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 StateBefore: before,
                 StateAfter: after,
+            }),
+        },
+    }
+}
+
+/// The device's ray-tracing tier (`D3D12_OPTIONS5.RaytracingTier`), or `None`
+/// if the query fails.
+pub(crate) fn raytracing_tier(device: &ID3D12Device) -> Option<i32> {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: valid D3D12 feature query for `D3D12_FEATURE_D3D12_OPTIONS5`.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS5,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    asked.is_ok().then_some(options.RaytracingTier.0)
+}
+
+/// Whether `tier` satisfies DXR Tier 1.1+ (inline `RayQuery` + Tier 1.1 vertex
+/// formats required by C2 HWRT).
+pub(crate) fn raytracing_supported(tier: Option<i32>) -> bool {
+    tier.is_some_and(|t| t >= D3D12_RAYTRACING_TIER_1_1.0)
+}
+
+/// Human-readable name for a `D3D12_RAYTRACING_TIER` value.
+pub(crate) fn tier_text(tier: i32) -> &'static str {
+    if tier >= D3D12_RAYTRACING_TIER_1_1.0 {
+        if tier == D3D12_RAYTRACING_TIER_1_1.0 { "1.1" } else { "1.1+" }
+    } else if tier >= D3D12_RAYTRACING_TIER_1_0.0 {
+        "1.0"
+    } else {
+        "none"
+    }
+}
+
+/// Builds a global UAV barrier (`pResource = None`).
+pub(crate) fn uav_barrier_all() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
             }),
         },
     }
@@ -19083,6 +19249,70 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_ne!(list.epoch(), e2);
         assert_ne!(list.buf_epoch(), b1);
         assert_eq!(host.log_messages(), None);
+    }
+
+    #[test]
+    fn present_swap_format_unblocks_hdr10_composite_and_preserves_sdr() {
+        use super::present_swap_format;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_TYPELESS,
+            DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
+        };
+        // SDR default paths stay identical to before.
+        assert_eq!(
+            present_swap_format(DXGI_FORMAT_R8G8B8A8_UNORM, false, false, false),
+            Some(DXGI_FORMAT_R8G8B8A8_UNORM)
+        );
+        assert_eq!(
+            present_swap_format(DXGI_FORMAT_B8G8R8A8_UNORM, true, false, false),
+            Some(DXGI_FORMAT_R8G8B8A8_UNORM)
+        );
+        assert_eq!(
+            present_swap_format(DXGI_FORMAT_R10G10B10A2_UNORM, true, false, false),
+            Some(DXGI_FORMAT_R8G8B8A8_UNORM)
+        );
+        assert_eq!(
+            present_swap_format(DXGI_FORMAT_R10G10B10A2_UNORM, true, true, false),
+            Some(DXGI_FORMAT_R10G10B10A2_UNORM)
+        );
+
+        // HDR10 display + 10-bit base preserves R10G10B10A2_UNORM for direct,
+        // exposure-only, letterbox, and two-plane UI composite.
+        assert_eq!(
+            present_swap_format(DXGI_FORMAT_R10G10B10A2_TYPELESS, true, false, true),
+            Some(DXGI_FORMAT_R10G10B10A2_UNORM)
+        );
+        assert_eq!(
+            present_swap_format(DXGI_FORMAT_R10G10B10A2_UNORM, true, false, true),
+            Some(DXGI_FORMAT_R10G10B10A2_UNORM)
+        );
+        assert_eq!(
+            present_swap_format(DXGI_FORMAT_R10G10B10A2_UNORM, false, false, true),
+            Some(DXGI_FORMAT_R10G10B10A2_UNORM)
+        );
+
+        // 8-bit SDR surface on an HDR display still uses RGBA8 SDR.
+        assert_eq!(
+            present_swap_format(DXGI_FORMAT_R8G8B8A8_UNORM, true, false, true),
+            Some(DXGI_FORMAT_R8G8B8A8_UNORM)
+        );
+    }
+
+    #[test]
+    fn raytracing_tier_gate_requires_tier_1_1() {
+        use super::{raytracing_supported, tier_text};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RAYTRACING_TIER_1_0, D3D12_RAYTRACING_TIER_1_1, D3D12_RAYTRACING_TIER_NOT_SUPPORTED,
+        };
+        assert!(!raytracing_supported(None));
+        assert!(!raytracing_supported(Some(D3D12_RAYTRACING_TIER_NOT_SUPPORTED.0)));
+        assert!(!raytracing_supported(Some(D3D12_RAYTRACING_TIER_1_0.0)));
+        assert!(raytracing_supported(Some(D3D12_RAYTRACING_TIER_1_1.0)));
+        assert!(raytracing_supported(Some(D3D12_RAYTRACING_TIER_1_1.0 + 1)));
+        assert_eq!(tier_text(D3D12_RAYTRACING_TIER_NOT_SUPPORTED.0), "none");
+        assert_eq!(tier_text(D3D12_RAYTRACING_TIER_1_0.0), "1.0");
+        assert_eq!(tier_text(D3D12_RAYTRACING_TIER_1_1.0), "1.1");
+        assert_eq!(tier_text(D3D12_RAYTRACING_TIER_1_1.0 + 1), "1.1+");
     }
 }
 

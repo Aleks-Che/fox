@@ -6382,6 +6382,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    crate::rt::released(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     forget_views(first, last);
     // Publish before touching blocks (`SeqCst` Dekker pair with `protect_claimed`).
@@ -6420,6 +6421,16 @@ pub fn title_memory_freed(at: usize, len: usize) {
     crate::shadow::gpu_readonly_freed(at, ro_len);
     crate::shadow::write_combined_freed(at, len);
     crate::shadow::protection_freed(at, len);
+    if crate::rt::active() {
+        let rt_len = if len != 0 {
+            len
+        } else if ro_len != 0 {
+            ro_len
+        } else {
+            allocation_end(at, at).saturating_sub(at)
+        };
+        crate::rt::released(at, rt_len);
+    }
     placeholders_freed(at, len);
     if len != 0 {
         let first = at / BLOCK;

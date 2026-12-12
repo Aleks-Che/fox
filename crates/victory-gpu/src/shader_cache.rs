@@ -740,6 +740,22 @@ mod tests {
         victory_shader::emit::set_host_nvidia_shadow(false, None);
     }
 
+    /// C2 HWRT: toggling host ray-tracing tier support via `set_host_hw_rt`
+    /// never alters the global shader cache build key or any non-RT program's
+    /// `rules_for` digest (`VICTORY_HW_RT` is keyed per program inside
+    /// `victory_shader::emit::rules_for`).
+    #[test]
+    fn hw_rt_host_flag_stays_out_of_the_global_build() {
+        let before = build();
+        let container = b"not a container";
+        let rules = victory_shader::emit::rules_for(container);
+        for supported in [false, true] {
+            victory_shader::emit::set_host_hw_rt(supported);
+            assert_eq!(build(), before, "set_host_hw_rt must not change the global key");
+            assert_eq!(victory_shader::emit::rules_for(container), rules);
+        }
+    }
+
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
         let mut files = Vec::new();
         for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -800,6 +816,10 @@ mod tests {
             // override (with the Blackwell/driver facts), so changing it
             // invalidates that entry alone (PARTIAL), never every entry.
             "VICTORY_NVIDIA_SHADOW_REPLACE",
+            // C2 HWRT: keyed per program inside `rules_for` (along with the
+            // diagnostics `counted() && has_body` discriminator in `sites::feed`),
+            // so toggling `VICTORY_HW_RT=1` preserves every non-RT cache entry.
+            "VICTORY_HW_RT",
         ];
         const NOT_TRANSLATION: &[&str] = &[
             "VICTORY_WAVE_WHY",

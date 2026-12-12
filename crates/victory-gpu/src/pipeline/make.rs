@@ -404,29 +404,37 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         tracing::info!(shaders = ?shaders, "pipeline left out: named in VICTORY_LEAVE_OUT");
         return Some("named in VICTORY_LEAVE_OUT");
     }
+    let hw_rt = victory_shader::emit::hw_rt();
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
-    let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
-        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
-        if builder {
-            return false;
-        }
-        std::env::var_os("VICTORY_RT_RESOLVE").is_none_or(|v| v == "0")
-    });
+    let skip_rt = !hw_rt
+        && *SKIP_RT_RESOLVE.get_or_init(|| {
+            let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+            if builder {
+                return false;
+            }
+            std::env::var_os("VICTORY_RT_RESOLVE").is_none_or(|v| v == "0")
+        });
     if skip_rt && named(shaders, b"CS_RaytracingResolve") {
         return Some("shades ray-tracing hits without BVH, left out");
     }
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
-    let skip_activate = *SKIP_ACTIVATE_RAYS.get_or_init(|| {
-        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
-        if builder {
-            return std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0");
-        }
-        std::env::var_os("VICTORY_ACTIVATE_RAYS").is_none_or(|v| v == "0")
-    });
+    let skip_activate = if hw_rt {
+        std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0")
+    } else {
+        *SKIP_ACTIVATE_RAYS.get_or_init(|| {
+            let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+            if builder {
+                return std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0");
+            }
+            std::env::var_os("VICTORY_ACTIVATE_RAYS").is_none_or(|v| v == "0")
+        })
+    };
     if skip_activate && named(shaders, b"CS_ScreenProbes_ActivateRays") {
         return Some("ray activation shader without BVH, left out");
     }
-    if let Some(reason) = dead_rt_left_out(shaders, DeadRtPolicy::current()) {
+    if !hw_rt
+        && let Some(reason) = dead_rt_left_out(shaders, DeadRtPolicy::current())
+    {
         return Some(reason);
     }
     None

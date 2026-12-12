@@ -22,6 +22,8 @@ mod ahead;
 #[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
+pub mod bvh;
+#[cfg(windows)]
 mod byteviews;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
@@ -54,8 +56,10 @@ mod book;
 pub(crate) mod gpudetile;
 #[cfg(windows)]
 mod heap;
+pub mod hdr;
 #[cfg(windows)]
 mod host;
+pub mod hud_layout;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -98,6 +102,8 @@ mod residency_priority;
 mod rootsig;
 pub mod resource;
 pub mod root;
+#[cfg(windows)]
+mod rt;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]

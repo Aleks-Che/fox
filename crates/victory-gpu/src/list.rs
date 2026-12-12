@@ -1004,6 +1004,7 @@ extern "system" fn clear_state(this: This, pipeline: This) {
     }
     #[cfg(windows)]
     with_state(this, |host, state| {
+        host.clear_indirect();
         // SAFETY: the current host segment is open. Draws and dispatches
         // bind the translated pipeline on demand.
         unsafe { host.list.ClearState(None) };
@@ -1284,6 +1285,9 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
 #[cfg(windows)]
 fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *const u8, len: usize) {
     if len == 0 {
+        return;
+    }
+    if crate::rt::size_copied(list, to as usize, from as usize, len as u64) {
         return;
     }
     if list.place_copy(to as usize, from as usize, len) {
@@ -5018,6 +5022,53 @@ mod tests {
         for table in [&THIN_FUNCTIONS, &NEWER_THIN_FUNCTIONS] {
             assert_eq!(table.0[0x58 / 8], thin::clear_state as *const ());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn clear_state_flushes_and_clears_active_indirect_run() {
+        use crate::indirect::merge;
+        let Some(_) = crate::host::host() else {
+            return;
+        };
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(
+            create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+            S_OK
+        );
+        let mut list = null;
+        assert_eq!(
+            create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list),
+            S_OK
+        );
+        let host = host_list_held(list).expect("direct list has a host list");
+        let call = merge::Call {
+            calls: host.title_calls(),
+            rebinds: [0, 0],
+            kind: 2,
+            pipeline: 0x1000,
+            single: true,
+            alone: false,
+            clamped: false,
+            epoch: host.epoch(),
+            buffer: 0x2000,
+            at: 0,
+            step: 16,
+        };
+        *host.indirect_run() = Some((merge::Run::of(&call, host.epoch()), None));
+        assert!(host.indirect_run().is_some());
+
+        clear_state(list, null);
+        assert!(
+            host.indirect_run().is_none(),
+            "ClearState must discard any active indirect merge run"
+        );
+        assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list), S_OK);
+
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
     }
 }
 

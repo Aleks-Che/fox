@@ -787,7 +787,7 @@ fn skipped_shader(p: &Pipeline) -> Option<&str> {
         .iter()
         .find(|shader| {
             shader.hair
-                || (shader.activate_rays && !rays_enabled() && !builder_runs())
+                || (shader.activate_rays && !rays_enabled() && !builder_runs() && !crate::rt::active())
                 || (!hashes.is_empty() && hashes.contains(&shader.hash))
         })
         .map(|shader| shader.hash.as_str())
@@ -799,7 +799,7 @@ pub(crate) fn is_skipped(this: This) -> bool {
         return false;
     }
     let p = pipeline(this);
-    p.skipped || (p.activate_rays && !rays_enabled() && !builder_runs())
+    p.skipped || (p.activate_rays && !rays_enabled() && !builder_runs() && !crate::rt::active())
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped

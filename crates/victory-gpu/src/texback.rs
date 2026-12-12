@@ -429,12 +429,32 @@ impl Target {
     }
 }
 
-type FootprintKey = (u64, u32, u16, u16, i32);
+type FootprintKey = (i32, u64, u32, u16, u16, i32);
 
 struct Footprints {
     subresources: Vec<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32)>,
     mips: u32,
     total: u64,
+}
+
+fn footprint_key(desc: &D3D12_RESOURCE_DESC) -> FootprintKey {
+    (
+        desc.Dimension.0,
+        desc.Width,
+        desc.Height,
+        desc.DepthOrArraySize,
+        desc.MipLevels,
+        desc.Format.0,
+    )
+}
+
+fn subresource_count(desc: &D3D12_RESOURCE_DESC) -> u32 {
+    let mips = u32::from(desc.MipLevels.max(1));
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        mips
+    } else {
+        mips * u32::from(desc.DepthOrArraySize.max(1))
+    }
 }
 
 fn footprints_cache() -> &'static RwLock<HashMap<FootprintKey, Arc<Footprints>>> {
@@ -443,16 +463,12 @@ fn footprints_cache() -> &'static RwLock<HashMap<FootprintKey, Arc<Footprints>>>
 }
 
 fn footprints_of(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<Arc<Footprints>> {
-    let key: FootprintKey = (desc.Width, desc.Height, desc.DepthOrArraySize, desc.MipLevels, desc.Format.0);
+    let key = footprint_key(desc);
     if let Some(found) = footprints_cache().read().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Some(found.clone());
     }
     let mips = u32::from(desc.MipLevels.max(1));
-    let count = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-        mips
-    } else {
-        mips * u32::from(desc.DepthOrArraySize.max(1))
-    };
+    let count = subresource_count(desc);
     let n = count as usize;
     let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n];
     let mut rows = vec![0u32; n];
@@ -907,5 +923,45 @@ mod tests {
         assert_eq!(read_previous(base, &mut tiled, true), None);
         // SAFETY: freeing test allocation.
         assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn texture2d_array_and_texture3d_have_distinct_footprint_keys_and_subresource_counts() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        let base = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 4,
+            MipLevels: 2,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let tex2d_array = base;
+        let tex3d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            ..base
+        };
+
+        assert_ne!(footprint_key(&tex2d_array), footprint_key(&tex3d));
+        assert_eq!(subresource_count(&tex2d_array), 8);
+        assert_eq!(subresource_count(&tex3d), 2);
+
+        if let Some(host) = crate::host::host() {
+            let fp2d = footprints_of(&host.device, &tex2d_array).expect("2D array footprints");
+            let fp3d = footprints_of(&host.device, &tex3d).expect("3D texture footprints");
+            assert_eq!(fp2d.subresources.len(), 8);
+            assert_eq!(fp2d.subresources[0].0.Footprint.Depth, 1);
+            assert_eq!(fp3d.subresources.len(), 2);
+            assert_eq!(fp3d.subresources[0].0.Footprint.Depth, 4);
+            assert_eq!(fp3d.subresources[1].0.Footprint.Depth, 2);
+
+            // Re-querying from the cache must keep both entries distinct.
+            let fp2d_again = footprints_of(&host.device, &tex2d_array).expect("cached 2D array footprints");
+            let fp3d_again = footprints_of(&host.device, &tex3d).expect("cached 3D footprints");
+            assert_eq!(fp2d_again.subresources.len(), 8);
+            assert_eq!(fp3d_again.subresources.len(), 2);
+        }
     }
 }

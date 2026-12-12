@@ -88,5 +88,8 @@ mod tests {
             crate::host::CARD_COMPARE_BATCH,
             crate::shader_sources::CARD_COMPARE_BATCH
         );
+        assert_eq!(crate::rt::DECODE, crate::shader_sources::RT_DECODE);
+        assert_eq!(crate::rt::POSITIONS, crate::shader_sources::RT_POSITIONS);
+        assert_eq!(crate::rt::INSTANCES, crate::shader_sources::RT_INSTANCES);
     }
 }

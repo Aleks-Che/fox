@@ -1321,6 +1321,9 @@ pub(crate) fn log(frames: f64) {
     // commands do not account for is the layer's own lists (the card
     // copies' passes, preludes) and the waits themselves.
     if !by.is_empty() {
+        if crate::bvh::hooked() {
+            crate::bvh::timing_line(&by, frames);
+        }
         let mut kinds: Vec<(String, u64, u64)> = Vec::new();
         for (what, (n, us, _)) in &by {
             let word = what.split(' ').next().unwrap_or("").to_owned();
@@ -1399,6 +1402,10 @@ pub(crate) fn log(frames: f64) {
         .map(|r| format!("thread {} {:.0} ms in {:.0} calls", r.0, r.1 as f64 / 1e6 / frames, r.2 as f64 / frames))
         .collect();
     tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
+    if crate::bvh::hooked() {
+        crate::bvh::report(frames);
+        crate::rt::report(frames);
+    }
     log_memory();
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
