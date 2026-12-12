@@ -6,6 +6,9 @@ use crate::{Console, Unimplemented};
 
 #[path = "run/display.rs"]
 mod display;
+#[cfg(any(windows, test))]
+#[path = "run/prompts.rs"]
+mod prompts;
 #[cfg(windows)]
 #[path = "native_1440p.rs"]
 mod native_1440p;
@@ -241,6 +244,7 @@ pub fn run(
             std::env::set_var("VICTORY_OUTPUT_SIZE", format!("{width}x{height}"));
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
+        victory_gpu::hud_layout::set_native_output((width, height));
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
                 let [rw, rh] = mode.render_size([width, height]);
@@ -289,6 +293,31 @@ pub fn run(
     } else {
         cfg.cache_subdir("images")?
     };
+    if !native_output
+        && let Some(size) = std::env::var("VICTORY_OUTPUT")
+            .ok()
+            .and_then(|spec| victory_loader::resolution::parse_output(&spec))
+    {
+        victory_gpu::hud_layout::set_native_output(size);
+    }
+    victory_gpu::hud_layout::init_from_env();
+    if victory_gpu::hud_layout::virtual_hud() {
+        eprintln!(
+            "hud            VICTORY_EXPERIMENTAL_VIRTUAL_HUD=1 is not wired in this build; \
+             unset it to use VICTORY_HUD_PLACEMENT/VICTORY_HUD_SCALE"
+        );
+    } else if victory_gpu::hud_layout::native_output().is_some()
+        && (victory_gpu::hud_layout::selected_edges()
+            || (victory_gpu::hud_layout::selected_scale() - 1.0).abs() > f32::EPSILON)
+    {
+        let placement = if victory_gpu::hud_layout::selected_edges() {
+            "edges"
+        } else {
+            "centered"
+        };
+        let scale_pct = (victory_gpu::hud_layout::selected_scale() * 100.0).round() as u32;
+        println!("hud            minimap placement {placement}, scale {scale_pct}%");
+    }
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
@@ -420,6 +449,12 @@ pub fn run(
         unsafe { victory_hle::vehicle::install(&hash, image.base()) };
         // SAFETY: as above; every map hook checks its prologue inside the image.
         unsafe { victory_hle::mapmouse::install(image.base()) };
+        // Opt-in button prompts (`VICTORY_PROMPTS=auto|keys|playstation`);
+        // unset / 0 / xbox leaves the icon movie untouched and installs no hook.
+        prompts::install_from_env(&image, &hash);
+        // Opt-in DualSense adaptive triggers, dynamic light bar, WASAPI haptics,
+        // R2 vehicle notch, and PS5 single-strength rumble curve (build 1.0.2.1).
+        install_dualsense(&hash, image.base(), image.info().size_of_image as usize);
         // The launcher's live settings (`live.toml` beside us, `VICTORY_LIVE=0` off).
         victory_hle::live::start();
     }
@@ -458,8 +493,12 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // Release DualSense adaptive triggers, rumble motors, and USB PadHaptics
+    // if `run` returns normally, errors out, or unwinds after startup.
+    let _pad_release = PadReleaseGuard;
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    install_pad_panic_shutdown();
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
@@ -492,6 +531,59 @@ pub fn run(
     drop(_title_watchdog);
     println!("title exited with {code}");
     Ok(())
+}
+
+/// Wires DualSense loader callbacks into `victory-hle` and installs the opt-in
+/// DualSense adaptive-trigger, dynamic light bar, WASAPI haptics, R2 vehicle
+/// notch, and PS5 single-strength rumble hooks (build 1.0.2.1 only).
+#[cfg(windows)]
+fn install_dualsense(hash: &str, base: usize, size: usize) {
+    victory_hle::modules::gameinput::register_dualsense_loader_hooks(
+        victory_hle::modules::gameinput::DualSenseLoaderHooks {
+            set_ps5_rumble_active: Some(victory_loader::ps5_rumble::set_active),
+            set_vehicle_notch_active: Some(victory_loader::vehicle_notch::set_active),
+            set_vehicle_notch_pad: Some(victory_loader::vehicle_notch::set_pad),
+        },
+    );
+    // SAFETY: `base` is the mapped title image of `size` bytes and no title
+    // thread runs yet; each hook guards on build 1.0.2.1 and target bytes.
+    unsafe {
+        victory_hle::modules::gameinput::install_dualsense_hooks(hash, base, size);
+        if victory_hle::modules::gameinput::dualsense_triggers_hooks_enabled()
+            && hash.starts_with("b99f876b74d4a77f")
+        {
+            let active = victory_hle::modules::gameinput::ps5_rumble_active();
+            let log = victory_hle::modules::gameinput::pad_effects_log_enabled();
+            let _ = victory_loader::vehicle_notch::install(base, size, log, active);
+            let _ = victory_loader::ps5_rumble::install(base, size, active);
+        }
+    }
+}
+
+/// Releases DualSense adaptive triggers, rumble motors, and USB PadHaptics on
+/// drop (normal exit, error return, or panic unwind from `run`).
+#[cfg(windows)]
+struct PadReleaseGuard;
+
+#[cfg(windows)]
+impl Drop for PadReleaseGuard {
+    fn drop(&mut self) {
+        victory_hle::modules::gameinput::shutdown();
+    }
+}
+
+/// Chains `gameinput::shutdown()` ahead of the active panic hook so a panic
+/// on any thread releases DualSense triggers and rumble motors before exit.
+#[cfg(windows)]
+fn install_pad_panic_shutdown() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            victory_hle::modules::gameinput::shutdown();
+            prev(info);
+        }));
+    });
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
@@ -1071,8 +1163,9 @@ mod quiet_title_watchdog_tests {
     }
 }
 
-/// Binds imports of the title's acceleration-structure builder to the
-/// wrappers that answer its compacted-size queries, when they are on.
+/// Binds imports of the title's acceleration-structure builder to our host
+/// DXR 1.1 hooks (`VICTORY_HW_RT=1`) or, when hardware RT is off, to the
+/// wrappers that answer its compacted-size queries.
 #[cfg(windows)]
 struct BuilderWatch<'a>(&'a dyn victory_loader::ImportResolver);
 
@@ -1087,12 +1180,19 @@ impl victory_loader::ImportResolver for BuilderWatch<'_> {
         } = found
             && dll.eq_ignore_ascii_case("XboxBvhBuilder.dll")
             && let victory_pe::ImportSymbol::Name { name, .. } = symbol
-            && let Some(wrapper) = victory_hle::dxr::hook(name, address)
         {
-            return Resolution::Found {
-                address: wrapper,
-                provenance: Provenance::Title,
-            };
+            if let Some(wrapper) = victory_gpu::bvh::hook(name, address) {
+                return Resolution::Found {
+                    address: wrapper,
+                    provenance: Provenance::Hle,
+                };
+            }
+            if let Some(wrapper) = victory_hle::dxr::hook(name, address) {
+                return Resolution::Found {
+                    address: wrapper,
+                    provenance: Provenance::Title,
+                };
+            }
         }
         found
     }

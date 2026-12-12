@@ -743,6 +743,443 @@ pub const ADS_SENS_PRESETS: [(f32, &str); 5] = [
     (0.2, "0.2"),
 ];
 
+/// World-map mouse behavior (`VICTORY_MAP_MOUSE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MapMouseMode {
+    #[default]
+    Off,
+    Full,
+    Wheel,
+}
+
+impl MapMouseMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Full, Self::Wheel];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Full => Some("full"),
+            Self::Wheel => Some("wheel"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Выкл (как в тайтле, дефолт)",
+            Self::Full => "Полный (курсор + колесо)",
+            Self::Wheel => "Только колесо (зум)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// On-screen button prompt icons (`VICTORY_PROMPTS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PromptsMode {
+    #[default]
+    Off,
+    Auto,
+    Keys,
+    PlayStation,
+    Xbox,
+}
+
+impl PromptsMode {
+    pub const ALL: [Self; 5] = [
+        Self::Off,
+        Self::Auto,
+        Self::Keys,
+        Self::PlayStation,
+        Self::Xbox,
+    ];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Auto => Some("auto"),
+            Self::Keys => Some("keys"),
+            Self::PlayStation => Some("playstation"),
+            Self::Xbox => Some("xbox"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Выкл (штатные Xbox, дефолт)",
+            Self::Auto => "Авто (по активному вводу)",
+            Self::Keys => "Клавиатура / мышь (keys)",
+            Self::PlayStation => "PlayStation (DualSense)",
+            Self::Xbox => "Xbox (принудительно)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// HDR10 peak luminance override in nits (`VICTORY_HDR_MAX_NITS`).
+/// `0` = use monitor EDID (runtime default, nothing emitted).
+pub const HDR_MAX_NITS_PRESETS: [(u32, &str); 9] = [
+    (0, "Авто (EDID монитора, дефолт)"),
+    (400, "400 нит (HDR400)"),
+    (600, "600 нит (HDR600)"),
+    (800, "800 нит (OLED)"),
+    (1000, "1000 нит (HDR1000)"),
+    (1200, "1200 нит"),
+    (1500, "1500 нит"),
+    (2000, "2000 нит"),
+    (4000, "4000 нит"),
+];
+
+/// HDR10 SDR/UI paper-white brightness in nits (`VICTORY_HDR_PAPER_WHITE`).
+/// `0` = 150 nits runtime default (nothing emitted).
+pub const HDR_PAPER_WHITE_PRESETS: [(u32, &str); 8] = [
+    (0, "Авто (150 нит, дефолт)"),
+    (100, "100 нит"),
+    (120, "120 нит"),
+    (150, "150 нит"),
+    (200, "200 нит"),
+    (250, "250 нит"),
+    (300, "300 нит"),
+    (400, "400 нит"),
+];
+
+/// Ultrawide radar placement (`VICTORY_HUD_PLACEMENT`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HudPlacement {
+    #[default]
+    Default,
+    Edges,
+}
+
+impl HudPlacement {
+    pub const ALL: [Self; 2] = [Self::Default, Self::Edges];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Edges => Some("edges"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "По центру 16:9 (дефолт)",
+            Self::Edges => "Края экрана (edges, 21:9)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// Ultrawide radar scale (`VICTORY_HUD_SCALE`). Index `0` is the runtime
+/// default (100%, nothing emitted); other presets carry `%` as expected by
+/// `victory_gpu::hud_layout`.
+pub const HUD_SCALE_PRESETS: [(&str, &str); 7] = [
+    ("", "100% (без изменений, дефолт)"),
+    ("75%", "75%"),
+    ("85%", "85%"),
+    ("90%", "90%"),
+    ("110%", "110%"),
+    ("125%", "125%"),
+    ("150%", "150%"),
+];
+
+/// PlayStation DualSense adaptive triggers (`VICTORY_DS_TRIGGERS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DsTriggersMode {
+    #[default]
+    Off,
+    Auto,
+    On,
+}
+
+impl DsTriggersMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Auto, Self::On];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Auto => Some("auto"),
+            Self::On => Some("on"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Выкл (дефолт)",
+            Self::Auto => "Авто (при подключении)",
+            Self::On => "Вкл (принудительно)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// PlayStation DualSense adaptive trigger intensity (`VICTORY_DS_TRIGGER_STRENGTH`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DsTriggerStrength {
+    #[default]
+    Default,
+    Medium,
+    Weak,
+    Off,
+}
+
+impl DsTriggerStrength {
+    pub const ALL: [Self; 4] = [Self::Default, Self::Medium, Self::Weak, Self::Off];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Medium => Some("medium"),
+            Self::Weak => Some("weak"),
+            Self::Off => Some("off"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Сильное (штатное, дефолт)",
+            Self::Medium => "Среднее (medium)",
+            Self::Weak => "Слабое (weak)",
+            Self::Off => "Откл (off, без усилия)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// PlayStation DualSense lightbar mode (`VICTORY_DS_LIGHTBAR`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DsLightbarMode {
+    #[default]
+    Default,
+    Dynamic,
+    Off,
+    Blue,
+    Red,
+    Amber,
+    Magenta,
+    White,
+}
+
+impl DsLightbarMode {
+    pub const ALL: [Self; 8] = [
+        Self::Default,
+        Self::Dynamic,
+        Self::Off,
+        Self::Blue,
+        Self::Red,
+        Self::Amber,
+        Self::Magenta,
+        Self::White,
+    ];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Dynamic => Some("dynamic"),
+            Self::Off => Some("off"),
+            Self::Blue => Some("blue"),
+            Self::Red => Some("red"),
+            Self::Amber => Some("amber"),
+            Self::Magenta => Some("magenta"),
+            Self::White => Some("white"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "По умолчанию (не менять)",
+            Self::Dynamic => "Динамическая (эффекты)",
+            Self::Off => "Выкл (off)",
+            Self::Blue => "Синяя (blue)",
+            Self::Red => "Красная (red)",
+            Self::Amber => "Янтарная (amber)",
+            Self::Magenta => "Пурпурная (magenta)",
+            Self::White => "Белая (white)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// PlayStation DualSense 5-LED player indicator (`VICTORY_DS_PLAYER_LEDS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DsPlayerLedsMode {
+    #[default]
+    Off,
+    Auto,
+    P1,
+    P2,
+    P3,
+    P4,
+}
+
+impl DsPlayerLedsMode {
+    pub const ALL: [Self; 6] = [
+        Self::Off,
+        Self::Auto,
+        Self::P1,
+        Self::P2,
+        Self::P3,
+        Self::P4,
+    ];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Auto => Some("auto"),
+            Self::P1 => Some("p1"),
+            Self::P2 => Some("p2"),
+            Self::P3 => Some("p3"),
+            Self::P4 => Some("p4"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Выкл (дефолт)",
+            Self::Auto => "Авто (по слоту)",
+            Self::P1 => "Игрок 1 (p1: ..*..)",
+            Self::P2 => "Игрок 2 (p2: .*.*.)",
+            Self::P3 => "Игрок 3 (p3: *.*.*)",
+            Self::P4 => "Игрок 4 (p4: **.**)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// PlayStation DualSense USB WASAPI actuator haptics (`VICTORY_DS_HAPTICS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DsHapticsMode {
+    #[default]
+    Off,
+    Auto,
+    On,
+}
+
+impl DsHapticsMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Auto, Self::On];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Auto => Some("auto"),
+            Self::On => Some("on"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Выкл (дефолт)",
+            Self::Auto => "Авто (USB DualSense)",
+            Self::On => "Вкл (принудительно)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// PlayStation DualSense capacitive touchpad (`VICTORY_DS_TOUCHPAD`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DsTouchpadMode {
+    #[default]
+    Off,
+    Map,
+    On,
+    Split,
+}
+
+impl DsTouchpadMode {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Map, Self::On, Self::Split];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Map => Some("map"),
+            Self::On => Some("on"),
+            Self::Split => Some("split"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Выкл (только клик, дефолт)",
+            Self::Map => "Карта (map: панорама/зум)",
+            Self::On => "Вкл (on: карта + свайпы)",
+            Self::Split => "Раздельный (split: Л/П + свайпы)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FpsCap {
@@ -1007,6 +1444,44 @@ pub struct LauncherConfig {
     pub skip_bink: SkipBink,
     pub no_advisor: bool,
     pub no_mods: bool,
+    // Round 3 KBM/Vehicle completion + T-PROMPTS + T-HDR + T-HUD + T-DUALSENSE + C2 HWRT.
+    // All strictly opt-in: defaults emit nothing so runtime defaults stay untouched.
+    #[serde(default)]
+    pub map_mouse: MapMouseMode,
+    #[serde(default)]
+    pub map_wheel_invert: bool,
+    #[serde(default)]
+    pub flight_mouse: bool,
+    #[serde(default)]
+    pub prompts_mode: PromptsMode,
+    #[serde(default)]
+    pub hdr: bool,
+    /// Peak luminance override in nits (`0` = EDID auto, no emit).
+    #[serde(default)]
+    pub hdr_max_nits: u32,
+    /// SDR/UI paper-white brightness in nits (`0` = 150 nits default, no emit).
+    #[serde(default)]
+    pub hdr_paper_white: u32,
+    #[serde(default)]
+    pub hud_placement: HudPlacement,
+    /// Index into [`HUD_SCALE_PRESETS`] (`0` = 100% default, no emit).
+    #[serde(default)]
+    pub hud_scale: u32,
+    #[serde(default)]
+    pub ds_triggers: DsTriggersMode,
+    #[serde(default)]
+    pub ds_trigger_strength: DsTriggerStrength,
+    #[serde(default)]
+    pub ds_lightbar: DsLightbarMode,
+    #[serde(default)]
+    pub ds_player_leds: DsPlayerLedsMode,
+    #[serde(default)]
+    pub ds_haptics: DsHapticsMode,
+    #[serde(default)]
+    pub ds_touchpad: DsTouchpadMode,
+    /// C2 HWRT: Hardware DXR 1.1 inline ray query (`VICTORY_HW_RT=1`).
+    #[serde(default)]
+    pub hw_rt: bool,
 }
 
 impl Default for LauncherConfig {
@@ -1046,7 +1521,7 @@ impl Default for LauncherConfig {
             card_windows_mb: 1024,
             upload_queue_mb: 0,
             lazy_compare_mb: 0,
-            all_mips: true,
+            all_mips: false,
             skip_defrag_haze: true,
             land_capture: false,
             present_aside: false,
@@ -1101,6 +1576,22 @@ impl Default for LauncherConfig {
             skip_bink: SkipBink::Off,
             no_advisor: false,
             no_mods: false,
+            map_mouse: MapMouseMode::Off,
+            map_wheel_invert: false,
+            flight_mouse: false,
+            prompts_mode: PromptsMode::Off,
+            hdr: false,
+            hdr_max_nits: 0,
+            hdr_paper_white: 0,
+            hud_placement: HudPlacement::Default,
+            hud_scale: 0,
+            ds_triggers: DsTriggersMode::Off,
+            ds_trigger_strength: DsTriggerStrength::Default,
+            ds_lightbar: DsLightbarMode::Default,
+            ds_player_leds: DsPlayerLedsMode::Off,
+            ds_haptics: DsHapticsMode::Off,
+            ds_touchpad: DsTouchpadMode::Off,
+            hw_rt: false,
         }
     }
 }
@@ -1731,6 +2222,71 @@ impl LauncherConfig {
         if self.no_mods {
             env.insert("VICTORY_NO_MODS".into(), "1".into());
         }
+        if let Some(v) = self.map_mouse.env_value() {
+            env.insert("VICTORY_MAP_MOUSE".into(), v.into());
+        }
+        if self.map_wheel_invert {
+            env.insert("VICTORY_MAP_WHEEL_INVERT".into(), "1".into());
+        }
+        if self.flight_mouse {
+            env.insert("VICTORY_FLIGHT_MOUSE".into(), "1".into());
+        }
+        if let Some(v) = self.prompts_mode.env_value() {
+            env.insert("VICTORY_PROMPTS".into(), v.into());
+        }
+
+        // T-HDR: HDR10 presentation (opt-in; defaults emit nothing).
+        if self.hdr {
+            env.insert("VICTORY_HDR".into(), "1".into());
+        }
+        if self.hdr_max_nits > 0 {
+            env.insert(
+                "VICTORY_HDR_MAX_NITS".into(),
+                self.hdr_max_nits.clamp(200, 10_000).to_string(),
+            );
+        }
+        if self.hdr_paper_white > 0 {
+            env.insert(
+                "VICTORY_HDR_PAPER_WHITE".into(),
+                self.hdr_paper_white.clamp(80, 500).to_string(),
+            );
+        }
+
+        // T-HUD: Ultrawide radar placement and scale (opt-in; defaults emit nothing).
+        if let Some(v) = self.hud_placement.env_value() {
+            env.insert("VICTORY_HUD_PLACEMENT".into(), v.into());
+        }
+        if let Some((value, _)) = HUD_SCALE_PRESETS.get(self.hud_scale as usize)
+            && !value.is_empty()
+        {
+            env.insert("VICTORY_HUD_SCALE".into(), (*value).into());
+        }
+
+        // T-DUALSENSE: Adaptive triggers, lightbar, player LEDs, USB WASAPI
+        // haptics, and capacitive touchpad (all strictly opt-in).
+        if let Some(v) = self.ds_triggers.env_value() {
+            env.insert("VICTORY_DS_TRIGGERS".into(), v.into());
+        }
+        if let Some(v) = self.ds_trigger_strength.env_value() {
+            env.insert("VICTORY_DS_TRIGGER_STRENGTH".into(), v.into());
+        }
+        if let Some(v) = self.ds_lightbar.env_value() {
+            env.insert("VICTORY_DS_LIGHTBAR".into(), v.into());
+        }
+        if let Some(v) = self.ds_player_leds.env_value() {
+            env.insert("VICTORY_DS_PLAYER_LEDS".into(), v.into());
+        }
+        if let Some(v) = self.ds_haptics.env_value() {
+            env.insert("VICTORY_DS_HAPTICS".into(), v.into());
+        }
+        if let Some(v) = self.ds_touchpad.env_value() {
+            env.insert("VICTORY_DS_TOUCHPAD".into(), v.into());
+        }
+
+        // C2 HWRT: Hardware DXR 1.1 inline ray query (opt-in; default off).
+        if self.hw_rt {
+            env.insert("VICTORY_HW_RT".into(), "1".into());
+        }
 
         // Toggleable Package F switches
         env.insert(
@@ -2221,6 +2777,22 @@ mod tests {
             skip_bink: SkipBink::NotLooping,
             no_advisor: true,
             no_mods: true,
+            map_mouse: MapMouseMode::Full,
+            map_wheel_invert: true,
+            flight_mouse: true,
+            prompts_mode: PromptsMode::PlayStation,
+            hdr: true,
+            hdr_max_nits: 1000,
+            hdr_paper_white: 200,
+            hud_placement: HudPlacement::Edges,
+            hud_scale: 2,
+            ds_triggers: DsTriggersMode::Auto,
+            ds_trigger_strength: DsTriggerStrength::Medium,
+            ds_lightbar: DsLightbarMode::Dynamic,
+            ds_player_leds: DsPlayerLedsMode::P2,
+            ds_haptics: DsHapticsMode::Auto,
+            ds_touchpad: DsTouchpadMode::Split,
+            hw_rt: true,
         };
         assert_eq!(cfg.wave4_enabled_count(), 10);
         let encoded = toml::to_string_pretty(&cfg).unwrap();
@@ -2305,6 +2877,31 @@ extra_env = ""
         assert_eq!(decoded.wait_spin_us, 0);
         assert!(!decoded.loop_report);
         assert_eq!(decoded.nvidia_shadow_replace, NvidiaShadowReplace::Auto);
+        // Wave 3 (Map/Flight/Prompts/HDR/HUD/DualSense/HWRT) fields absent from
+        // the legacy TOML take strict opt-in defaults.
+        assert_eq!(decoded.map_mouse, MapMouseMode::Off);
+        assert!(!decoded.map_wheel_invert);
+        assert!(!decoded.flight_mouse);
+        assert_eq!(decoded.prompts_mode, PromptsMode::Off);
+        assert!(!decoded.hdr);
+        assert_eq!(decoded.hdr_max_nits, 0);
+        assert_eq!(decoded.hdr_paper_white, 0);
+        assert_eq!(decoded.hud_placement, HudPlacement::Default);
+        assert_eq!(decoded.hud_scale, 0);
+        assert_eq!(decoded.ds_triggers, DsTriggersMode::Off);
+        assert_eq!(decoded.ds_trigger_strength, DsTriggerStrength::Default);
+        assert_eq!(decoded.ds_lightbar, DsLightbarMode::Default);
+        assert_eq!(decoded.ds_player_leds, DsPlayerLedsMode::Off);
+        assert_eq!(decoded.ds_haptics, DsHapticsMode::Off);
+        assert_eq!(decoded.ds_touchpad, DsTouchpadMode::Off);
+        assert!(!decoded.hw_rt);
+
+        // Empty TOML also deserializes cleanly with `all_mips == false` (16 GB VRAM safety).
+        let empty: LauncherConfig = toml::from_str("").unwrap();
+        assert!(!empty.all_mips);
+        assert_eq!(empty.map_mouse, MapMouseMode::Off);
+        assert!(!empty.hdr);
+        assert!(!empty.hw_rt);
     }
 
     #[test]
@@ -2860,6 +3457,10 @@ extra_env = ""
         assert_eq!(env.get("VICTORY_UPLOAD_QUEUE").map(String::as_str), Some("4"));
         assert_eq!(env.get("VICTORY_LAZY_COMPARE_MB").map(String::as_str), Some("64"));
         assert_eq!(env.get("VICTORY_LAZY_NARROW").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_LEVELS_ON_DEMAND").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_RIPE_BLOCKS").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_TEXTURE_CATCHUP").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_TEXTURE_STAGE_MS").map(String::as_str), Some("16"));
         assert_eq!(
             env.get("VICTORY_AMBIENT").map(String::as_str),
             Some("constant:0.7")
@@ -2891,9 +3492,14 @@ extra_env = ""
         let def = LauncherConfig::default();
         assert!(!def.profile_log);
         assert!(!def.texture_guard_strict);
+        assert!(!def.all_mips);
         assert_eq!(def.upload_queue_mb, 0);
         assert!(def.skip_defrag_haze);
         let def_env = def.build_env(Path::new("."));
+        assert_eq!(def_env.get("VICTORY_LEVELS_ON_DEMAND").map(String::as_str), Some("1"));
+        assert!(!def_env.contains_key("VICTORY_RIPE_BLOCKS"));
+        assert!(!def_env.contains_key("VICTORY_TEXTURE_CATCHUP"));
+        assert!(!def_env.contains_key("VICTORY_TEXTURE_STAGE_MS"));
         assert_eq!(def_env.get("RUST_LOG").map(String::as_str), Some("warn"));
         assert_eq!(def_env.get("VICTORY_LOG").map(String::as_str), Some("warn"));
         assert_eq!(def_env.get("VICTORY_TEXTURE_GUARD").map(String::as_str), Some("1"));
@@ -2920,7 +3526,6 @@ extra_env = ""
         );
         assert_eq!(def_env.get("VICTORY_TABLED_REREAD").map(String::as_str), Some("1"));
         assert_eq!(def_env.get("VICTORY_TEXSPK_PASS_MS").map(String::as_str), Some("1"));
-        assert_eq!(def_env.get("VICTORY_TEXTURE_CATCHUP").map(String::as_str), Some("1"));
         assert_eq!(def_env.get("VICTORY_LATE_WAIT_LISTS").map(String::as_str), Some("768"));
         assert_eq!(def_env.get("VICTORY_SUBMIT_FRAMES").map(String::as_str), Some("1"));
         assert_eq!(def_env.get("VICTORY_SUBMIT_DEPTH").map(String::as_str), Some("128"));
@@ -3082,5 +3687,260 @@ extra_env = ""
         );
         assert_eq!(odd_env.get("VICTORY_DARK_TITLE").map(String::as_str), Some("0"));
         assert_eq!(odd_env.get("VICTORY_SKIP_BINK").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn all_mips_defaults_false_for_16gb_vram_safety() {
+        let def = LauncherConfig::default();
+        assert!(!def.all_mips, "all_mips must default to false for 16 GB VRAM safety");
+        let def_env = def.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(
+            def_env.get("VICTORY_LEVELS_ON_DEMAND").map(String::as_str),
+            Some("1")
+        );
+        assert!(!def_env.contains_key("VICTORY_RIPE_BLOCKS"));
+        assert!(!def_env.contains_key("VICTORY_TEXTURE_CATCHUP"));
+        assert!(!def_env.contains_key("VICTORY_TEXTURE_STAGE_MS"));
+
+        let on = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            all_mips: true,
+            ..LauncherConfig::default()
+        };
+        let on_env = on.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(
+            on_env.get("VICTORY_LEVELS_ON_DEMAND").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(on_env.get("VICTORY_RIPE_BLOCKS").map(String::as_str), Some("0"));
+        assert_eq!(
+            on_env.get("VICTORY_TEXTURE_CATCHUP").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            on_env.get("VICTORY_TEXTURE_STAGE_MS").map(String::as_str),
+            Some("16")
+        );
+    }
+
+    #[test]
+    fn wave3_opt_in_features_default_to_no_emit_and_emit_exact_env() {
+        // Strict opt-in: default LauncherConfig emits none of the new Wave 3 env vars.
+        let def_env = LauncherConfig::default().build_env_for_threads(Path::new("."), 16);
+        for key in [
+            "VICTORY_MAP_MOUSE",
+            "VICTORY_MAP_WHEEL_INVERT",
+            "VICTORY_FLIGHT_MOUSE",
+            "VICTORY_PROMPTS",
+            "VICTORY_HDR",
+            "VICTORY_HDR_MAX_NITS",
+            "VICTORY_HDR_PAPER_WHITE",
+            "VICTORY_HUD_PLACEMENT",
+            "VICTORY_HUD_SCALE",
+            "VICTORY_DS_TRIGGERS",
+            "VICTORY_DS_TRIGGER_STRENGTH",
+            "VICTORY_DS_LIGHTBAR",
+            "VICTORY_DS_PLAYER_LEDS",
+            "VICTORY_DS_HAPTICS",
+            "VICTORY_DS_TOUCHPAD",
+            "VICTORY_HW_RT",
+        ] {
+            assert!(
+                !def_env.contains_key(key),
+                "{key} must not be emitted by default"
+            );
+        }
+
+        // Non-default selections emit the exact runtime values.
+        let full = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            map_mouse: MapMouseMode::Full,
+            map_wheel_invert: true,
+            flight_mouse: true,
+            prompts_mode: PromptsMode::Auto,
+            hdr: true,
+            hdr_max_nits: 1000,
+            hdr_paper_white: 250,
+            hud_placement: HudPlacement::Edges,
+            hud_scale: 1, // "75%"
+            ds_triggers: DsTriggersMode::Auto,
+            ds_trigger_strength: DsTriggerStrength::Medium,
+            ds_lightbar: DsLightbarMode::Dynamic,
+            ds_player_leds: DsPlayerLedsMode::Auto,
+            ds_haptics: DsHapticsMode::Auto,
+            ds_touchpad: DsTouchpadMode::Map,
+            hw_rt: true,
+            ..LauncherConfig::default()
+        };
+        let env = full.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(env.get("VICTORY_MAP_MOUSE").map(String::as_str), Some("full"));
+        assert_eq!(
+            env.get("VICTORY_MAP_WHEEL_INVERT").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(env.get("VICTORY_FLIGHT_MOUSE").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_PROMPTS").map(String::as_str), Some("auto"));
+        assert_eq!(env.get("VICTORY_HDR").map(String::as_str), Some("1"));
+        assert_eq!(
+            env.get("VICTORY_HDR_MAX_NITS").map(String::as_str),
+            Some("1000")
+        );
+        assert_eq!(
+            env.get("VICTORY_HDR_PAPER_WHITE").map(String::as_str),
+            Some("250")
+        );
+        assert_eq!(
+            env.get("VICTORY_HUD_PLACEMENT").map(String::as_str),
+            Some("edges")
+        );
+        assert_eq!(env.get("VICTORY_HUD_SCALE").map(String::as_str), Some("75%"));
+        assert_eq!(
+            env.get("VICTORY_DS_TRIGGERS").map(String::as_str),
+            Some("auto")
+        );
+        assert_eq!(
+            env.get("VICTORY_DS_TRIGGER_STRENGTH").map(String::as_str),
+            Some("medium")
+        );
+        assert_eq!(
+            env.get("VICTORY_DS_LIGHTBAR").map(String::as_str),
+            Some("dynamic")
+        );
+        assert_eq!(
+            env.get("VICTORY_DS_PLAYER_LEDS").map(String::as_str),
+            Some("auto")
+        );
+        assert_eq!(env.get("VICTORY_DS_HAPTICS").map(String::as_str), Some("auto"));
+        assert_eq!(env.get("VICTORY_DS_TOUCHPAD").map(String::as_str), Some("map"));
+        assert_eq!(env.get("VICTORY_HW_RT").map(String::as_str), Some("1"));
+
+        // Verify remaining enum variants, clamping, and out-of-range hud_scale handling.
+        let alt = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            map_mouse: MapMouseMode::Wheel,
+            prompts_mode: PromptsMode::PlayStation,
+            hdr_max_nits: 50,      // clamped to 200
+            hdr_paper_white: 9999, // clamped to 500
+            hud_scale: 99,         // out of range -> no emit
+            ds_triggers: DsTriggersMode::On,
+            ds_trigger_strength: DsTriggerStrength::Weak,
+            ds_lightbar: DsLightbarMode::Amber,
+            ds_player_leds: DsPlayerLedsMode::P4,
+            ds_haptics: DsHapticsMode::On,
+            ds_touchpad: DsTouchpadMode::Split,
+            ..LauncherConfig::default()
+        };
+        let alt_env = alt.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(alt_env.get("VICTORY_MAP_MOUSE").map(String::as_str), Some("wheel"));
+        assert_eq!(
+            alt_env.get("VICTORY_PROMPTS").map(String::as_str),
+            Some("playstation")
+        );
+        assert_eq!(
+            alt_env.get("VICTORY_HDR_MAX_NITS").map(String::as_str),
+            Some("200")
+        );
+        assert_eq!(
+            alt_env.get("VICTORY_HDR_PAPER_WHITE").map(String::as_str),
+            Some("500")
+        );
+        assert!(!alt_env.contains_key("VICTORY_HUD_SCALE"));
+        assert_eq!(
+            alt_env.get("VICTORY_DS_TRIGGERS").map(String::as_str),
+            Some("on")
+        );
+        assert_eq!(
+            alt_env.get("VICTORY_DS_TRIGGER_STRENGTH").map(String::as_str),
+            Some("weak")
+        );
+        assert_eq!(
+            alt_env.get("VICTORY_DS_LIGHTBAR").map(String::as_str),
+            Some("amber")
+        );
+        assert_eq!(
+            alt_env.get("VICTORY_DS_PLAYER_LEDS").map(String::as_str),
+            Some("p4")
+        );
+        assert_eq!(alt_env.get("VICTORY_DS_HAPTICS").map(String::as_str), Some("on"));
+        assert_eq!(
+            alt_env.get("VICTORY_DS_TOUCHPAD").map(String::as_str),
+            Some("split")
+        );
+
+        // Exhaustive check for every remaining enum variant env value and index round-trip.
+        for (i, &v) in MapMouseMode::ALL.iter().enumerate() {
+            assert_eq!(v.index(), i);
+            assert_eq!(MapMouseMode::from_index(i), v);
+            assert!(!v.label().is_empty());
+        }
+        for (i, &v) in PromptsMode::ALL.iter().enumerate() {
+            assert_eq!(v.index(), i);
+            assert_eq!(PromptsMode::from_index(i), v);
+            assert!(!v.label().is_empty());
+        }
+        for (i, &v) in HudPlacement::ALL.iter().enumerate() {
+            assert_eq!(v.index(), i);
+            assert_eq!(HudPlacement::from_index(i), v);
+            assert!(!v.label().is_empty());
+        }
+        for (i, &v) in DsTriggersMode::ALL.iter().enumerate() {
+            assert_eq!(v.index(), i);
+            assert_eq!(DsTriggersMode::from_index(i), v);
+            assert!(!v.label().is_empty());
+        }
+        for (i, &v) in DsTriggerStrength::ALL.iter().enumerate() {
+            assert_eq!(v.index(), i);
+            assert_eq!(DsTriggerStrength::from_index(i), v);
+            assert!(!v.label().is_empty());
+        }
+        for (i, &v) in DsLightbarMode::ALL.iter().enumerate() {
+            assert_eq!(v.index(), i);
+            assert_eq!(DsLightbarMode::from_index(i), v);
+            assert!(!v.label().is_empty());
+        }
+        for (i, &v) in DsPlayerLedsMode::ALL.iter().enumerate() {
+            assert_eq!(v.index(), i);
+            assert_eq!(DsPlayerLedsMode::from_index(i), v);
+            assert!(!v.label().is_empty());
+        }
+        for (i, &v) in DsHapticsMode::ALL.iter().enumerate() {
+            assert_eq!(v.index(), i);
+            assert_eq!(DsHapticsMode::from_index(i), v);
+            assert!(!v.label().is_empty());
+        }
+        for (i, &v) in DsTouchpadMode::ALL.iter().enumerate() {
+            assert_eq!(v.index(), i);
+            assert_eq!(DsTouchpadMode::from_index(i), v);
+            assert!(!v.label().is_empty());
+        }
+        assert_eq!(HDR_MAX_NITS_PRESETS[0].0, 0);
+        assert_eq!(HDR_PAPER_WHITE_PRESETS[0].0, 0);
+        assert_eq!(HUD_SCALE_PRESETS[0].0, "");
+        assert_eq!(PromptsMode::Keys.env_value(), Some("keys"));
+        assert_eq!(PromptsMode::Xbox.env_value(), Some("xbox"));
+        assert_eq!(DsTriggerStrength::Off.env_value(), Some("off"));
+        assert_eq!(DsLightbarMode::Off.env_value(), Some("off"));
+        assert_eq!(DsLightbarMode::Blue.env_value(), Some("blue"));
+        assert_eq!(DsLightbarMode::Red.env_value(), Some("red"));
+        assert_eq!(DsLightbarMode::Magenta.env_value(), Some("magenta"));
+        assert_eq!(DsLightbarMode::White.env_value(), Some("white"));
+        assert_eq!(DsPlayerLedsMode::P1.env_value(), Some("p1"));
+        assert_eq!(DsPlayerLedsMode::P2.env_value(), Some("p2"));
+        assert_eq!(DsPlayerLedsMode::P3.env_value(), Some("p3"));
+        assert_eq!(DsTouchpadMode::On.env_value(), Some("on"));
+
+        // `extra_env` overrides Wave 3 controls.
+        let ov = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            hdr: true,
+            hw_rt: true,
+            prompts_mode: PromptsMode::Keys,
+            extra_env: "VICTORY_HDR=0; VICTORY_HW_RT=0; VICTORY_PROMPTS=xbox".into(),
+            ..LauncherConfig::default()
+        };
+        let ov_env = ov.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(ov_env.get("VICTORY_HDR").map(String::as_str), Some("0"));
+        assert_eq!(ov_env.get("VICTORY_HW_RT").map(String::as_str), Some("0"));
+        assert_eq!(ov_env.get("VICTORY_PROMPTS").map(String::as_str), Some("xbox"));
     }
 }
