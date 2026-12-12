@@ -46,6 +46,8 @@ tempfile = "3.27.0"
 opus-pure = "0.2.4"
 # Low-contention multi-threaded global allocator (MIT).
 mimalloc = "0.1.52"
+# x86-64 instruction decoder for title-code detour engine (`victory-loader`).
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

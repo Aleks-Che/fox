@@ -27,8 +27,11 @@ pub mod callhook;
 mod console_insn;
 mod crash;
 #[cfg(windows)]
+pub mod detour;
+#[cfg(windows)]
 pub mod frame_rate;
 pub mod prepare;
+pub mod ps5_rumble;
 pub(crate) mod publish;
 pub mod resolution;
 pub mod resolve;
@@ -42,6 +45,7 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
+pub mod vehicle_notch;
 #[cfg(windows)]
 pub mod write_sites;
 #[cfg(windows)]
@@ -53,6 +57,11 @@ pub use crash::{
 };
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
+#[cfg(windows)]
+pub use detour::{
+    DetourError, call_site, call_stub, decode_displaced, detour, detour_found, near_data, patch,
+    replace,
+};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -65,7 +74,8 @@ pub use threads::disable_thread_calls;
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
 #[cfg(windows)]
 pub use windows::{
-    BindReport, LoadedImage, MissingImport, WithTitleDlls, load, load_title_dll, load_title_dlls,
+    BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
+    load_title_dlls,
 };
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.
