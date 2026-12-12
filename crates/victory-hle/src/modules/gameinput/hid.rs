@@ -267,12 +267,13 @@ fn claim_slot<'a>(
     Some(index)
 }
 
-/// The pads' device side: enumeration, one reader thread per pad, rumble.
+/// The pads' device side: enumeration, one reader thread per pad, rumble,
+/// DualSense/DS4 adaptive triggers, light bar, player LEDs, and touchpad gestures.
 #[cfg(windows)]
 pub(super) mod devices {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::Instant;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
@@ -285,37 +286,70 @@ pub(super) mod devices {
         HidD_SetOutputReport, HidP_GetCaps,
     };
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+        INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
+        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        ReadFile, WriteFile,
     };
-    use windows_sys::Win32::System::IO::CancelIoEx;
+    use windows_sys::Win32::System::IO::{
+        CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
+    };
+    use windows_sys::Win32::System::Threading::CreateEventW;
 
-    use super::{Kind, PadState, bluetooth_path, claim_slot, kind, parse, rumble};
+    use super::super::{playstation, touchpad};
+    use super::{Kind, PadState, bluetooth_path, claim_slot, kind, parse};
 
     /// How often to look for pads plugged in or taken out.
-    const ENUM_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+    const ENUM_EVERY: Duration = Duration::from_secs(1);
     /// A reading older than this is a pad that stopped reporting (asleep or
     /// gone): the slot reads empty until a fresh one arrives.
     const STALE_MS: u128 = 500;
+    /// Overlapped HID read timeout before probing whether a Bluetooth pad is still alive.
+    const QUIET_MS: u32 = 500;
+    /// Maximum wait for an overlapped HID output report write.
+    const WRITE_MS: u32 = 100;
 
-    /// One pad: its reader thread's latest reading, and the handle rumble
-    /// writes to. The thread owns the reading loop; the handle stays open
-    /// until the thread has been cancelled and joined.
+    #[derive(Default)]
+    struct PadShared {
+        state: Option<(PadState, Instant)>,
+        touch_pulse: Option<(u32, Instant)>,
+        rumble: (u16, u16),
+        slot: Option<usize>,
+    }
+
+    struct ActiveHandle {
+        id: u64,
+        handle: usize,
+        shared: Arc<Mutex<PadShared>>,
+        releasing: bool,
+    }
+
+    /// Open HID handles whose reader threads are still running, tracked globally
+    /// so [`stop_all`] can cancel reads and wait for exit trigger-release reports.
+    static ACTIVE_HANDLES: Mutex<Vec<ActiveHandle>> = Mutex::new(Vec::new());
+    static RELEASED: Condvar = Condvar::new();
+    static NEXT_PAD_ID: AtomicU64 = AtomicU64::new(1);
+
+    fn active_handles() -> std::sync::MutexGuard<'static, Vec<ActiveHandle>> {
+        ACTIVE_HANDLES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One pad: its reader thread's latest reading and shared output targets.
+    /// The reader thread exclusively owns closing the HID handle after removing
+    /// itself from [`ACTIVE_HANDLES`].
     struct Pad {
+        id: u64,
         slot: Option<usize>,
         kind: Kind,
         bt: bool,
         path: String,
-        /// As a number, so the pad (and the host source holding it) is Send.
-        handle: usize,
-        state: Arc<Mutex<Option<(PadState, Instant)>>>,
+        shared: Arc<Mutex<PadShared>>,
         alive: Arc<AtomicBool>,
         reader: Option<std::thread::JoinHandle<()>>,
-        seq: u8,
-        /// The length Windows wants of an output report to this device (0: not known).
-        output_len: usize,
     }
 
     /// The lengths Windows gives this device's input, feature and output
@@ -364,16 +398,62 @@ pub(super) mod devices {
         report
     }
 
+    /// Cancels pending I/O on one pad if its reader has not started its final release write.
+    fn cancel_pad(id: u64) {
+        let handles = active_handles();
+        if let Some(entry) = handles.iter().find(|e| e.id == id && !e.releasing) {
+            // SAFETY: `entry.handle` stays open until the reader removes itself from `ACTIVE_HANDLES`.
+            unsafe { CancelIoEx(entry.handle as HANDLE, std::ptr::null()) };
+        }
+    }
+
+    /// Stops rumble motors and releases DualSense adaptive triggers (`0x05`) on
+    /// every open Sony pad before process exit. Safe and idempotent when called
+    /// repeatedly or before any Sony pad was ever opened.
+    pub(in crate::modules::gameinput) fn stop_all() -> bool {
+        playstation::begin_release();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut handles = active_handles();
+        if handles.is_empty() {
+            return false;
+        }
+        let cancel_waiting = |handles: &mut Vec<ActiveHandle>| {
+            for entry in handles.iter_mut() {
+                entry
+                    .shared
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .rumble = (0, 0);
+                if !entry.releasing {
+                    // SAFETY: `entry.handle` remains open until its reader removes it under this lock.
+                    unsafe { CancelIoEx(entry.handle as HANDLE, std::ptr::null()) };
+                }
+            }
+        };
+        cancel_waiting(&mut handles);
+        while !handles.is_empty() {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let step = left.min(Duration::from_millis(50));
+            let (guard, wait_result) = RELEASED
+                .wait_timeout(handles, step)
+                .unwrap_or_else(PoisonError::into_inner);
+            handles = guard;
+            if wait_result.timed_out() && !handles.is_empty() {
+                cancel_waiting(&mut handles);
+            }
+        }
+        true
+    }
+
     impl Drop for Pad {
         fn drop(&mut self) {
             self.alive.store(false, Ordering::Relaxed);
-            // SAFETY: our handle; unblocks the reader's ReadFile.
-            unsafe { CancelIoEx(self.handle as HANDLE, std::ptr::null()) };
+            cancel_pad(self.id);
             if let Some(reader) = self.reader.take() {
                 let _ = reader.join();
             }
-            // SAFETY: our handle, the reader has left.
-            unsafe { CloseHandle(self.handle as HANDLE) };
         }
     }
 
@@ -390,43 +470,52 @@ pub(super) mod devices {
             self.enumerate();
             let index = claim_slot(self.pads.iter_mut().map(|pad| &mut pad.slot), slot)?;
             let pad = &self.pads[index];
-            let state = pad.state.lock().unwrap_or_else(|e| e.into_inner());
-            let (state, at) = state.as_ref()?;
+            let mut shared = pad.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            shared.slot = Some(slot);
+            let (mut state, at) = shared.state?;
             if at.elapsed().as_millis() > STALE_MS {
                 return None;
             }
-            Some(*state)
+            if let Some((buttons, expires)) = shared.touch_pulse
+                && Instant::now() < expires
+            {
+                state.buttons |= buttons;
+            }
+            Some(state)
         }
 
         /// An XInput device has taken this slot; the HID device can move to a free one.
         pub(in crate::modules::gameinput) fn release_slot(&mut self, slot: usize) {
             if let Some(pad) = self.pads.iter_mut().find(|pad| pad.slot == Some(slot)) {
                 pad.slot = None;
+                pad.shared
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .slot = None;
             }
         }
 
-        /// Motor speeds (0 to 255 each) to the pad in `slot`.
-        pub(in crate::modules::gameinput) fn rumble(&mut self, slot: usize, left: u8, right: u8) {
+        /// Motor speeds (`low` = heavy left, `high` = light right, 0..=65535) to
+        /// the pad in `slot`; the pad's reader thread writes the report asynchronously.
+        pub(in crate::modules::gameinput) fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             let Some(pad) = self.pads.iter_mut().find(|pad| pad.slot == Some(slot)) else {
                 return;
             };
             if !pad.alive.load(Ordering::Relaxed) {
                 return;
             }
-            let data = padded(rumble(pad.kind, pad.bt, left, right, pad.seq), pad.output_len);
-            pad.seq = (pad.seq + 1) & 0xF;
-            // SAFETY: our handle and a report of the pad's own size.
-            let ok = unsafe {
-                HidD_SetOutputReport(pad.handle as HANDLE, data.as_ptr().cast(), data.len() as u32)
-            };
-            if !ok {
-                tracing::debug!(path = %pad.path, "a Sony pad took no rumble report");
-            }
+            pad.shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .rumble = (low, high);
         }
 
         /// Look for new pads, drop the ones whose reader has left.
         fn enumerate(&mut self) {
             self.pads.retain(|p| p.alive.load(Ordering::Relaxed));
+            if playstation::is_releasing() {
+                return;
+            }
             if self.enumerated.is_some_and(|at| at.elapsed() < ENUM_EVERY) {
                 return;
             }
@@ -492,6 +581,64 @@ pub(super) mod devices {
         }
     }
 
+    /// Writes one HID output report using overlapped `WriteFile` (with `WRITE_MS`
+    /// timeout) and falls back to `HidD_SetOutputReport` if the driver immediately
+    /// rejects `WriteFile`.
+    fn write_report(handle: HANDLE, event: HANDLE, report: &[u8]) -> bool {
+        if !event.is_null() {
+            // SAFETY: plain zeroed OVERLAPPED with our manual-reset event.
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            overlapped.hEvent = event;
+            let mut put = 0u32;
+            // SAFETY: `report` and `overlapped` outlive the I/O (awaited or cancelled below).
+            let started = unsafe {
+                WriteFile(
+                    handle,
+                    report.as_ptr(),
+                    report.len() as u32,
+                    std::ptr::null_mut(),
+                    &mut overlapped,
+                )
+            };
+            // SAFETY: plain query.
+            if started != 0 || unsafe { GetLastError() } == ERROR_IO_PENDING {
+                // SAFETY: overlapped write initiated above.
+                if unsafe { GetOverlappedResultEx(handle, &overlapped, &mut put, WRITE_MS, 0) } != 0
+                {
+                    return true;
+                }
+                // SAFETY: cancel and wait so nothing touches `report` or `overlapped` after return.
+                unsafe {
+                    CancelIoEx(handle, &overlapped);
+                    GetOverlappedResult(handle, &overlapped, &mut put, 1);
+                }
+                return false;
+            }
+        }
+        // SAFETY: open handle and report sized for the device.
+        unsafe { HidD_SetOutputReport(handle, report.as_ptr().cast(), report.len() as u32) }
+    }
+
+    /// Requests the calibration feature report that switches a Bluetooth pad
+    /// to its full input reports (`0x31` on DualSense, `0x11` on DualShock 4)
+    /// and verifies an idle Bluetooth pad is still awake.
+    fn request_full_reports(handle: HANDLE, kind: Kind, feature_len: usize) -> bool {
+        let candidates: &[(u8, usize)] = match kind {
+            Kind::Ds4 => &[(0x02, 37), (0x05, 41)],
+            Kind::DualSense => &[(0x05, 41), (0x20, 64)],
+        };
+        for &(id, min_len) in candidates {
+            let len = min_len.max(feature_len);
+            let mut feature = vec![0u8; len];
+            feature[0] = id;
+            // SAFETY: open handle and writable feature buffer of length `len`.
+            if unsafe { HidD_GetFeature(handle, feature.as_mut_ptr().cast(), len as u32) } {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The device path of one interface, `None` when it cannot be read.
     fn path_of(set: isize, iface: &SP_DEVICE_INTERFACE_DATA) -> Option<String> {
         let mut needed = 0u32;
@@ -539,14 +686,27 @@ pub(super) mod devices {
         }))
     }
 
+    /// Removes pad `id` from [`ACTIVE_HANDLES`], wakes any waiting [`stop_all`],
+    /// and notifies [`playstation`] when the last open pad disconnects.
+    fn unregister_pad(id: u64) {
+        let remaining = {
+            let mut handles = active_handles();
+            handles.retain(|e| e.id != id);
+            let count = handles.len();
+            RELEASED.notify_all();
+            count
+        };
+        playstation::on_pad_count_changed(remaining);
+    }
+
     /// Open one HID device; `None` when it is not a Sony pad we know or
     /// cannot be opened. A Bluetooth pad is asked for its full reports (the
     /// feature read switches the DualShock from the minimal report; the
-    /// DualSense starts reporting after a feature read and an output).
+    /// DualSense starts reporting full `0x31` frames after calibration + output).
     fn open(path: &str) -> Option<Pad> {
         let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
-        // SAFETY: a null-terminated path; shared read/write, as other HID
-        // clients (Steam, DS4Windows) open it too.
+        // SAFETY: a null-terminated path; shared read/write, overlapped I/O so
+        // reads and writes time out cleanly and cancel promptly on exit.
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -554,7 +714,7 @@ pub(super) mod devices {
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 std::ptr::null(),
                 OPEN_EXISTING,
-                0,
+                FILE_FLAG_OVERLAPPED,
                 std::ptr::null_mut(),
             )
         };
@@ -575,66 +735,70 @@ pub(super) mod devices {
         };
         let (input_len, feature_len, output_len) = report_lengths(handle);
         let bt = bluetooth(path, input_len);
+        let sony = playstation::Sony::from(kind);
         if bt {
-            // The feature read that switches the pad to its full reports:
-            // 0x05 (41 bytes) for the DualShock, 0x20 (64) for the DualSense.
-            let (id, len) = match kind {
-                Kind::Ds4 => (0x05u8, 41usize),
-                Kind::DualSense => (0x20, 64),
-            };
-            // (As long as Windows says this device's feature reports are, where it says.)
-            let len = len.max(feature_len);
-            let mut feature = vec![0u8; len];
-            feature[0] = id;
-            // SAFETY: our handle and a feature buffer of the report's size.
-            if !unsafe { HidD_GetFeature(handle, feature.as_mut_ptr().cast(), len as u32) } {
+            if !request_full_reports(handle, kind, feature_len) {
                 tracing::debug!(
                     path,
                     "a Sony pad gave no calibration/firmware feature; reading on"
                 );
             }
-            // An output report too: the DualShock's sets the 4 ms poll, the
-            // DualSense's starts its Bluetooth reporting.
-            let init = padded(rumble(kind, true, 0, 0, 0), output_len);
-            // SAFETY: our handle and a report of the size Windows wants.
-            unsafe { HidD_SetOutputReport(handle, init.as_ptr().cast(), init.len() as u32) };
+            // One initial zero output report starts Bluetooth reporting on DualSense/DS4.
+            let init = playstation::output_report(
+                sony,
+                true,
+                output_len,
+                0,
+                0,
+                playstation::Triggers::default(),
+                None,
+                None,
+                0,
+            );
+            // SAFETY: open handle and buffer sized to `output_len`.
+            let _ = unsafe { HidD_SetOutputReport(handle, init.as_ptr().cast(), init.len() as u32) };
         }
-        let state = Arc::new(Mutex::new(None));
+        let id = NEXT_PAD_ID.fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::new(Mutex::new(PadShared::default()));
         let alive = Arc::new(AtomicBool::new(true));
+        let handle_num = handle as usize;
+        {
+            let mut handles = active_handles();
+            if playstation::is_releasing() {
+                drop(handles);
+                // SAFETY: handle was just opened and never exposed.
+                unsafe { CloseHandle(handle) };
+                return None;
+            }
+            handles.push(ActiveHandle {
+                id,
+                handle: handle_num,
+                shared: Arc::clone(&shared),
+                releasing: false,
+            });
+        }
+        playstation::on_pad_connected();
         let reader = {
-            let (state, alive) = (Arc::clone(&state), Arc::clone(&alive));
-            let handle_num = handle as usize;
+            let (shared, alive) = (Arc::clone(&shared), Arc::clone(&alive));
             let spawned = std::thread::Builder::new().name("hid-pad".into()).spawn(move || {
-                let handle = handle_num as HANDLE;
-                // As long as this device's input reports are for Windows (547 bytes for a
-                // DualShock 4 on Bluetooth): a read into less is refused.
-                let mut buf = vec![0u8; input_len.max(128)];
-                while alive.load(Ordering::Relaxed) {
-                    let mut got = 0u32;
-                    // SAFETY: our handle and buffer; blocks until a report.
-                    if unsafe {
-                        ReadFile(
-                            handle,
-                            buf.as_mut_ptr(),
-                            buf.len() as u32,
-                            &mut got,
-                            std::ptr::null_mut(),
-                        )
-                    } == 0
-                    {
-                        break;
-                    }
-                    if let Some(parsed) = parse(kind, bt, &buf[..got as usize]) {
-                        *state.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some((parsed, Instant::now()));
-                    }
-                }
-                alive.store(false, Ordering::Relaxed);
+                run_reader(
+                    handle_num as HANDLE,
+                    id,
+                    kind,
+                    sony,
+                    bt,
+                    input_len,
+                    feature_len,
+                    output_len,
+                    shared,
+                    alive,
+                );
             });
             match spawned {
                 Ok(reader) => reader,
                 Err(e) => {
                     tracing::warn!(error = %e, path, "no reader thread for a Sony pad");
+                    unregister_pad(id);
                     // SAFETY: our handle, no reader was started.
                     unsafe { CloseHandle(handle) };
                     return None;
@@ -642,17 +806,240 @@ pub(super) mod devices {
             }
         };
         Some(Pad {
+            id,
             slot: None,
             kind,
             bt,
             path: path.to_string(),
-            handle: handle as usize,
-            state,
+            shared,
             alive,
             reader: Some(reader),
-            seq: 0,
-            output_len,
         })
+    }
+
+    fn run_reader(
+        handle: HANDLE,
+        id: u64,
+        kind: Kind,
+        sony: playstation::Sony,
+        bt: bool,
+        input_len: usize,
+        feature_len: usize,
+        output_len: usize,
+        shared: Arc<Mutex<PadShared>>,
+        alive: Arc<AtomicBool>,
+    ) {
+        // SAFETY: unnamed manual-reset Win32 events.
+        let (read_event, write_event) = unsafe {
+            (
+                CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
+                CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
+            )
+        };
+        let mut buf = vec![0u8; input_len.max(128)];
+        let touchpad_mode = touchpad::mode();
+        let mut tracker = touchpad::TouchpadTracker::new();
+        let mut seq = 0u8;
+        let mut sent_rumble = (0u16, 0u16);
+        let mut sent_triggers = playstation::Triggers::default();
+        let mut sent_lightbar: Option<[u8; 3]> = None;
+        let mut sent_leds: Option<u8> = None;
+        let mut write_failed = false;
+
+        // If adaptive triggers are opted in, clear any leftover resistance from a
+        // previous crashed session before the title sets new effects.
+        if sony == playstation::Sony::DualSense
+            && output_len > 0
+            && playstation::triggers_enabled()
+        {
+            let clear = playstation::release_report(sony, bt, output_len, false, false);
+            let _ = write_report(handle, write_event, &clear);
+        }
+
+        'pad: while alive.load(Ordering::Relaxed) && !playstation::is_releasing() {
+            if read_event.is_null() {
+                break 'pad;
+            }
+            let (wanted_rumble, slot) = {
+                let s = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                (s.rumble, s.slot)
+            };
+            let wanted_triggers = playstation::triggers();
+            let wanted_lightbar = playstation::lightbar();
+            let wanted_leds = playstation::player_leds_for_slot(slot);
+            let need_lightbar = wanted_lightbar.is_some() && wanted_lightbar != sent_lightbar;
+            let need_leds = wanted_leds != sent_leds;
+            if (wanted_rumble != sent_rumble
+                || wanted_triggers != sent_triggers
+                || need_lightbar
+                || need_leds)
+                && output_len > 0
+            {
+                let outgoing_triggers =
+                    playstation::resolve_trigger_transition(sent_triggers, wanted_triggers);
+                let outgoing_leds = match (sent_leds, wanted_leds) {
+                    (_, Some(leds)) => Some(leds),
+                    (Some(_), None) => Some(playstation::PLAYER_LED_IMMEDIATE),
+                    (None, None) => None,
+                };
+                sent_rumble = wanted_rumble;
+                sent_triggers = wanted_triggers;
+                sent_lightbar = wanted_lightbar;
+                sent_leds = wanted_leds;
+                let report = playstation::output_report(
+                    sony,
+                    bt,
+                    output_len,
+                    wanted_rumble.0,
+                    wanted_rumble.1,
+                    outgoing_triggers,
+                    wanted_lightbar,
+                    outgoing_leds,
+                    seq,
+                );
+                seq = (seq + 1) & 0x0F;
+                if !write_report(handle, write_event, &report)
+                    && !write_failed
+                    && !playstation::is_releasing()
+                {
+                    write_failed = true;
+                    tracing::debug!(?kind, bt, "a Sony pad output report did not go out");
+                }
+            }
+            if !alive.load(Ordering::Relaxed) || playstation::is_releasing() {
+                break 'pad;
+            }
+
+            // SAFETY: zeroed OVERLAPPED with our manual-reset event.
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            overlapped.hEvent = read_event;
+            let mut got = 0u32;
+            // SAFETY: `buf` and `overlapped` stay alive until the read completes or is cancelled.
+            let started = unsafe {
+                ReadFile(
+                    handle,
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    std::ptr::null_mut(),
+                    &mut overlapped,
+                )
+            };
+            // SAFETY: plain query.
+            if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
+                break 'pad;
+            }
+            loop {
+                // SAFETY: overlapped read started above.
+                let done =
+                    unsafe { GetOverlappedResultEx(handle, &overlapped, &mut got, QUIET_MS, 0) };
+                if done != 0 {
+                    if got == 0 {
+                        break 'pad;
+                    }
+                    break;
+                }
+                // SAFETY: plain query.
+                if unsafe { GetLastError() } != WAIT_TIMEOUT {
+                    break 'pad;
+                }
+                if !alive.load(Ordering::Relaxed) || playstation::is_releasing() {
+                    // SAFETY: cancel and drain before leaving loop.
+                    unsafe {
+                        CancelIoEx(handle, &overlapped);
+                        GetOverlappedResult(handle, &overlapped, &mut got, 1);
+                    }
+                    break 'pad;
+                }
+                tracker.reset();
+                shared
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .touch_pulse = None;
+                if bt && !request_full_reports(handle, kind, feature_len) {
+                    // SAFETY: cancel and drain before leaving loop.
+                    unsafe {
+                        CancelIoEx(handle, &overlapped);
+                        GetOverlappedResult(handle, &overlapped, &mut got, 1);
+                    }
+                    break 'pad;
+                }
+            }
+
+            let report = &buf[..got as usize];
+            if let Some(mut parsed) = parse(kind, bt, report) {
+                let now = Instant::now();
+                let mut pulse_update: Option<Option<(u32, Instant)>> = None;
+                if touchpad_mode != touchpad::TouchpadMode::Off {
+                    let packets = touchpad::parse_report(sony, report, bt);
+                    let (create_held, click_held) = playstation::raw_clicks(sony, report, bt);
+                    let out = tracker.update(
+                        touchpad_mode,
+                        &packets,
+                        click_held,
+                        crate::mapmouse::is_map_active(),
+                        false,
+                        now,
+                    );
+                    if out.click_as_menu {
+                        playstation::apply_split_click(&mut parsed, create_held);
+                    }
+                    if out.map_pan != [0.0, 0.0] {
+                        crate::mapmouse::on_touchpad_drag(out.map_pan[0], out.map_pan[1]);
+                    }
+                    if out.map_zoom != 0 {
+                        crate::mapmouse::on_touchpad_zoom(out.map_zoom);
+                    }
+                    if out.clear_pulse {
+                        pulse_update = Some(None);
+                    }
+                    if out.pulse_buttons != 0 {
+                        pulse_update = Some(Some((
+                            out.pulse_buttons,
+                            now + touchpad::PULSE_DURATION,
+                        )));
+                    }
+                }
+                let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                s.state = Some((parsed, now));
+                if let Some(pulse) = pulse_update {
+                    s.touch_pulse = pulse;
+                }
+            }
+        }
+
+        // Mark releasing before writing the final release report so retry cancels
+        // from `stop_all()` cannot abort our trigger-off / motor-stop packet.
+        if let Some(entry) = active_handles().iter_mut().find(|e| e.id == id) {
+            entry.releasing = true;
+        }
+        let had_active_output = sent_rumble != (0, 0)
+            || sent_triggers.left[0] != 0
+            || sent_triggers.right[0] != 0
+            || sent_lightbar.is_some()
+            || sent_leds.is_some()
+            || (sony == playstation::Sony::DualSense && playstation::triggers_enabled());
+        if had_active_output && output_len > 0 {
+            let release = playstation::release_report(
+                sony,
+                bt,
+                output_len,
+                sent_lightbar.is_some(),
+                sent_leds.is_some(),
+            );
+            let _ = write_report(handle, write_event, &release);
+        }
+
+        alive.store(false, Ordering::Relaxed);
+        unregister_pad(id);
+        // SAFETY: ours, removed from `ACTIVE_HANDLES`, no further readers or writers.
+        unsafe {
+            for ev in [read_event, write_event] {
+                if !ev.is_null() {
+                    CloseHandle(ev);
+                }
+            }
+            CloseHandle(handle);
+        }
     }
 }
 

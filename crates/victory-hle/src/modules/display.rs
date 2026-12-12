@@ -57,13 +57,34 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 2: disabled. We present in SDR, so the title must render SDR.
-// shortcut: HDR output is not done (see the presentation items in
-// `TODO.md`); report enabled, with the host display's luminance, once the
-// swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
+/// Writes `XDisplayHdrModeInfo` (`[min, max, max_full]` nits) to `info` when
+/// HDR10 luminance is available and returns `XDisplayHdrModeResult`:
+/// `1` (`Enabled`) or `2` (`Disabled`).
+fn apply_hdr_result(preference: u32, info: *mut c_void, luminance: Option<[f32; 3]>) -> u32 {
+    if let Some([min, max, max_full]) = luminance {
+        if !info.is_null() {
+            // XDisplayHdrModeInfo:
+            // { f32 minToneMapLuminance, maxToneMapLuminance, maxFullFrameToneMapLuminance }
+            // SAFETY: title-provided out struct of 3 f32s (may be unaligned).
+            unsafe {
+                info.cast::<[f32; 3]>().write_unaligned([min, max, max_full]);
+            }
+        }
+        tracing::info!(preference, min, max, max_full, "HDR mode: enabled (HDR10)");
+        return 1;
+    }
     tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
     2
+}
+
+/// 1: enabled (HDR10 when `VICTORY_HDR=1` and the host display is in HDR),
+/// 2: disabled (SDR presentation).
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    #[cfg(windows)]
+    let luminance = victory_gpu::hdr::display_info();
+    #[cfg(not(windows))]
+    let luminance = None;
+    apply_hdr_result(preference, info, luminance)
 }
 
 /// Nothing launches URIs for the title: no store, browser or console app
@@ -170,6 +191,38 @@ static CAPTURE_VTABLE: Methods<6> = Methods([
     take_screenshot as *const (), // 0x28
 ]);
 
+#[cfg(test)]
+mod hdr_tests {
+    use super::*;
+
+    #[test]
+    fn hdr_disabled_returns_2_and_leaves_info_untouched() {
+        let mut info = [-1.0_f32; 3];
+        assert_eq!(apply_hdr_result(0, (&raw mut info).cast(), None), 2);
+        assert_eq!(info, [-1.0; 3]);
+        assert_eq!(apply_hdr_result(1, std::ptr::null_mut(), None), 2);
+    }
+
+    #[test]
+    fn hdr_enabled_writes_three_f32_luminance_values_and_returns_1() {
+        let mut info = [0.0_f32; 3];
+        let expected = [0.005, 1000.0, 600.0];
+        assert_eq!(
+            apply_hdr_result(0, (&raw mut info).cast(), Some(expected)),
+            1
+        );
+        assert_eq!(info, expected);
+    }
+
+    #[test]
+    fn hdr_enabled_with_null_info_pointer_returns_1() {
+        assert_eq!(
+            apply_hdr_result(0, std::ptr::null_mut(), Some([0.001, 800.0, 400.0])),
+            1
+        );
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -178,9 +231,28 @@ mod tests {
     #[test]
     fn sdr_and_display_deferrals() {
         type Hdr = extern "system" fn(This, u32, *mut c_void) -> u32;
+        let mut hdr_info = [-1.0_f32; 3];
+        let expected = match victory_gpu::hdr::display_info() {
+            Some(lum) => {
+                assert_eq!(
+                    method::<Hdr>(&HDR_OBJECT, 0x20)(&HDR_OBJECT, 0, (&raw mut hdr_info).cast()),
+                    1
+                );
+                assert_eq!(hdr_info, lum);
+                1
+            }
+            None => {
+                assert_eq!(
+                    method::<Hdr>(&HDR_OBJECT, 0x20)(&HDR_OBJECT, 0, (&raw mut hdr_info).cast()),
+                    2
+                );
+                assert_eq!(hdr_info, [-1.0; 3]);
+                2
+            }
+        };
         assert_eq!(
             method::<Hdr>(&HDR_OBJECT, 0x20)(&HDR_OBJECT, 0, std::ptr::null_mut()),
-            2
+            expected
         );
         type Acquire = extern "system" fn(This, *mut *mut c_void) -> HRESULT;
         type Close = extern "system" fn(This, *mut c_void);

@@ -24,8 +24,244 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
+mod haptics;
 mod hid;
+mod playstation;
+mod ps5_trigger;
 mod taps;
+#[cfg(any(windows, test))]
+mod touchpad;
+
+pub use playstation::DualSenseLoaderHooks;
+
+/// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is
+/// currently present over raw HID.
+pub fn playstation_pad_present() -> bool {
+    playstation::present()
+}
+
+/// Whether PlayStation capacitive touchpad world-map navigation should install
+/// the `mapmouse` camera hooks even without `VICTORY_MAP_MOUSE`.
+pub(crate) fn playstation_touchpad_map_enabled() -> bool {
+    playstation::touchpad_map_enabled()
+}
+
+/// Registers Wave 2 `victory-loader` callbacks (`ps5_rumble::set_active`,
+/// `vehicle_notch::set_active`, `vehicle_notch::set_pad`) and immediately syncs
+/// the current active state to them.
+pub fn register_dualsense_loader_hooks(hooks: DualSenseLoaderHooks) {
+    playstation::register_loader_hooks(hooks);
+}
+
+/// Registers the `victory-loader::ps5_rumble::set_active` callback and syncs current state.
+pub fn set_ps5_rumble_callback(cb: fn(bool)) {
+    playstation::set_ps5_rumble_callback(cb);
+}
+
+/// Registers the `victory-loader::vehicle_notch::set_active` callback and syncs current state.
+pub fn set_vehicle_notch_callback(cb: fn(bool)) {
+    playstation::set_vehicle_notch_callback(cb);
+}
+
+/// Registers the `victory-loader::vehicle_notch::set_pad` callback.
+pub fn set_vehicle_notch_pad_callback(cb: fn(usize)) {
+    playstation::set_vehicle_notch_pad_callback(cb);
+}
+
+/// Whether the PS5 single-strength rumble curve should be active right now.
+pub fn ps5_rumble_active() -> bool {
+    playstation::triggers_enabled()
+}
+
+/// Whether the PS5 R2 vehicle notch producer should be active right now.
+pub fn vehicle_notch_active() -> bool {
+    playstation::triggers_enabled()
+}
+
+/// Last live pad object pointer observed by the pad-apply hook (0 if none yet).
+pub fn vehicle_notch_pad() -> usize {
+    playstation::last_pad_object()
+}
+
+/// Whether `VICTORY_DS_TRIGGERS` asks for startup trigger / rumble / notch hooks.
+pub fn dualsense_triggers_hooks_enabled() -> bool {
+    playstation::triggers_hooks_enabled()
+}
+
+/// Whether `VICTORY_PAD_EFFECTS_LOG=1` is set (for Wave 2 `vehicle_notch::install`).
+pub fn pad_effects_log_enabled() -> bool {
+    playstation::pad_effects_log_enabled()
+}
+
+/// Installs the DualSense adaptive-trigger and dynamic light bar `.data` slot
+/// hook (`0x65F1CF0` -> `0xC16250`, build 1.0.2.1 only) and a console control
+/// handler so Ctrl+C / close releases active triggers cleanly.
+///
+/// Opt-in: returns `false` without touching memory when `VICTORY_DS_TRIGGERS`
+/// and `VICTORY_DS_LIGHTBAR=dynamic` are both unset, or on any non-1.0.2.1 build.
+///
+/// # Safety
+/// `base` must be the mapped title image of `size` bytes, and no title thread
+/// may be executing yet.
+pub unsafe fn install_trigger_hooks(build_hash: &str, base: usize, size: usize) -> bool {
+    #[cfg(windows)]
+    {
+        // SAFETY: caller's guarantee on the mapped image before title threads start.
+        let installed = unsafe { ps5_trigger::install_hook(build_hash, base, size) };
+        if installed {
+            install_console_ctrl_handler();
+        }
+        installed
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (build_hash, base, size);
+        false
+    }
+}
+
+/// Installs the DualSense WASAPI haptics mixer hook (`0x4E59960` with its own
+/// 17-byte trampoline, build 1.0.2.1 only) and a console control handler.
+///
+/// Opt-in: returns `false` without touching memory when `VICTORY_DS_HAPTICS`
+/// is unset or `0`, or on any non-1.0.2.1 build / prologue mismatch.
+///
+/// # Safety
+/// `base` must be the mapped title image of `size` bytes, and no title thread
+/// may be executing yet.
+pub unsafe fn install_haptics_hooks(build_hash: &str, base: usize, size: usize) -> bool {
+    #[cfg(windows)]
+    {
+        // SAFETY: caller's guarantee on the mapped image before title threads start.
+        let installed = unsafe { haptics::install(build_hash, base, size) };
+        if installed {
+            install_console_ctrl_handler();
+        }
+        installed
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (build_hash, base, size);
+        false
+    }
+}
+
+/// Installs both DualSense trigger/light bar hooks and WASAPI haptics hooks
+/// (each opt-in and guarded for build 1.0.2.1).
+///
+/// # Safety
+/// `base` must be the mapped title image of `size` bytes, and no title thread
+/// may be executing yet.
+pub unsafe fn install_dualsense_hooks(build_hash: &str, base: usize, size: usize) {
+    // SAFETY: forwarded from caller.
+    unsafe {
+        let _ = install_trigger_hooks(build_hash, base, size);
+        let _ = install_haptics_hooks(build_hash, base, size);
+    }
+}
+
+/// Stops rumble and releases DualSense adaptive trigger resistance (`0x05`) on
+/// all open PlayStation pads before process exit.
+pub fn stop_playstation_rumble() -> bool {
+    #[cfg(windows)]
+    {
+        hid::devices::stop_all()
+    }
+    #[cfg(not(windows))]
+    {
+        playstation::begin_release();
+        false
+    }
+}
+
+/// Updates the DualSense/DS4 light bar colour live (`None` or `"dynamic"`
+/// returns control to the title's live PS5 light bar effects).
+pub fn set_dualsense_lightbar(spec: Option<&str>) {
+    playstation::set_live_lightbar(spec);
+}
+
+/// Updates the DualSense 5-LED player indicator bar live (`None` restores env).
+pub fn set_dualsense_player_leds(spec: Option<&str>) {
+    playstation::set_live_player_leds(spec);
+}
+
+/// Updates DualSense adaptive trigger intensity live (`"strong"`, `"medium"`,
+/// `"weak"`, or `"off"`).
+pub fn set_dualsense_trigger_intensity(spec: &str) {
+    playstation::set_live_trigger_intensity(spec);
+}
+
+/// Toggles USB PadHaptics live (`"0"`, `"1"`, or `"auto"`). Returns `false` if
+/// the mixer hook was not installed at startup.
+pub fn set_dualsense_haptics(mode: &str) -> bool {
+    #[cfg(windows)]
+    {
+        haptics::set_live_mode(mode)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = mode;
+        false
+    }
+}
+
+/// Whether the PadHaptics mixer hook is installed for live toggling.
+pub fn dualsense_haptics_live() -> bool {
+    #[cfg(windows)]
+    {
+        haptics::is_hooked()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Updates the USB PadHaptics actuator gain live in dB (clamped to `-24..=24` dB).
+pub fn set_dualsense_haptics_gain_db(db: f32) {
+    haptics::set_gain_db(db);
+}
+
+/// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
+/// open PlayStation and XInput pads, and stops USB PadHaptics streaming.
+/// Safe and idempotent from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
+pub fn shutdown() {
+    #[cfg(windows)]
+    {
+        haptics::stop();
+        let _ = hid::devices::stop_all();
+        host::stop_xinput_rumble();
+    }
+    #[cfg(not(windows))]
+    {
+        playstation::begin_release();
+    }
+}
+
+#[cfg(windows)]
+fn install_console_ctrl_handler() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    unsafe extern "system" fn on_ctrl(ctrl_type: u32) -> i32 {
+        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1), CTRL_CLOSE_EVENT (2).
+        if ctrl_type <= 2 {
+            shutdown();
+        }
+        0 // FALSE: continue to default handler after pads are released.
+    }
+    INSTALLED.call_once(|| {
+        // SAFETY: valid process-lifetime console control handler.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_ctrl), 1);
+        }
+    });
+}
 
 /// The documented errors.
 pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
@@ -1893,10 +2129,10 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped (XInput has none). The host API that
-// drives them without a redistributable is Windows.Gaming.Input (WinRT
-// `Gamepad.Vibration`), which needs WinRT bindings this crate lacks outside
-// diagnostics builds; the title sends trigger levels in slot 0x50.
+// XInput has no trigger motors, so on Xbox controllers trigger levels are
+// ignored; when DualSense adaptive triggers are enabled (`VICTORY_DS_TRIGGERS`),
+// `params[2]` and `params[3]` drive the DualSense trigger actuators as vibration
+// (or wall resistance with `VICTORY_DS_TRIGGER_RUMBLE=wall`).
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1904,12 +2140,15 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
         return;
     }
-    let [low, high, ..] = if params.is_null() {
+    let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    if playstation::triggers_enabled() {
+        playstation::set_levels(left_trigger, right_trigger);
+    }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     let mut source = lock(&device.hub().source);
     if one_pad {
@@ -2096,6 +2335,23 @@ mod host {
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
 
+    /// XInput slots observed connected so [`stop_xinput_rumble`] only touches live slots.
+    static XINPUT_CONNECTED: [AtomicBool; PADS] = [const { AtomicBool::new(false) }; PADS];
+
+    /// Zeroes rumble motors on any XInput slot previously seen connected (idempotent).
+    pub(super) fn stop_xinput_rumble() {
+        let zero = XINPUT_VIBRATION {
+            wLeftMotorSpeed: 0,
+            wRightMotorSpeed: 0,
+        };
+        for (slot, connected) in XINPUT_CONNECTED.iter().enumerate() {
+            if connected.swap(false, Ordering::Relaxed) {
+                // SAFETY: plain vibration reset on an XInput slot.
+                unsafe { XInputSetState(slot as u32, &zero) };
+            }
+        }
+    }
+
     const BUTTONS: [(u16, u32); 14] = [
         (XINPUT_GAMEPAD_START, MENU),
         (XINPUT_GAMEPAD_BACK, VIEW),
@@ -2172,9 +2428,11 @@ mod host {
             let mut state = XINPUT_STATE::default();
             // SAFETY: room for the state.
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
+                XINPUT_CONNECTED[slot].store(false, Ordering::Relaxed);
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
                 return self.hid_pad(slot);
             }
+            XINPUT_CONNECTED[slot].store(true, Ordering::Relaxed);
             if self.empty_until[slot].take().is_some() {
                 self.hid.release_slot(slot);
             }
@@ -2275,7 +2533,7 @@ mod host {
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             if self.empty_until[slot].is_some() {
-                self.hid.rumble(slot, (low >> 8) as u8, (high >> 8) as u8);
+                self.hid.rumble(slot, low, high);
                 return;
             }
             let speeds = XINPUT_VIBRATION {
@@ -3445,5 +3703,56 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn dualsense_hooks_are_opt_in_and_shutdown_is_idempotent() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                playstation::reset_releasing_for_test();
+                #[cfg(windows)]
+                haptics::reset_for_test();
+            }
+        }
+        let _reset = Reset;
+
+        // With no VICTORY_DS_* env vars set, all hooks stay off and touch no memory.
+        assert!(!dualsense_triggers_hooks_enabled());
+        assert!(!ps5_rumble_active());
+        assert!(!vehicle_notch_active());
+        assert!(!playstation_touchpad_map_enabled());
+        assert!(!dualsense_haptics_live());
+        let dummy = [0u8; 64];
+        // SAFETY: `dummy` is valid for 64 bytes; hooks are disabled by default and bounds-checked.
+        unsafe {
+            assert!(!install_trigger_hooks(
+                "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+                dummy.as_ptr() as usize,
+                dummy.len(),
+            ));
+            assert!(!install_haptics_hooks(
+                "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+                dummy.as_ptr() as usize,
+                dummy.len(),
+            ));
+            assert!(!install_trigger_hooks(
+                "0000000000000000",
+                dummy.as_ptr() as usize,
+                dummy.len(),
+            ));
+            assert!(!install_haptics_hooks(
+                "0000000000000000",
+                dummy.as_ptr() as usize,
+                dummy.len(),
+            ));
+        }
+
+        // Repeated shutdown before any Sony pad was opened is a fast no-op and never spawns haptics.
+        shutdown();
+        shutdown();
+        assert!(!stop_playstation_rumble());
+        #[cfg(windows)]
+        assert!(!haptics::player_started_for_test());
     }
 }

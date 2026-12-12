@@ -768,6 +768,8 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // Release any stiff DualSense adaptive triggers, stop pad rumble, and stop USB haptics.
+    super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();

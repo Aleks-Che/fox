@@ -40,8 +40,11 @@ pub fn stub() -> bool {
     *ON.get_or_init(|| {
         let asked = std::env::var_os("VICTORY_BVH_STUB").is_some_and(|v| v == "1");
         let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
-        // PHASE2_HOOK: also return false if hardware RT / census is enabled.
-        asked && !builder
+        #[cfg(windows)]
+        let hw_rt = victory_gpu::bvh::wanted();
+        #[cfg(not(windows))]
+        let hw_rt = false;
+        asked && !builder && !hw_rt
     })
 }
 
