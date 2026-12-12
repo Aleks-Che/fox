@@ -164,6 +164,7 @@ pub fn camera_live() -> bool {
     if BASE.load(Ordering::Relaxed) == 0
         || gameinput::right_stick_mouse_active()
         || gameinput::stick_drag_active()
+        || gameinput::flight_mouse_active()
         || crate::mapmouse::has_mouse()
     {
         return false;
@@ -217,6 +218,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     if cached_radial_wheel_active()
         || gameinput::right_stick_mouse_active()
         || gameinput::stick_drag_active()
+        || gameinput::flight_mouse_active()
         || crate::mapmouse::has_mouse()
     {
         clear_motion();

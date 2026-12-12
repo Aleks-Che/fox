@@ -336,9 +336,12 @@ enum Does {
 }
 
 /// The `move_up` / `move_down` rows of [`FUNCTIONS`] (W / S): the gas and the
-/// brake at the wheel. Checked against the table by a test.
+/// brake at the wheel, and the free move keys in the pilot's seat. Checked
+/// against the table by a test.
 const MOVE_UP: usize = 16;
 const MOVE_DOWN: usize = 17;
+const MOVE_LEFT: usize = 18;
+const MOVE_RIGHT: usize = 19;
 
 /// The keyboard and mouse controls (`VICTORY_CONTROLS_FILE`, read again when
 /// it changes): keys per pad function, and the mouse moving the right stick.
@@ -383,7 +386,39 @@ pub(crate) struct Controls {
     /// (`stick_drag_range <n>`, 50 to 5000; 400 by default, about half an inch
     /// at 800 DPI, or `VICTORY_STICK_DRAG_RANGE`).
     drag_range: f32,
+    /// The pilot's-seat flight keys, in the order of [`FLIGHT_NAMES`]; unbound
+    /// unless the controls file names them.
+    flight: [[u8; 2]; 10],
+    /// In the pilot's seat the mouse flies (pitch / roll on the left stick)
+    /// instead of turning the camera (`flight_mouse 0|1`, or
+    /// `VICTORY_FLIGHT_MOUSE=1`).
+    flight_mouse: bool,
 }
+
+/// The controls file's names for the pilot's-seat keys, in the order of
+/// [`Controls::flight`].
+const FLIGHT_NAMES: [&str; 10] = [
+    "flight_throttle_up",
+    "flight_throttle_down",
+    "flight_yaw_left",
+    "flight_yaw_right",
+    "flight_pitch_down",
+    "flight_pitch_up",
+    "flight_roll_left",
+    "flight_roll_right",
+    "flight_fire",
+    "flight_gear",
+];
+const THROTTLE_UP: usize = 0;
+const THROTTLE_DOWN: usize = 1;
+const YAW_LEFT: usize = 2;
+const YAW_RIGHT: usize = 3;
+const PITCH_DOWN: usize = 4;
+const PITCH_UP: usize = 5;
+const ROLL_LEFT: usize = 6;
+const ROLL_RIGHT: usize = 7;
+const FIRE: usize = 8;
+const GEAR: usize = 9;
 
 impl Default for Controls {
     fn default() -> Self {
@@ -402,6 +437,8 @@ impl Default for Controls {
             left_drag: [0, 0],
             right_drag: [0, 0],
             drag_range: 400.0,
+            flight: [[0; 2]; 10],
+            flight_mouse: false,
         }
     }
 }
@@ -441,8 +478,11 @@ impl Controls {
                 "stick_drag_range" => {
                     c.drag_range = number(words.next()).map_or(c.drag_range, |v| v.clamp(50.0, 5000.0))
                 }
+                "flight_mouse" => c.flight_mouse = words.next() == Some("1"),
                 _ => {
-                    if let Some(i) = FUNCTIONS.iter().position(|(n, ..)| *n == name) {
+                    if let Some(i) = FLIGHT_NAMES.iter().position(|n| *n == name) {
+                        c.flight[i] = key_pair(words);
+                    } else if let Some(i) = FUNCTIONS.iter().position(|(n, ..)| *n == name) {
                         let mut keys = [0u8; 2];
                         for (key, word) in keys.iter_mut().zip(words) {
                             *key = u8::from_str_radix(word, 16).unwrap_or(0);
@@ -473,6 +513,7 @@ fn with_env(mut c: Controls) -> Controls {
         walk_scale: Option<f32>,
         drag_range: Option<f32>,
         wheel_invert: bool,
+        flight_mouse: bool,
     }
     static ENV: std::sync::OnceLock<Env> = std::sync::OnceLock::new();
     let env = ENV.get_or_init(|| {
@@ -490,6 +531,7 @@ fn with_env(mut c: Controls) -> Controls {
             walk_scale: num("VICTORY_WALK_SCALE").map(|v| v.clamp(0.05, 1.0)),
             drag_range: num("VICTORY_STICK_DRAG_RANGE").map(|v| v.clamp(50.0, 5000.0)),
             wheel_invert: std::env::var("VICTORY_WHEEL_INVERT").is_ok_and(|v| v.trim() == "1"),
+            flight_mouse: std::env::var("VICTORY_FLIGHT_MOUSE").is_ok_and(|v| v.trim() == "1"),
         }
     });
     if c.walk == [0, 0] && env.walk_key != 0 {
@@ -507,6 +549,9 @@ fn with_env(mut c: Controls) -> Controls {
     }
     if !c.wheel_invert && env.wheel_invert {
         c.wheel_invert = true;
+    }
+    if !c.flight_mouse && env.flight_mouse {
+        c.flight_mouse = true;
     }
     c
 }
@@ -536,6 +581,8 @@ pub(crate) fn controls() -> Controls {
             left_drag: [0, 0],
             right_drag: [0, 0],
             drag_range: 400.0,
+            flight: [[0; 2]; 10],
+            flight_mouse: false,
         },
     });
     let mut read = lock(&READ);
@@ -798,8 +845,19 @@ fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
     #[cfg(not(windows))]
     let cinematic = false;
+    // In the pilot's seat with flight keys bound, those keys fly and do not do
+    // their on-foot job.
+    let claims = |vk: u8| c.flight.iter().any(|keys| keys.contains(&vk));
+    #[cfg(windows)]
+    let flying = c.flight.iter().any(|keys| keys.iter().any(|&vk| vk != 0))
+        && crate::vehicle::seat() == crate::vehicle::Seat::AircraftPilot;
+    #[cfg(not(windows))]
+    let flying = false;
     for (i, (_, does, _)) in FUNCTIONS.iter().enumerate() {
         if !c.keys[i].iter().any(|&vk| down(vk)) {
+            continue;
+        }
+        if flying && c.keys[i].iter().any(|&vk| claims(vk)) {
             continue;
         }
         if driving {
@@ -831,6 +889,9 @@ fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
             }
         }
     }
+    if flying {
+        apply_flight_overrides(&mut pad, c, &down);
+    }
     if driving {
         let on = |i: usize| -> f32 {
             if c.keys[i].iter().any(|&vk| down(vk)) { 1.0 } else { 0.0 }
@@ -856,6 +917,17 @@ fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
     // The mouse's stick where it is pushed further than the keys'.
     if mouse.x.hypot(mouse.y) > pad.right_x.hypot(pad.right_y) {
         (pad.right_x, pad.right_y) = (mouse.x, mouse.y);
+    }
+    // In the pilot's seat with `flight_mouse`, the mouse flies: its stick is
+    // the left stick (pitch / roll) and it does not turn the camera.
+    if flying && c.flight_mouse {
+        if mouse.x.abs() > pad.left_x.abs() {
+            pad.left_x = mouse.x;
+        }
+        if mouse.y.abs() > pad.left_y.abs() {
+            pad.left_y = mouse.y;
+        }
+        (pad.right_x, pad.right_y) = (0.0, 0.0);
     }
     // The wheel steps the weapon / radio D-pad for one poll (a tap keeps it
     // visible to the title's next read). Only while a controls file is active,
@@ -949,6 +1021,53 @@ fn fallback_with(keys: &[KeyState], mouse: &Mouse, c: &Controls) -> PadState {
 fn wheel_button(wheel: i32, invert: bool) -> u32 {
     let signed = if invert { -wheel } else { wheel };
     if signed > 0 { LEFT } else { RIGHT }
+}
+
+/// The pilot's-seat keys on the pad the game's aircraft read (RT / LT throttle
+/// or climb / descend, X / B yaw, the left stick pitch and roll, RB fire, L3
+/// the landing gear). Move keys that are not flight keys still move the left
+/// stick.
+fn apply_flight_overrides(pad: &mut PadState, c: &Controls, down: &impl Fn(u8) -> bool) {
+    let claims = |vk: u8| c.flight.iter().any(|keys| keys.contains(&vk));
+    let held = |i: usize| -> f32 {
+        if c.flight[i].iter().any(|&vk| down(vk)) { 1.0 } else { 0.0 }
+    };
+    let free = |i: usize| -> f32 {
+        if c.keys[i].iter().any(|&vk| !claims(vk) && down(vk)) { 1.0 } else { 0.0 }
+    };
+    pad.left_x =
+        (held(ROLL_RIGHT) - held(ROLL_LEFT) + free(MOVE_RIGHT) - free(MOVE_LEFT)).clamp(-1.0, 1.0);
+    pad.left_y =
+        (held(PITCH_DOWN) - held(PITCH_UP) + free(MOVE_UP) - free(MOVE_DOWN)).clamp(-1.0, 1.0);
+    pad.right_trigger = pad.right_trigger.max(held(THROTTLE_UP));
+    pad.left_trigger = pad.left_trigger.max(held(THROTTLE_DOWN));
+    if held(YAW_LEFT) > 0.0 {
+        pad.buttons |= X;
+    }
+    if held(YAW_RIGHT) > 0.0 {
+        pad.buttons |= B;
+    }
+    if held(FIRE) > 0.0 {
+        pad.buttons |= RIGHT_SHOULDER;
+    }
+    if held(GEAR) > 0.0 {
+        pad.buttons |= LEFT_STICK;
+    }
+}
+
+/// Whether any pilot's-seat flight key is bound.
+#[cfg(windows)]
+fn flight_keys_bound() -> bool {
+    controls().flight.iter().any(|keys| keys.iter().any(|&vk| vk != 0))
+}
+
+/// Whether the mouse flies the aircraft now: the pilot's seat with flight keys
+/// bound and `flight_mouse` on. The direct camera stands down then.
+#[cfg(windows)]
+pub(crate) fn flight_mouse_active() -> bool {
+    flight_keys_bound()
+        && controls().flight_mouse
+        && crate::vehicle::seat() == crate::vehicle::Seat::AircraftPilot
 }
 
 /// Two pads as one: buttons of both, and of each axis and trigger the one
@@ -2142,7 +2261,9 @@ mod host {
             // The direct 1:1 camera hook owns the look while it is live, and a
             // puzzle drag owns the mouse while its key is held; the emulated
             // stick contributes nothing then (no double application).
-            let (x, y) = if crate::mousehook::camera_live() || stick_drag_active() {
+            let (x, y) = if (crate::mousehook::camera_live() || stick_drag_active())
+                && !flight_mouse_active()
+            {
                 (0.0, 0.0)
             } else {
                 // Slower while aiming an armed weapon (`VICTORY_ADS_SENS`).
@@ -2686,6 +2807,8 @@ mod tests {
     fn move_rows_are_where_the_driving_overrides_think_they_are() {
         assert_eq!(FUNCTIONS[MOVE_UP].0, "move_up");
         assert_eq!(FUNCTIONS[MOVE_DOWN].0, "move_down");
+        assert_eq!(FUNCTIONS[MOVE_LEFT].0, "move_left");
+        assert_eq!(FUNCTIONS[MOVE_RIGHT].0, "move_right");
         assert_eq!(FUNCTIONS[MOVE_UP].1, Does::Left(0, 1));
         assert_eq!(FUNCTIONS[MOVE_DOWN].1, Does::Left(0, -1));
     }
@@ -2782,6 +2905,37 @@ mod tests {
         // tests reset, so only the pad is checked here.)
         let p = fallback_with(&[], &Mouse::default(), &c);
         assert_eq!((p.left_x, p.left_y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn flight_keys_fly_and_unclaimed_move_keys_still_steer() {
+        let c = Controls::parse(
+            "flight_pitch_up 49\nflight_pitch_down 4B\nflight_roll_left 41\nflight_roll_right 44\n\
+             flight_throttle_up 57\nflight_throttle_down 53\nflight_yaw_left 51\nflight_yaw_right 45\n\
+             flight_fire 20\nflight_gear 47\nmove_up 54\n",
+        );
+        let run = |held: &[u8]| {
+            let mut pad = PadState::default();
+            apply_flight_overrides(&mut pad, &c, &|vk: u8| held.contains(&vk));
+            pad
+        };
+        // Roll right; pitch up pulls the stick back; throttle up / down.
+        assert!((run(&[0x44]).left_x - 1.0).abs() < 1e-6);
+        assert!((run(&[0x49]).left_y + 1.0).abs() < 1e-6);
+        assert!((run(&[0x4B]).left_y - 1.0).abs() < 1e-6);
+        assert_eq!(run(&[0x57]).right_trigger, 1.0);
+        assert_eq!(run(&[0x53]).left_trigger, 1.0);
+        // Yaw is X / B, fire is RB, the landing gear is the left stick click.
+        assert_eq!(run(&[0x51]).buttons & X, X);
+        assert_eq!(run(&[0x45]).buttons & B, B);
+        assert_eq!(run(&[0x20]).buttons & RIGHT_SHOULDER, RIGHT_SHOULDER);
+        assert_eq!(run(&[0x47]).buttons & LEFT_STICK, LEFT_STICK);
+        // A move key no flight key claims still moves the left stick; a claimed
+        // one does not (W is the throttle here, T is the move-up key).
+        assert!((run(&[0x54]).left_y - 1.0).abs() < 1e-6);
+        assert_eq!(run(&[0x57]).left_y, 0.0);
+        // Opposite keys cancel.
+        assert!(run(&[0x41, 0x44]).left_x.abs() < 1e-6);
     }
 
     #[derive(Default)]
