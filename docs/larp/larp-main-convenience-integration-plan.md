@@ -100,16 +100,21 @@
 | T-MAPMOUSE | hle mapmouse.rs + lifecycle/gameinput/mousehook/run.rs | ✅ `57b0e72`: hle 271 (+10 тестов); opt-in `VICTORY_MAP_MOUSE=full\|wheel`; модуль писал субагент (упал по лимиту токенов до подключения) — интегрировал и починил координатор |
 | flight-клавиши | gameinput `flight_*` + flight_mouse, mousehook | ✅ `e1462a5`: hle 272; пилотское кресло, aircraft-схема пада |
 
-## Что осталось (следующая сессия)
-| Трек | Объём | Заметки |
+### Финальная волна (2026-12-12, 7 субагентов + координатор)
+| Трек | Файлы | Статус |
 |---|---|---|
-| **T-PROMPTS** | ~4300 | порт `larp-formats/gfx.rs` (35 КБ) в victory-formats + `larp-game/prompts/{hook,playstation,font}.rs` в victory-game; `string_assign` 0xEB_BA60 требует detour (у нас только callhook — проверить пролог), слот `movie_address_builder` 0x62F3388; `VICTORY_PROMPTS=auto\|keys\|playstation\|xbox`. Субагент упал по лимиту токенов, не начав |
-| **T-HDR** | ~500 | блокер: composite форсит RGBA8 (`host.rs:15694`, сейчас снят только для exposure-only пути); `SetColorSpace1(G2084_P2020)`, EDID через `IDXGIOutput6`; нужно HDR-железо для проверки |
-| **DualSense** | ~2250 + haptics ~950 | триггеры/lightbar: подмена .data-слота `0x65F1CF0` + разбор effect-объектов тайтла (+0x10), 11-байтные payload'ы; notch и PS5-rumble — в victory-loader; haptics: хук микшера `0x4E59960` (свой трамплин) + WASAPI-плеер. Непроверяемо без пада |
-| **T-HUD** | ~300 | viewport-хук радарных draw'ов по хешам билда (каркас `draw.rs:6114`); experimental, нужна капчура-верификация |
+| Фиксы Мегапака (3 бага) | `victory-gpu/{texback,list,draw}.rs` | ✅ `FootprintKey` + `Dimension`, `clear_indirect()` перед `ClearState(None)`, удалён небезопасный сырой указатель `resolved_pipeline` |
+| **T-HUD** | `victory-gpu/{hud_layout,draw,lib}.rs`, `apps/victory/src/run.rs` | ✅ `VICTORY_HUD_PLACEMENT`, `VICTORY_HUD_SCALE` (opt-in; `hud_virtual.rs` отложен из-за конфликта с `native_1440p.rs` offline-патчем) |
+| **T-HDR** | `victory-gpu/{hdr,compose,shader_sources,host,queue,lib}.rs`, `victory-hle/modules/display.rs` | ✅ Нативный HDR10 (`VICTORY_HDR`, `VICTORY_HDR_MAX_NITS`, `VICTORY_HDR_PAPER_WHITE`), PQ/BT.2020 `compose.rs`, 2-plane HDR10 base selection в `queue.rs`, `display::try_enable_hdr` |
+| **T-PROMPTS** | `victory-loader/{detour,tls,windows,lib}.rs` (`iced-x86`), `victory-formats/gfx.rs`, `victory-game/{pad,prompts*}.rs`, `apps/victory/src/run/{mod,prompts}.rs` | ✅ Scaleform `gfx.rs`, GDI `font.rs`, PlayStation/KeyCaps, `VICTORY_PROMPTS=auto\|keys\|playstation\|xbox` (opt-in), раскладка клавиатуры + бинды |
+| **DualSense + Haptics + Touchpad** | `victory-loader/{ps5_rumble,vehicle_notch}.rs`, `victory-hle/modules/gameinput/{playstation,ps5_trigger,haptics,touchpad,hid}.rs`, `mapmouse.rs`, `lifecycle.rs`, `kernel.rs`, `apps/victory/src/run.rs` | ✅ Адаптивные триггеры (`0x65F1CF0`), lightbar, LEDs, `vehicle_notch`, `ps5_rumble`, WASAPI-haptics (`0x4E59960`), тачпад-жесты + зум карты, гарантированный сброс на выходе/панике |
+| **C2 HWRT (DXR 1.1)** | `victory-shader/emit/{rayquery,sites,sites/plan,sites/table,shader,lower,by_hash,mod}.rs` + `victory-gpu/{rt,bvh,draw,pipeline/host,host,list,dxr,ambient,watch,shader_cache,shader_sources,shaders}.rs` + `victory-hle/modules/xboxbvh.rs` + `apps/victory/src/run.rs` | ✅ Полный стек DXR 1.1 inline RayQuery + хостовые TLAS/BLAS (`VICTORY_HW_RT=1`, opt-in OFF), свободные слоты C1 (`t245..=t248`, `u247`, `USER 0x10b..=0x10e`), `scoped_sources()` B1, гейт `D3D12_RAYTRACING_TIER_1_1` + fallback, валидация `dxil.dll` 3/3 |
+| **GUI-лаунчер (финал)** | `apps/victory-launcher/src/{config,ui}.rs` | ✅ Дефолт `all_mips=false` (16 ГБ VRAM safe), 8-я вкладка «DualSense / HDR / HUD», добавлены `mapmouse`, `flight_mouse`, `prompts`, `hdr`, `hud`, `dualsense`, `hw_rt` (16/16 тестов) |
 
-## Субагенты
-Лимит токенов плана (ошибка 2067) исчерпан: оба делегированных порта (prompts, mapmouse) упали; mapmouse успел написать модуль целиком, prompts — ничего. Дальше — только последовательная работа координатора либо новая сессия.
+## Что осталось (вне основного скоупа / на будущее)
+- `N20` продюсер quad-mask вариантов (сейчас prewarm базовых PSO).
+- `hud_virtual.rs` (`VICTORY_EXPERIMENTAL_VIRTUAL_HUD=1`, требует переработки совместимости с `native_1440p.rs`).
+- Сознательно отложенные Phase 3: live `settings-manager`, F9 overlay, `en`-локализация, `rainrange.rs`, `spatial_fallback.rs`.
 
 ## Проверки на риге (отложены, машина без GPU)
-- mouse camera (1:1 ощущение), exposure/HDR, skip-intro/bink, firstperson (пешком/в машине), vehicle (seat, газ/тормоз, auto-center), advisor-вывод, live-канал (texture_detail), zip-logs (содержимое/редакция), B12 на 5090/617.42, холодный прогрев нового штампа кэша, все opt-in'ы раунда 2.
+- `VICTORY_HW_RT=1` (DXR 1.1 на RTX 4080 Super / 5090), HDR10 на HDR-дисплее, `VICTORY_PROMPTS=auto|keys|playstation`, DualSense триггеры / WASAPI-haptics / тачпад на физическом паде, `VICTORY_HUD_PLACEMENT`/`SCALE` на ultrawide, `VICTORY_MAP_MOUSE`, `VICTORY_FLIGHT_MOUSE`, mouse camera, exposure, skip-intro/bink, firstperson, vehicle, advisor, live-канал, zip-logs, B12, opt-in'ы раунда 2.
