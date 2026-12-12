@@ -97,16 +97,19 @@
 | GUI-финал | launcher: вкладка «Удобства (раунд 3)», кнопки live-детализации и zip-logs | ✅ `e06fc00` (solo): launcher 14; clippy workspace 0 |
 | Релиз | `cargo build --release -p victory -p victory-launcher` | ✅ victory.exe 18 365 440 B, launcher 1 068 032 B; `victory --version` → `0.1.0 (e06fc00, 2026-12-11)` |
 | T-INPUT2 DualSense | adaptive triggers/lightbar/PS5 rumble + haptics (WASAPI) + touchpad | pending (см. ниже) |
+| T-MAPMOUSE | hle mapmouse.rs + lifecycle/gameinput/mousehook/run.rs | ✅ `57b0e72`: hle 271 (+10 тестов); opt-in `VICTORY_MAP_MOUSE=full\|wheel`; модуль писал субагент (упал по лимиту токенов до подключения) — интегрировал и починил координатор |
+| flight-клавиши | gameinput `flight_*` + flight_mouse, mousehook | ✅ `e1462a5`: hle 272; пилотское кресло, aircraft-схема пада |
 
 ## Что осталось (следующая сессия)
 | Трек | Объём | Заметки |
 |---|---|---|
-| **T-MAPMOUSE** | ~1300 | `larp-hle/src/mapmouse.rs`: ~15 хук-сайтов карты (константы в c-input.md §3.5), handoff захвата мыши в `lifecycle`/`gameinput`; `VICTORY_MAP_MOUSE=full\|wheel\|0`. Самый плотный по хукам — делать после обкатки vehicle на риге |
-| **T-PROMPTS** | ~4300 | порт `larp-formats/gfx.rs` (35 КБ) в victory-formats + `larp-game/prompts/{hook,playstation,font}.rs` в victory-game; `string_assign` 0xEB_BA60 требует detour (у нас только callhook — проверить пролог), слот `movie_address_builder` 0x62F3388; `VICTORY_PROMPTS=auto\|keys\|playstation\|xbox` |
+| **T-PROMPTS** | ~4300 | порт `larp-formats/gfx.rs` (35 КБ) в victory-formats + `larp-game/prompts/{hook,playstation,font}.rs` в victory-game; `string_assign` 0xEB_BA60 требует detour (у нас только callhook — проверить пролог), слот `movie_address_builder` 0x62F3388; `VICTORY_PROMPTS=auto\|keys\|playstation\|xbox`. Субагент упал по лимиту токенов, не начав |
 | **T-HDR** | ~500 | блокер: composite форсит RGBA8 (`host.rs:15694`, сейчас снят только для exposure-only пути); `SetColorSpace1(G2084_P2020)`, EDID через `IDXGIOutput6`; нужно HDR-железо для проверки |
 | **DualSense** | ~2250 + haptics ~950 | триггеры/lightbar: подмена .data-слота `0x65F1CF0` + разбор effect-объектов тайтла (+0x10), 11-байтные payload'ы; notch и PS5-rumble — в victory-loader; haptics: хук микшера `0x4E59960` (свой трамплин) + WASAPI-плеер. Непроверяемо без пада |
 | **T-HUD** | ~300 | viewport-хук радарных draw'ов по хешам билда (каркас `draw.rs:6114`); experimental, нужна капчура-верификация |
-| **flight-клавиши** | ~400 | `flight_*`-строки controls-файла + `seat()==AircraftPilot`; не портированы вместе с vehicle |
+
+## Субагенты
+Лимит токенов плана (ошибка 2067) исчерпан: оба делегированных порта (prompts, mapmouse) упали; mapmouse успел написать модуль целиком, prompts — ничего. Дальше — только последовательная работа координатора либо новая сессия.
 
 ## Проверки на риге (отложены, машина без GPU)
 - mouse camera (1:1 ощущение), exposure/HDR, skip-intro/bink, firstperson (пешком/в машине), vehicle (seat, газ/тормоз, auto-center), advisor-вывод, live-канал (texture_detail), zip-logs (содержимое/редакция), B12 на 5090/617.42, холодный прогрев нового штампа кэша, все opt-in'ы раунда 2.
