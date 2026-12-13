@@ -795,15 +795,17 @@ pub enum PromptsMode {
     Keys,
     PlayStation,
     Xbox,
+    Nintendo,
 }
 
 impl PromptsMode {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Off,
         Self::Auto,
         Self::Keys,
         Self::PlayStation,
         Self::Xbox,
+        Self::Nintendo,
     ];
 
     pub fn env_value(self) -> Option<&'static str> {
@@ -813,6 +815,7 @@ impl PromptsMode {
             Self::Keys => Some("keys"),
             Self::PlayStation => Some("playstation"),
             Self::Xbox => Some("xbox"),
+            Self::Nintendo => Some("nintendo"),
         }
     }
 
@@ -823,6 +826,7 @@ impl PromptsMode {
             Self::Keys => "Клавиатура / мышь (keys)",
             Self::PlayStation => "PlayStation (DualSense)",
             Self::Xbox => "Xbox (принудительно)",
+            Self::Nintendo => "Nintendo Switch (B/A/Y/X)",
         }
     }
 
@@ -1723,6 +1727,113 @@ impl PipelineBannerMode {
     }
 }
 
+/// Title command-list recording thread priority (`VICTORY_OPT_RECORD_PRIORITY`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RecordPriorityMode {
+    #[default]
+    Off,
+    Highest,
+    Ab,
+}
+
+impl RecordPriorityMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Highest, Self::Ab];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Highest => Some("1"),
+            Self::Ab => Some("ab"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Выкл (дефолт)",
+            Self::Highest => "Высокий (+FPS 8C)",
+            Self::Ab => "A/B тест",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// Automatic crash minidump mode (`VICTORY_CRASH_DUMP`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CrashDumpMode {
+    #[default]
+    Small,
+    Full,
+    Off,
+}
+
+impl CrashDumpMode {
+    pub const ALL: [Self; 3] = [Self::Small, Self::Full, Self::Off];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Small => None,
+            Self::Full => Some("full"),
+            Self::Off => Some("0"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "Малый (~250 МБ)",
+            Self::Full => "Полный",
+            Self::Off => "Выкл",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// Horizontal 16:9 FOV presets (`VICTORY_FOV_*` / `live.toml`).
+pub const FOV_PRESETS: [(u32, &str); 9] = [
+    (0, "По умолч."),
+    (80, "80°"),
+    (85, "85°"),
+    (90, "90°"),
+    (95, "95°"),
+    (100, "100°"),
+    (105, "105°"),
+    (110, "110°"),
+    (120, "120°"),
+];
+
+/// F9 performance overlay scale presets (`VICTORY_PANEL_SCALE` / `live.toml`).
+pub const PANEL_SCALE_PRESETS: [(u32, &str); 5] = [
+    (75, "75%"),
+    (100, "100% (дефолт)"),
+    (125, "125%"),
+    (150, "150%"),
+    (200, "200%"),
+];
+
+/// Smooth exponential keyboard steering ramp presets (`VICTORY_SMOOTH_STEERING` / `live.toml`).
+pub const SMOOTH_STEERING_PRESETS: [(u32, &str); 5] = [
+    (0, "Выкл (дефолт)"),
+    (80, "80 мс"),
+    (120, "120 мс"),
+    (160, "160 мс"),
+    (220, "220 мс"),
+];
+
 fn default_true() -> bool {
     true
 }
@@ -2000,6 +2111,38 @@ pub struct LauncherConfig {
     pub overlay_theme: OverlayTheme,
     #[serde(default)]
     pub pipeline_banner: PipelineBannerMode,
+
+    // Wave 1-4 runtime features (all with backward-compatible #[serde(default)]):
+    // zero-shader screenfx, 4-view FOV, F9 scale, smooth steering, even pacing,
+    // NVIDIA placed RT (#3285), CL recording priority, parachute guard, crash dumps, safe mode.
+    #[serde(default = "default_true")]
+    pub film_grain: bool,
+    #[serde(default = "default_true")]
+    pub lens_flares: bool,
+    #[serde(default)]
+    pub fov_third_on_foot: u32,
+    #[serde(default)]
+    pub fov_third_vehicle: u32,
+    #[serde(default)]
+    pub fov_first_on_foot: u32,
+    #[serde(default)]
+    pub fov_first_vehicle: u32,
+    #[serde(default = "default_100")]
+    pub panel_scale: u32,
+    #[serde(default)]
+    pub smooth_steering_ms: u32,
+    #[serde(default)]
+    pub even_pacing: bool,
+    #[serde(default)]
+    pub committed_rt_placed: bool,
+    #[serde(default)]
+    pub record_priority: RecordPriorityMode,
+    #[serde(default)]
+    pub parachute_guard: bool,
+    #[serde(default)]
+    pub crash_dump: CrashDumpMode,
+    #[serde(default)]
+    pub safe_mode: bool,
 }
 
 impl Default for LauncherConfig {
@@ -2151,11 +2294,34 @@ impl Default for LauncherConfig {
             perf_overlay: PerfOverlayMode::Off,
             overlay_theme: OverlayTheme::Ember,
             pipeline_banner: PipelineBannerMode::On,
+            film_grain: true,
+            lens_flares: true,
+            fov_third_on_foot: 0,
+            fov_third_vehicle: 0,
+            fov_first_on_foot: 0,
+            fov_first_vehicle: 0,
+            panel_scale: 100,
+            smooth_steering_ms: 0,
+            even_pacing: false,
+            committed_rt_placed: false,
+            record_priority: RecordPriorityMode::Off,
+            parachute_guard: false,
+            crash_dump: CrashDumpMode::Small,
+            safe_mode: false,
         }
     }
 }
 
 impl LauncherConfig {
+    /// Updates the resolution preset and auto-enables `ultrawide` when
+    /// `3440x1440` (`R3440x1440`) is chosen (`#933`).
+    pub fn select_resolution(&mut self, res: ResolutionPreset) {
+        self.resolution = res;
+        if res == ResolutionPreset::R3440x1440 {
+            self.ultrawide = true;
+        }
+    }
+
     /// Converts the live-adjustable fields of this config into a
     /// [`crate::live::LiveSettings`] snapshot for atomic `live.toml` updates.
     pub fn to_live_settings(&self) -> crate::live::LiveSettings {
@@ -2167,6 +2333,15 @@ impl LauncherConfig {
             frame_rate: self.live_frame_rate,
             motion_blur: self.motion_blur,
             motion_blur_scale_pct: self.motion_blur_scale_pct,
+            fov_third_on_foot: self.fov_third_on_foot,
+            fov_third_vehicle: self.fov_third_vehicle,
+            fov_first_on_foot: self.fov_first_on_foot,
+            fov_first_vehicle: self.fov_first_vehicle,
+            vignette: self.vignette,
+            film_grain: self.film_grain,
+            lens_flares: self.lens_flares,
+            panel_scale: self.panel_scale,
+            smooth_steering_ms: self.smooth_steering_ms,
         }
     }
 
@@ -3008,6 +3183,51 @@ impl LauncherConfig {
             env.insert("VICTORY_PIPELINE_BANNER".into(), v.into());
         }
 
+        // Wave 1-4 runtime switches (strictly omit at default values).
+        if !self.film_grain {
+            env.insert("VICTORY_FILM_GRAIN".into(), "0".into());
+        }
+        if !self.lens_flares {
+            env.insert("VICTORY_LENS_FLARES".into(), "0".into());
+        }
+        for (key, deg) in [
+            ("VICTORY_FOV_3P_FOOT", self.fov_third_on_foot),
+            ("VICTORY_FOV_3P_VEHICLE", self.fov_third_vehicle),
+            ("VICTORY_FOV_1P_FOOT", self.fov_first_on_foot),
+            ("VICTORY_FOV_1P_VEHICLE", self.fov_first_vehicle),
+        ] {
+            if (80..=120).contains(&deg) {
+                env.insert(key.into(), deg.to_string());
+            }
+        }
+        if self.panel_scale != 100 {
+            env.insert(
+                "VICTORY_PANEL_SCALE".into(),
+                self.panel_scale.clamp(75, 200).to_string(),
+            );
+        }
+        if self.smooth_steering_ms > 0 {
+            env.insert(
+                "VICTORY_SMOOTH_STEERING".into(),
+                self.smooth_steering_ms.clamp(30, 500).to_string(),
+            );
+        }
+        if self.even_pacing {
+            env.insert("VICTORY_EVEN_PACING".into(), "1".into());
+        }
+        if self.committed_rt_placed {
+            env.insert("VICTORY_COMMITTED_RT_PLACED".into(), "1".into());
+        }
+        if let Some(v) = self.record_priority.env_value() {
+            env.insert("VICTORY_OPT_RECORD_PRIORITY".into(), v.into());
+        }
+        if self.parachute_guard {
+            env.insert("VICTORY_PARACHUTE_GUARD".into(), "1".into());
+        }
+        if let Some(v) = self.crash_dump.env_value() {
+            env.insert("VICTORY_CRASH_DUMP".into(), v.into());
+        }
+
         // Toggleable Package F switches
         env.insert(
             "VICTORY_WC_NO_BACK".into(),
@@ -3088,6 +3308,9 @@ impl LauncherConfig {
                 }
                 ResolutionPreset::R3440x1440 => {
                     env.insert("VICTORY_NATIVE_ULTRAWIDE".into(), "1".into());
+                    if self.ultrawide {
+                        env.insert("VICTORY_ULTRAWIDE".into(), "1".into());
+                    }
                 }
                 ResolutionPreset::R1920x1200 => {
                     env.insert("VICTORY_NATIVE_OUTPUT".into(), "1920x1200".into());
@@ -3556,6 +3779,20 @@ mod tests {
             perf_overlay: PerfOverlayMode::Full,
             overlay_theme: OverlayTheme::Obsidian,
             pipeline_banner: PipelineBannerMode::Startup,
+            film_grain: false,
+            lens_flares: false,
+            fov_third_on_foot: 100,
+            fov_third_vehicle: 110,
+            fov_first_on_foot: 95,
+            fov_first_vehicle: 90,
+            panel_scale: 150,
+            smooth_steering_ms: 160,
+            even_pacing: true,
+            committed_rt_placed: true,
+            record_priority: RecordPriorityMode::Highest,
+            parachute_guard: true,
+            crash_dump: CrashDumpMode::Full,
+            safe_mode: true,
         };
         assert_eq!(cfg.wave4_enabled_count(), 10);
         let encoded = toml::to_string_pretty(&cfg).unwrap();
@@ -4901,5 +5138,106 @@ extra_env = ""
         assert_eq!(env.get("VICTORY_PERF_OVERLAY").map(String::as_str), Some("simple"));
         assert_eq!(env.get("VICTORY_OVERLAY_THEME").map(String::as_str), Some("ink"));
         assert_eq!(env.get("VICTORY_PIPELINE_BANNER").map(String::as_str), Some("off"));
+    }
+
+    #[test]
+    fn wave4_launcher_fields_default_to_no_emit_and_emit_exact_env() {
+        let def = LauncherConfig::default();
+        let def_env = def.build_env_for_threads(Path::new("."), 16);
+        for key in [
+            "VICTORY_FILM_GRAIN",
+            "VICTORY_LENS_FLARES",
+            "VICTORY_FOV_3P_FOOT",
+            "VICTORY_FOV_3P_VEHICLE",
+            "VICTORY_FOV_1P_FOOT",
+            "VICTORY_FOV_1P_VEHICLE",
+            "VICTORY_PANEL_SCALE",
+            "VICTORY_SMOOTH_STEERING",
+            "VICTORY_EVEN_PACING",
+            "VICTORY_COMMITTED_RT_PLACED",
+            "VICTORY_OPT_RECORD_PRIORITY",
+            "VICTORY_PARACHUTE_GUARD",
+            "VICTORY_CRASH_DUMP",
+        ] {
+            assert!(
+                !def_env.contains_key(key),
+                "{key} must stay unset at default config"
+            );
+        }
+
+        let cfg = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            film_grain: false,
+            lens_flares: false,
+            fov_third_on_foot: 100,
+            fov_third_vehicle: 110,
+            fov_first_on_foot: 95,
+            fov_first_vehicle: 85,
+            panel_scale: 125,
+            smooth_steering_ms: 120,
+            even_pacing: true,
+            committed_rt_placed: true,
+            record_priority: RecordPriorityMode::Ab,
+            parachute_guard: true,
+            crash_dump: CrashDumpMode::Off,
+            prompts_mode: PromptsMode::Nintendo,
+            safe_mode: true,
+            ..LauncherConfig::default()
+        };
+        let env = cfg.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(env.get("VICTORY_FILM_GRAIN").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_LENS_FLARES").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_FOV_3P_FOOT").map(String::as_str), Some("100"));
+        assert_eq!(env.get("VICTORY_FOV_3P_VEHICLE").map(String::as_str), Some("110"));
+        assert_eq!(env.get("VICTORY_FOV_1P_FOOT").map(String::as_str), Some("95"));
+        assert_eq!(env.get("VICTORY_FOV_1P_VEHICLE").map(String::as_str), Some("85"));
+        assert_eq!(env.get("VICTORY_PANEL_SCALE").map(String::as_str), Some("125"));
+        assert_eq!(env.get("VICTORY_SMOOTH_STEERING").map(String::as_str), Some("120"));
+        assert_eq!(env.get("VICTORY_EVEN_PACING").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_COMMITTED_RT_PLACED").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_OPT_RECORD_PRIORITY").map(String::as_str), Some("ab"));
+        assert_eq!(env.get("VICTORY_PARACHUTE_GUARD").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_CRASH_DUMP").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_PROMPTS").map(String::as_str), Some("nintendo"));
+
+        let high_prio = LauncherConfig {
+            record_priority: RecordPriorityMode::Highest,
+            crash_dump: CrashDumpMode::Full,
+            ..LauncherConfig::default()
+        };
+        let env2 = high_prio.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(env2.get("VICTORY_OPT_RECORD_PRIORITY").map(String::as_str), Some("1"));
+        assert_eq!(env2.get("VICTORY_CRASH_DUMP").map(String::as_str), Some("full"));
+
+        // Live snapshot carries all 16 settings.
+        let live_snap = cfg.to_live_settings();
+        assert_eq!(live_snap.fov_third_on_foot, 100);
+        assert_eq!(live_snap.fov_third_vehicle, 110);
+        assert_eq!(live_snap.fov_first_on_foot, 95);
+        assert_eq!(live_snap.fov_first_vehicle, 85);
+        assert!(!live_snap.film_grain);
+        assert!(!live_snap.lens_flares);
+        assert_eq!(live_snap.panel_scale, 125);
+        assert_eq!(live_snap.smooth_steering_ms, 120);
+    }
+
+    #[test]
+    fn resolution_3440x1440_auto_enables_ultrawide_and_emits_env() {
+        let mut cfg = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            ..LauncherConfig::default()
+        };
+        assert!(!cfg.ultrawide);
+        cfg.select_resolution(ResolutionPreset::R3440x1440);
+        assert!(cfg.ultrawide);
+        let env = cfg.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(env.get("VICTORY_NATIVE_ULTRAWIDE").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_ULTRAWIDE").map(String::as_str), Some("1"));
+
+        // Manually unchecking ultrawide stays respected in build_env.
+        cfg.ultrawide = false;
+        let env_off = cfg.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(env_off.get("VICTORY_NATIVE_ULTRAWIDE").map(String::as_str), Some("1"));
+        assert!(!env_off.contains_key("VICTORY_ULTRAWIDE"));
     }
 }

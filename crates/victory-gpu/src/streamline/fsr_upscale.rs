@@ -355,12 +355,70 @@ fn sharpness() -> Option<f32> {
 
 /// FFX_UPSCALE_ENABLE_DEBUG_CHECKING | FFX_UPSCALE_ENABLE_DEBUG_VISUALIZATION.
 const DEBUG_FLAGS: u32 = 1 << 7 | 1 << 9;
+/// FSR's optional automatic exposure adjustment (`FFX_UPSCALE_ENABLE_AUTO_EXPOSURE`, 0x20).
+const AUTO_EXPOSURE: u32 = plan::FFX_AUTO_EXPOSURE;
+
+fn parse_without_auto_exposure(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// `VICTORY_FSR_AUTO_EXPOSURE=0`: strips `FFX_UPSCALE_ENABLE_AUTO_EXPOSURE` from
+/// AMD FSR upscaler context creation flags.
+pub(super) fn without_auto_exposure() -> bool {
+    static WITHOUT: OnceLock<bool> = OnceLock::new();
+    *WITHOUT.get_or_init(|| {
+        let off = parse_without_auto_exposure(
+            std::env::var("VICTORY_FSR_AUTO_EXPOSURE").ok().as_deref(),
+        );
+        if off {
+            tracing::info!(
+                "FSR upscaling: automatic exposure disabled (VICTORY_FSR_AUTO_EXPOSURE=0)"
+            );
+        }
+        off
+    })
+}
+
+fn parse_pre_exposure(value: Option<&str>) -> Option<f32> {
+    value?
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+}
+
+/// `VICTORY_FSR_PRE_EXPOSURE=<f32>`: overrides the `pre_exposure` value passed
+/// to AMD FSR upscaler dispatches when finite and positive.
+fn pre_exposure_override() -> Option<f32> {
+    static OVERRIDE: OnceLock<Option<f32>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let val = parse_pre_exposure(
+            std::env::var("VICTORY_FSR_PRE_EXPOSURE").ok().as_deref(),
+        );
+        if let Some(pre_exposure) = val {
+            tracing::info!(
+                pre_exposure,
+                "FSR upscaling: pre-exposure overridden (VICTORY_FSR_PRE_EXPOSURE)"
+            );
+        }
+        val
+    })
+}
 
 /// The PC upscaler's context for the title's `title_context`, made (again)
 /// for `camera`'s output and flags.
 fn context_for<'a>(ffx: &Ffx, s: &'a mut State, device: &ID3D12Device, title_context: usize, camera: &plan::Camera) -> Result<&'a mut Made, String> {
+    let mut create_flags = camera.flags & !DEBUG_FLAGS;
+    if without_auto_exposure() {
+        create_flags &= !AUTO_EXPOSURE;
+    }
     let fits = s.contexts.get(&title_context).is_some_and(|m| {
-        m.output == camera.output && m.flags == camera.flags && m.max_render[0] >= camera.render[0] && m.max_render[1] >= camera.render[1]
+        m.output == camera.output && m.flags == create_flags && m.max_render[0] >= camera.render[0] && m.max_render[1] >= camera.render[1]
     });
     reap(ffx, s);
     if !fits {
@@ -375,9 +433,9 @@ fn context_for<'a>(ffx: &Ffx, s: &'a mut State, device: &ID3D12Device, title_con
         let mut create = CreateUpscale {
             header: Header::new(CREATE_UPSCALE),
             // The title's flags, less AMD's debug checking (bit 7) and debug visualisation
-            // (bit 9; ffx_upscale.h of SDK 2.4.0): no message callback is given, and neither
-            // belongs in play.
-            flags: camera.flags & !DEBUG_FLAGS,
+            // (bit 9; ffx_upscale.h of SDK 2.4.0), and optionally auto-exposure when
+            // `VICTORY_FSR_AUTO_EXPOSURE=0`.
+            flags: create_flags,
             max_render,
             max_output: camera.output,
             message: std::ptr::null(),
@@ -388,7 +446,7 @@ fn context_for<'a>(ffx: &Ffx, s: &'a mut State, device: &ID3D12Device, title_con
         // nothing of it past creation for the upscaler).
         let code = unsafe { (ffx.create)(&mut *context, &mut create.header, std::ptr::null()) };
         if code != OK || context.is_null() {
-            return Err(format!("its context was not made (code {code}, output {:?}, flags {:#x})", camera.output, camera.flags));
+            return Err(format!("its context was not made (code {code}, output {:?}, flags {:#x})", camera.output, create_flags));
         }
         let mut version = ProviderVersion { header: Header::new(QUERY_GET_PROVIDER_VERSION), id: 0, name: std::ptr::null() };
         // SAFETY: a provider query on the context just made.
@@ -403,10 +461,13 @@ fn context_for<'a>(ffx: &Ffx, s: &'a mut State, device: &ID3D12Device, title_con
             provider = name,
             output = ?camera.output,
             max_render = ?max_render,
-            flags = format_args!("{:#x}", camera.flags),
+            flags = format_args!("{create_flags:#x}"),
+            title_flags = format_args!("{:#x}", camera.flags),
+            auto_exposure = create_flags & AUTO_EXPOSURE != 0,
+            pre_exposure = ?pre_exposure_override(),
             "FSR upscaling: context made for the title's upscaler"
         );
-        s.contexts.insert(title_context, Made { context, output: camera.output, max_render, flags: camera.flags });
+        s.contexts.insert(title_context, Made { context, output: camera.output, max_render, flags: create_flags });
     }
     Ok(s.contexts.get_mut(&title_context).expect("made above"))
 }
@@ -440,7 +501,13 @@ pub(crate) fn record(
         sharpening: sharpness.is_some(),
         sharpness: sharpness.unwrap_or(0.0),
         frame_ms,
-        pre_exposure: if pre_exposure > 0.0 { pre_exposure } else { 1.0 },
+        pre_exposure: pre_exposure_override().unwrap_or_else(|| {
+            if pre_exposure.is_finite() && pre_exposure > 0.0 {
+                pre_exposure
+            } else {
+                1.0
+            }
+        }),
         reset: camera.reset,
         near: camera.near,
         far: camera.far,
@@ -513,5 +580,23 @@ mod tests {
     fn the_switch_reads_as_asked() {
         // (From the environment in the program; the names here.)
         assert_eq!(Asked::default(), Asked::Off);
+    }
+
+    #[test]
+    fn auto_exposure_and_pre_exposure_env_parsers() {
+        assert!(!parse_without_auto_exposure(None));
+        assert!(!parse_without_auto_exposure(Some("1")));
+        assert!(!parse_without_auto_exposure(Some("on")));
+        assert!(parse_without_auto_exposure(Some("0")));
+        assert!(parse_without_auto_exposure(Some(" OFF ")));
+        assert!(parse_without_auto_exposure(Some("false")));
+        assert!(parse_without_auto_exposure(Some("no")));
+
+        assert_eq!(parse_pre_exposure(None), None);
+        assert_eq!(parse_pre_exposure(Some("0")), None);
+        assert_eq!(parse_pre_exposure(Some("-1.5")), None);
+        assert_eq!(parse_pre_exposure(Some("NaN")), None);
+        assert_eq!(parse_pre_exposure(Some("inf")), None);
+        assert_eq!(parse_pre_exposure(Some(" 1.25 ")), Some(1.25));
     }
 }

@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -260,6 +261,9 @@ impl SharedPool {
 }
 
 static SHARED_POOL: Mutex<SharedPool> = Mutex::new(SharedPool::new());
+static SHARED_REFILL: crate::refill::Refill = crate::refill::Refill::new();
+static CARD_REFILL: crate::refill::Refill = crate::refill::Refill::new();
+const REFILL_WAIT: Duration = Duration::from_secs(2);
 static POOL_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 const STAT_SHARED_HEAPS: usize = 0;
 const STAT_SHARED_BUFFERS: usize = 1;
@@ -382,13 +386,13 @@ pub(crate) fn alloc_pooled_shared(host: &crate::host::Host, size: u64) -> Option
     if ASKED.fetch_add(1, Ordering::Relaxed).is_multiple_of(256) {
         trim_shared_pool(crate::residency::pressured(), crate::residency::critical_commit());
     }
-    let existing = {
-        let mut pool = SHARED_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        pool.take(slots, now_ms)
-    };
-    let (block_id, first_slot, heap, needs_zero) = match existing {
-        Some(found) => found,
-        None => {
+    let (block_id, first_slot, heap, needs_zero) = SHARED_REFILL.get_or_grow(
+        REFILL_WAIT,
+        || {
+            let mut pool = SHARED_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.take(slots, now_ms).map(Some)
+        },
+        || {
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: SHARED_BLOCK,
                 Properties: D3D12_HEAP_PROPERTIES {
@@ -401,7 +405,8 @@ pub(crate) fn alloc_pooled_shared(host: &crate::host::Host, size: u64) -> Option
                 Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
             };
             let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: plain heap creation + residency sync once per 16 MiB block.
+            // SAFETY: plain heap creation + residency sync once per 16 MiB block
+            // outside `SHARED_POOL` under `SHARED_REFILL` single-owner permit.
             let made_heap = unsafe { host.device.CreateHeap(&desc, &mut heap) }.and_then(|()| {
                 let h = heap.as_ref().ok_or_else(windows::core::Error::empty)?;
                 crate::host::resident(&host.device, h)?;
@@ -417,9 +422,9 @@ pub(crate) fn alloc_pooled_shared(host: &crate::host::Host, size: u64) -> Option
                 let mut pool = SHARED_POOL.lock().unwrap_or_else(|e| e.into_inner());
                 pool.insert(heap.clone(), slots)
             };
-            (block_id, first_slot, heap, false)
-        }
-    };
+            Some((block_id, first_slot, heap, false))
+        },
+    )?;
     let offset = u64::from(first_slot) * SLOT;
     let desc = buffer_desc(size);
     let mut buffer: Option<ID3D12Resource> = None;
@@ -497,10 +502,10 @@ pub(crate) fn alloc_pooled_card(host: &crate::host::Host, size: u64) -> Option<I
         return None;
     }
     let slots = size.div_ceil(SLOT) as u16;
-    let existing = CARD_POOL.lock().unwrap_or_else(|e| e.into_inner()).take(slots);
-    let (heap, first_slot) = match existing {
-        Some(found) => found,
-        None => {
+    let (heap, first_slot) = CARD_REFILL.get_or_grow(
+        REFILL_WAIT,
+        || CARD_POOL.lock().unwrap_or_else(|e| e.into_inner()).take(slots).map(Some),
+        || {
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: CARD_BLOCK,
                 Properties: D3D12_HEAP_PROPERTIES {
@@ -511,7 +516,8 @@ pub(crate) fn alloc_pooled_card(host: &crate::host::Host, size: u64) -> Option<I
                 Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
             };
             let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: plain heap creation (zero-initialized by D3D12) + residency sync once per 64 slots.
+            // SAFETY: plain heap creation (zero-initialized by D3D12) + residency sync
+            // once per 64 slots outside `CARD_POOL` under `CARD_REFILL` permit.
             let made_heap = unsafe { host.device.CreateHeap(&desc, &mut heap) }.and_then(|()| {
                 let h = heap.as_ref().ok_or_else(windows::core::Error::empty)?;
                 crate::host::resident(&host.device, h)?;
@@ -526,10 +532,13 @@ pub(crate) fn alloc_pooled_card(host: &crate::host::Host, size: u64) -> Option<I
             // (Its buffers are placed, and only a heap can be marked:
             // `VICTORY_RESIDENCY_PRIORITY`.)
             crate::host::keep_on_card(&host.device, &heap);
-            CARD_POOL.lock().unwrap_or_else(|e| e.into_inner()).install(heap.clone(), slots);
-            (heap, 0)
-        }
-    };
+            CARD_POOL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .install(heap.clone(), slots);
+            Some((heap, 0))
+        },
+    )?;
     let offset = u64::from(first_slot) * SLOT;
     let desc = buffer_desc(size);
     let mut buffer: Option<ID3D12Resource> = None;

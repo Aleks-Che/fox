@@ -945,6 +945,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    recording_priority();
     let _called = crate::timeline::span("the title's list Reset");
     // A wait recorded and never submitted goes with the recording.
     if VALUE_WAITS_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
@@ -985,6 +986,151 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         .store(false, std::sync::atomic::Ordering::Relaxed);
     crate::pipeline::bound(pipeline);
     S_OK
+}
+
+/// `VICTORY_OPT_RECORD_PRIORITY` (opt-in; default `0`/off):
+/// - `1` / `on`: raises `NORMAL`-or-below title recording threads to
+///   `THREAD_PRIORITY_HIGHEST` on list `Reset` (never lowering threads already
+///   `>= HIGHEST`).
+/// - `ab`: toggles raised vs title-default every periodic FPS report line.
+/// - `0` / `off` / unset: leaves thread priorities untouched.
+///
+/// Ported from `larp-main/crates/larp-gpu/src/{perf_flags.rs, list.rs}` (GPL-3.0-or-later).
+#[cfg(windows)]
+static RECORD_PRIORITY_MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+
+#[cfg(any(windows, test))]
+fn parse_record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
+    let Some(raw) = value else {
+        return 0;
+    };
+    let Some(s) = raw.to_str() else {
+        tracing::warn!(value = ?raw, "VICTORY_OPT_RECORD_PRIORITY: non-UTF-8 value ignored (expected 0|off|1|on|ab)");
+        return 0;
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    if trimmed.eq_ignore_ascii_case("1") || trimmed.eq_ignore_ascii_case("on") {
+        1
+    } else if trimmed.eq_ignore_ascii_case("ab") {
+        2
+    } else if trimmed.eq_ignore_ascii_case("0") || trimmed.eq_ignore_ascii_case("off") {
+        0
+    } else {
+        tracing::warn!(value = trimmed, "VICTORY_OPT_RECORD_PRIORITY: unrecognized value (expected 0|off|1|on|ab); leaving off");
+        0
+    }
+}
+
+fn opt_record_priority() -> u8 {
+    #[cfg(windows)]
+    {
+        *RECORD_PRIORITY_MODE.get_or_init(|| {
+            let mode = parse_record_priority_mode(std::env::var_os("VICTORY_OPT_RECORD_PRIORITY").as_deref());
+            if mode != 0 {
+                tracing::info!(mode, "perf: title recording threads at HIGHEST priority (VICTORY_OPT_RECORD_PRIORITY)");
+            }
+            mode
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+fn record_priority_if_read() -> u8 {
+    #[cfg(windows)]
+    {
+        RECORD_PRIORITY_MODE.get().copied().unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// `VICTORY_OPT_RECORD_PRIORITY=ab`: whether recording threads run raised until
+/// the next periodic FPS line.
+static RECORD_PRIORITY_PHASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn record_priority_wanted(mode: u8, phase: bool) -> bool {
+    match mode {
+        0 => false,
+        1 => true,
+        _ => phase,
+    }
+}
+
+pub(super) fn recording_priority() {
+    let mode = opt_record_priority();
+    if mode == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    if thin::is_translator() {
+        return;
+    }
+    let want = record_priority_wanted(mode, RECORD_PRIORITY_PHASE.load(std::sync::atomic::Ordering::Relaxed));
+    #[cfg(not(windows))]
+    let _ = want;
+    #[cfg(windows)]
+    {
+        use std::cell::Cell;
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY,
+            THREAD_PRIORITY_HIGHEST,
+        };
+        const UNSEEN: i32 = i32::MIN;
+        const LEFT: i32 = i32::MAX;
+        thread_local! {
+            static RAISED_FROM: Cell<i32> = const { Cell::new(UNSEEN) };
+            static NAMED: Cell<bool> = const { Cell::new(false) };
+        }
+        RAISED_FROM.with(|from| {
+            let was = from.get();
+            if was == LEFT || (!want && was == UNSEEN) {
+                return;
+            }
+            // SAFETY: pseudo-handle of the current thread.
+            unsafe {
+                let thread = GetCurrentThread();
+                if want && was == UNSEEN {
+                    let now = GetThreadPriority(thread);
+                    let raised = now < THREAD_PRIORITY_HIGHEST.0
+                        && SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST).is_ok();
+                    from.set(if raised { now } else { LEFT });
+                    if !NAMED.with(|n| n.replace(true)) {
+                        tracing::info!(
+                            thread = GetCurrentThreadId(),
+                            priority = now,
+                            "recording threads: a thread that records the title's lists {}",
+                            if raised { "raised to HIGHEST" } else { "left as it is" },
+                        );
+                    }
+                } else if !want && was != UNSEEN && SetThreadPriority(thread, THREAD_PRIORITY(was)).is_ok() {
+                    from.set(UNSEEN);
+                }
+            }
+        });
+    }
+}
+
+/// Called from the periodic FPS report (`host.rs`): when
+/// `VICTORY_OPT_RECORD_PRIORITY=ab` is active, logs which phase just ran and
+/// toggles for the next window.
+pub(crate) fn record_priority_line() {
+    if record_priority_if_read() != 2 {
+        return;
+    }
+    let was = RECORD_PRIORITY_PHASE.fetch_xor(true, std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        "recording threads (VICTORY_OPT_RECORD_PRIORITY=ab): {} over the frames of the line above, {} from now",
+        if was { "raised" } else { "as the title made them" },
+        if was { "as the title made them" } else { "raised" },
+    );
 }
 
 /// `ClearState(pipeline)`: resets all recording state on `this` to initial
@@ -2977,10 +3123,10 @@ fn sanitize_barrier(
         && (access_after & pure_write_mask) != 0
         && (access_after & !pure_write_mask) == 0
     {
-        if (sb & SYNC_CLEAR_UAV) != 0 {
+        if (sb & SYNC_CLEAR_UAV) != 0 || (sb & 1) != 0 {
             sb = 1;
         }
-        if (sa & SYNC_CLEAR_UAV) != 0 {
+        if (sa & SYNC_CLEAR_UAV) != 0 || (sa & 1) != 0 {
             sa = 1;
         }
         return (sb, sa, BARRIER_ACCESS_NO_ACCESS, BARRIER_ACCESS_NO_ACCESS);
@@ -2990,10 +3136,10 @@ fn sanitize_barrier(
     // second half) must NOT drop `AccessAfter` cache invalidation; widen safely
     // to `COMMON -> COMMON` (valid on every sync combination on d3d12core).
     if access_before == BARRIER_ACCESS_NO_ACCESS {
-        if (sb & SYNC_CLEAR_UAV) != 0 {
+        if (sb & SYNC_CLEAR_UAV) != 0 || (sb & 1) != 0 {
             sb = 1;
         }
-        if (sa & SYNC_CLEAR_UAV) != 0 {
+        if (sa & SYNC_CLEAR_UAV) != 0 || (sa & 1) != 0 {
             sa = 1;
         }
         return (sb, sa, BARRIER_ACCESS_COMMON, BARRIER_ACCESS_COMMON);
@@ -3017,8 +3163,11 @@ fn sanitize_barrier(
 
     if aa != BARRIER_ACCESS_NO_ACCESS && aa != BARRIER_ACCESS_COMMON {
         // Host indirect clamping reads title argument buffers via compute SRV.
+        // Never OR another sync bit into `SYNC_ALL (1)`.
         if (sa & BARRIER_SYNC_EXECUTE_INDIRECT) != 0 || (aa & BARRIER_ACCESS_INDIRECT_ARGUMENT) != 0 {
-            sa |= BARRIER_SYNC_COMPUTE_SHADING;
+            if (sa & 1) == 0 {
+                sa |= BARRIER_SYNC_COMPUTE_SHADING;
+            }
             aa |= BARRIER_ACCESS_SHADER_RESOURCE;
         }
         // Translated shaders may read root constant buffers as raw SRVs when a shading sync is present.
@@ -3031,12 +3180,15 @@ fn sanitize_barrier(
     }
 
     if !is_buffer {
-        // d3d12core rejects `DEPTH_STENCIL_WRITE` in `D3D12_GLOBAL_BARRIER::AccessBefore`
-        // and rejects `AccessBefore == COMMON` paired with non-COMMON `AccessAfter`.
-        if ab != BARRIER_ACCESS_NO_ACCESS && (ab & ACCESS_DSV_WRITE) != 0 {
+        // Debug Layer ID 1331: a `D3D12_GLOBAL_BARRIER` changes no texture's
+        // layout, so its access pair must fit a single direct-queue texture
+        // layout (`global_takes`) and must not use asymmetric `NO_ACCESS`.
+        // Also keep `DEPTH_STENCIL_WRITE` out of `AccessBefore` when paired
+        // with incompatible accesses.
+        if (ab != BARRIER_ACCESS_NO_ACCESS && (ab & ACCESS_DSV_WRITE) != 0 && aa != ACCESS_DSV_WRITE && aa != 0x40)
+            || !global_takes(ab, aa)
+        {
             ab = BARRIER_ACCESS_COMMON;
-        }
-        if ab == BARRIER_ACCESS_COMMON {
             aa = BARRIER_ACCESS_COMMON;
         }
     }
@@ -3048,8 +3200,67 @@ fn sanitize_barrier(
     if (sa & SYNC_CLEAR_UAV) != 0 && (aa == BARRIER_ACCESS_COMMON || aa == BARRIER_ACCESS_NO_ACCESS || (aa & !ACCESS_UAV) != 0) {
         sa = 1;
     }
+    // Enhanced Barrier spec: `SYNC_ALL (1)` must stand alone, never OR'd with other bits.
+    if (sb & 1) != 0 {
+        sb = 1;
+    }
+    if (sa & 1) != 0 {
+        sa = 1;
+    }
 
     (sb, sa, ab, aa)
+}
+
+/// Maximal direct-queue texture layout access masks (DirectX-Specs
+/// `D3D12EnhancedBarriers.md`, "Layout Access Compatibility"):
+/// `COMMON` (SRV|COPY_DEST|COPY_SOURCE|UAV), `GENERIC_READ`
+/// (SRV|COPY_SOURCE|DSV_READ|RESOLVE_SOURCE|SHADING_RATE_SOURCE),
+/// `RENDER_TARGET`, `DEPTH_STENCIL_WRITE` (DSV_WRITE|DSV_READ), `RESOLVE_DEST`.
+///
+/// Ported from `larp-main/crates/larp-gpu/src/barriers.rs` (GPL-3.0-or-later).
+const GLOBAL_LAYOUTS: [u32; 5] = [
+    0x80 | 0x400 | 0x800 | 0x10,
+    0x80 | 0x800 | 0x40 | 0x2000 | 0x10000,
+    0x8,
+    0x20 | 0x40,
+    0x1000,
+];
+
+/// Whether D3D12 accepts `(before, after)` as `D3D12_GLOBAL_BARRIER` accesses
+/// (Debug Layer ID 1331 layout-compatibility + `NO_ACCESS` rules).
+fn global_takes(before: u32, after: u32) -> bool {
+    if before == BARRIER_ACCESS_NO_ACCESS || after == BARRIER_ACCESS_NO_ACCESS {
+        return false;
+    }
+    if before == BARRIER_ACCESS_COMMON {
+        return after == BARRIER_ACCESS_COMMON;
+    }
+    let all_textures = GLOBAL_LAYOUTS.iter().fold(0, |all, &l| all | l);
+    if after == BARRIER_ACCESS_COMMON {
+        return (before & all_textures) & !GLOBAL_LAYOUTS[0] == 0;
+    }
+    let textures = (before | after) & all_textures;
+    GLOBAL_LAYOUTS.iter().any(|&layout| textures & !layout == 0)
+}
+
+/// Whether global barrier `a` enforces every sync and cache-visibility edge of
+/// global barrier `b` (`larp-main/crates/larp-gpu/src/barriers.rs` `Global::subsumes`).
+fn global_subsumes(a: (u32, u32, u32, u32), b: (u32, u32, u32, u32)) -> bool {
+    let sync_cov = |x: u32, y: u32| (x & 1 != 0) || (y & !x) == 0;
+    let access_cov = |x: u32, y: u32| {
+        if x == BARRIER_ACCESS_COMMON {
+            true
+        } else if y == BARRIER_ACCESS_COMMON {
+            false
+        } else if y == BARRIER_ACCESS_NO_ACCESS {
+            true
+        } else if x == BARRIER_ACCESS_NO_ACCESS {
+            false
+        } else {
+            (y & !x) == 0
+        }
+    };
+    sync_cov(a.0, b.0) && sync_cov(a.1, b.1) && access_cov(a.2, b.2) && access_cov(a.3, b.3)
 }
 
 /// Combines two sanitized access masks sharing the same sync scope.
@@ -3099,7 +3310,7 @@ fn sync_flags_need_uav(flags: u32) -> bool {
 fn safe_sync(bits: u32) -> u32 {
     const KNOWN: u32 = 0x0180_FFFF;
     let masked = bits & KNOWN;
-    if masked == 0 || (bits & !KNOWN & !0x8000_0000) != 0 {
+    if masked == 0 || (masked & 1) != 0 || (bits & !KNOWN & !0x8000_0000) != 0 {
         1
     } else {
         masked
@@ -3182,28 +3393,32 @@ fn push_scoped_global(
     access_before: u32,
     access_after: u32,
 ) {
-    let (sb, sa, ab, aa) = sanitize_barrier(sync_before, sync_after, access_before, access_after, false);
-    if let Some(existing) = out
-        .iter_mut()
-        .find(|c| c.kind == 0 && c.sync_before == sb && c.sync_after == sa)
-    {
-        existing.access_before = merge_access(existing.access_before, ab);
-        existing.access_after = if existing.access_before == BARRIER_ACCESS_COMMON {
-            BARRIER_ACCESS_COMMON
-        } else {
-            merge_access(existing.access_after, aa)
-        };
-    } else {
-        out.push(CompactBarrier {
-            kind: 0,
-            sync_before: sb,
-            sync_after: sa,
-            access_before: ab,
-            access_after: aa,
-            _pad: 0,
-            resource: std::ptr::null(),
-        });
+    let cand = sanitize_barrier(sync_before, sync_after, access_before, access_after, false);
+    if out.iter().any(|c| {
+        c.kind == 0
+            && global_subsumes(
+                (c.sync_before, c.sync_after, c.access_before, c.access_after),
+                cand,
+            )
+    }) {
+        return;
     }
+    out.retain(|c| {
+        c.kind != 0
+            || !global_subsumes(
+                cand,
+                (c.sync_before, c.sync_after, c.access_before, c.access_after),
+            )
+    });
+    out.push(CompactBarrier {
+        kind: 0,
+        sync_before: cand.0,
+        sync_after: cand.1,
+        access_before: cand.2,
+        access_after: cand.3,
+        _pad: 0,
+        resource: std::ptr::null(),
+    });
 }
 
 /// Whether strictly write-only pure-WAR (`COPY_DEST`/`RESOLVE_DEST`/`STREAM_OUT`)
@@ -4443,8 +4658,10 @@ mod tests {
         assert!(sync_flags_need_uav(0x0002_0000)); // CS partial flush
         assert!(!sync_flags_need_uav(0x0000_0080)); // pure front-end/PFP flush
 
-        // Texture RTV -> SRV narrows to a single deduplicated scoped global barrier
-        // with exact RENDER_TARGET -> SHADER_RESOURCE access bits (not COMMON -> COMMON).
+        // Texture RTV -> SRV narrows to a single deduplicated scoped global barrier:
+        // exact RENDER_TARGET -> PIXEL_SHADING sync bits, widened to COMMON -> COMMON
+        // accesses because no direct-queue texture layout supports both RENDER_TARGET
+        // and SHADER_RESOURCE simultaneously (D3D12 Debug Layer ID 1331).
         let tex_rt_to_srv = [
             TitleTextureBarrier {
                 sync_before: 0x40,  // RENDER_TARGET
@@ -4480,8 +4697,8 @@ mod tests {
                 assert_eq!(items[0].kind, 0);
                 assert_eq!(items[0].sync_before, 0x40);
                 assert_eq!(items[0].sync_after, 0x10);
-                assert_eq!(items[0].access_before, 0x8);
-                assert_eq!(items[0].access_after, 0x80);
+                assert_eq!(items[0].access_before, 0);
+                assert_eq!(items[0].access_after, 0);
             }
             _ => panic!("expected deduplicated scoped global barrier for RTV -> SRV"),
         }
@@ -4865,8 +5082,11 @@ mod tests {
             resolve_buffer_barrier_with(srv_uav, false, NarrowBufMode::AllSafe, true),
             (0x80, 0x80, 0x80, 0x10)
         );
-        assert_eq!(sanitize_barrier(0x10, 0x40, 0x80, 0x8, false), (0x10, 0x40, 0x80, 0x8));
-        assert_eq!(sanitize_barrier(0x10, 0x20, 0x80, 0x20, false), (0x10, 0x20, 0x80, 0x20));
+        // Global barriers for SRV -> RTV and SRV -> DSV_WRITE are NOT pure-WAR
+        // `NO_ACCESS -> NO_ACCESS` AND cross texture layouts (Debug Layer ID 1331),
+        // so `global_takes` widens them to `COMMON -> COMMON` (not `NO_ACCESS`).
+        assert_eq!(sanitize_barrier(0x10, 0x40, 0x80, 0x8, false), (0x10, 0x40, 0, 0));
+        assert_eq!(sanitize_barrier(0x10, 0x20, 0x80, 0x20, false), (0x10, 0x20, 0, 0));
         // Strictly write-only WAR (`SRV -> COPY_DEST`) becomes `NO_ACCESS -> NO_ACCESS`
         // only when opt-in `keep_war` (`VICTORY_NARROW_WAR=1`) is enabled; default widens to COMMON.
         let srv_copy_dst = mk(0x80, 0x200, 0x80, 0x400);
@@ -5216,5 +5436,100 @@ mod state_pool_tests {
         assert_eq!(drops.get(), 2, "the two that did not fit were dropped once");
         drop(pool);
         assert_eq!(drops.get(), 4, "the kept two are dropped with the pool");
+    }
+}
+
+#[cfg(test)]
+mod barrier_spec_and_priority_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    /// Fix 1: `SYNC_ALL (1)` must NEVER be OR'd with `SYNC_COMPUTE_SHADING (0x80)`
+    /// or any other sync bit (would produce illegal `0x81`).
+    #[test]
+    fn sanitize_never_combines_sync_all_with_other_sync_bits() {
+        // Indirect argument with `SyncAfter = SYNC_ALL (1)` stays `1`, NOT `0x81`.
+        let (sb, sa, ab, aa) = sanitize_barrier(0x80, 1, 0x10, BARRIER_ACCESS_INDIRECT_ARGUMENT, false);
+        assert_eq!((sb, sa), (0x80, 1));
+        assert_eq!(ab, 0x10);
+        assert_eq!(aa, BARRIER_ACCESS_INDIRECT_ARGUMENT | BARRIER_ACCESS_SHADER_RESOURCE);
+        // Same for buffer barrier.
+        let (sb_b, sa_b, _, _) = sanitize_barrier(1, 1, 0x10, BARRIER_ACCESS_INDIRECT_ARGUMENT, true);
+        assert_eq!((sb_b, sa_b), (1, 1));
+        // Input already combining `SYNC_ALL | SYNC_COMPUTE_SHADING` collapses to `1`.
+        assert_eq!(safe_sync(0x81), 1);
+        let (sb_c, sa_c, _, _) = sanitize_barrier(0x81, 0x81, 0x10, 0x10, false);
+        assert_eq!((sb_c, sa_c), (1, 1));
+    }
+
+    /// Fix 2: `global_takes` enforces Debug Layer ID 1331 texture-layout
+    /// compatibility and rejects asymmetric `NO_ACCESS` on global barriers.
+    #[test]
+    fn global_takes_widens_id_1331_and_asymmetric_no_access_to_common() {
+        // Same-layout pairs accepted:
+        assert!(global_takes(0x10, 0x80)); // UAV -> SRV (COMMON layout)
+        assert!(global_takes(0x8, 0x8)); // RTV -> RTV (RENDER_TARGET layout)
+        assert!(global_takes(0x20, 0x40)); // DSV_W -> DSV_R (DEPTH_STENCIL_WRITE layout)
+        assert!(global_takes(0x10, 0)); // UAV -> COMMON (UAV is in COMMON layout)
+        assert!(global_takes(0, 0)); // COMMON -> COMMON
+        // Cross-layout pairs rejected (Debug Layer ID 1331):
+        assert!(!global_takes(0x20, 0x80)); // DSV_W -> SRV
+        assert!(!global_takes(0x8, 0x80)); // RTV -> SRV
+        assert!(!global_takes(0x8, 0)); // RTV -> COMMON
+        assert!(!global_takes(0, 0x80)); // COMMON -> SRV
+        // Asymmetric NO_ACCESS rejected:
+        assert!(!global_takes(0x10, BARRIER_ACCESS_NO_ACCESS));
+        assert!(!global_takes(BARRIER_ACCESS_NO_ACCESS, 0x80));
+        // `sanitize_barrier` widens incompatible global barriers to COMMON -> COMMON:
+        assert_eq!(
+            sanitize_barrier(0x40, 0x10, 0x8, 0x80, false),
+            (0x40, 0x10, BARRIER_ACCESS_COMMON, BARRIER_ACCESS_COMMON)
+        );
+        assert_eq!(
+            sanitize_barrier(0x80, 0x1, 0x10, BARRIER_ACCESS_NO_ACCESS, false),
+            (0x80, 0x1, BARRIER_ACCESS_COMMON, BARRIER_ACCESS_COMMON)
+        );
+    }
+
+    /// Fix 3: `push_scoped_global` deduplicates via `global_subsumes` and never
+    /// OR-merges incompatible access masks into an illegal ID 1331 combination.
+    #[test]
+    fn push_scoped_global_uses_subsumption_without_illegal_or_merge() {
+        let mut out = Vec::new();
+        // Two valid global barriers with identical syncs (`SYNC_ALL -> SYNC_ALL`),
+        // but incompatible layouts: RTV->RTV and UAV->SRV. Must NOT merge into
+        // `(RTV|UAV) -> (RTV|SRV)`!
+        push_scoped_global(&mut out, 1, 1, 0x8, 0x8);
+        push_scoped_global(&mut out, 1, 1, 0x10, 0x80);
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].access_before, out[0].access_after), (0x8, 0x8));
+        assert_eq!((out[1].access_before, out[1].access_after), (0x10, 0x80));
+        // A strictly subsumed barrier (narrower syncs & matching access) is skipped.
+        push_scoped_global(&mut out, 0x80, 0x80, 0x10, 0x80);
+        assert_eq!(out.len(), 2);
+        // A full `SYNC_ALL -> SYNC_ALL, COMMON -> COMMON` subsumes both existing entries.
+        push_scoped_global(&mut out, 1, 1, 0, 0);
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].sync_before, out[0].sync_after, out[0].access_before, out[0].access_after), (1, 1, 0, 0));
+    }
+
+    #[test]
+    fn record_priority_parsing_and_phase_rules() {
+        assert_eq!(parse_record_priority_mode(None), 0);
+        assert_eq!(parse_record_priority_mode(Some(OsStr::new(""))), 0);
+        assert_eq!(parse_record_priority_mode(Some(OsStr::new("0"))), 0);
+        assert_eq!(parse_record_priority_mode(Some(OsStr::new("off"))), 0);
+        assert_eq!(parse_record_priority_mode(Some(OsStr::new("1"))), 1);
+        assert_eq!(parse_record_priority_mode(Some(OsStr::new(" ON "))), 1);
+        assert_eq!(parse_record_priority_mode(Some(OsStr::new("ab"))), 2);
+        assert_eq!(parse_record_priority_mode(Some(OsStr::new("AB"))), 2);
+        assert_eq!(parse_record_priority_mode(Some(OsStr::new("bogus"))), 0);
+
+        assert!(!record_priority_wanted(0, false));
+        assert!(!record_priority_wanted(0, true));
+        assert!(record_priority_wanted(1, false));
+        assert!(record_priority_wanted(1, true));
+        assert!(!record_priority_wanted(2, false));
+        assert!(record_priority_wanted(2, true));
     }
 }

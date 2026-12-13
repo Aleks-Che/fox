@@ -1602,6 +1602,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             }
             text.push_str(&format!("; device removed: {e}"));
             log_removal_context();
+            crate::tdr::note_removal();
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
@@ -1629,10 +1630,16 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
+/// The host GPU if it has already been initialized, without triggering lazy
+/// device creation.
+pub(crate) fn host_if_initialized() -> Option<&'static Host> {
+    HOST.get()?.as_ref()
+}
+
 /// The host GPU if it is made already.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn made_host() -> Option<&'static Host> {
-    HOST.get()?.as_ref()
+    host_if_initialized()
 }
 
 /// `D3D12_ERROR_INVALID_REDIST` (`0x887E0003`): the executable exported
@@ -2317,7 +2324,23 @@ pub(crate) enum BarrierTexTransition {
     Fallback,
 }
 
+/// Per-subsystem dirty flags on [`HostList`] so [`HostList::reset`] skips
+/// locking mutexes that were never touched during the recording.
+const DIRTY_INDIRECT_RUN: u16 = 1 << 0;
+const DIRTY_COMING: u16 = 1 << 1;
+const DIRTY_STATES: u16 = 1 << 2;
+const DIRTY_TWINS: u16 = 1 << 3;
+const DIRTY_PIPELINES: u16 = 1 << 4;
+const DIRTY_INDIRECTS: u16 = 1 << 5;
+const DIRTY_NOTES: u16 = 1 << 6;
+const DIRTY_SCRATCH: u16 = 1 << 7;
+const DIRTY_CARD_SCRATCH: u16 = 1 << 8;
+const DIRTY_DEFERRED: u16 = 1 << 9;
+
 pub(crate) struct HostList {
+    /// Bitmask of `DIRTY_*` flags tracking which mutex-guarded containers were
+    /// touched since creation or last [`HostList::reset`].
+    dirty: std::sync::atomic::AtomicU16,
     /// Its command allocator and when it was made ([`now_ms`]): with
     /// [`allocator_trim`] a reset now and then takes a new one, and the old
     /// one, which keeps the most memory its list ever recorded into it, goes.
@@ -3253,7 +3276,7 @@ unsafe impl Send for Scratch {}
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        give_chunks(std::mem::take(&mut self.chunks));
+        give_chunks(&mut self.chunks);
     }
 }
 
@@ -3637,8 +3660,94 @@ mod readback_pool_tests {
     }
 }
 
+/// O(1) LIFO scratch-chunk stacks split by the two hot sizes (`SCRATCH_FIRST`
+/// and `SCRATCH_CHUNK`), plus a small side list for rare arbitrary-sized movie
+/// plane uploads (`plane_uploads`), all sharing one byte cap (`spare_most()`, #909).
+struct ChunkSpare<T = Chunk> {
+    first: Vec<T>,
+    full: Vec<T>,
+    other: Vec<(T, u64)>,
+    bytes: u64,
+}
+
+impl<T> ChunkSpare<T> {
+    const fn new() -> Self {
+        Self {
+            first: Vec::new(),
+            full: Vec::new(),
+            other: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Takes the most recently returned chunk of `size` bytes (O(1) LIFO for
+    /// `SCRATCH_FIRST` and `SCRATCH_CHUNK`).
+    fn take(&mut self, size: u64) -> Option<T> {
+        let chunk = match size {
+            SCRATCH_FIRST => self.first.pop()?,
+            SCRATCH_CHUNK => self.full.pop()?,
+            _ => {
+                let at = self.other.iter().rposition(|(_, s)| *s == size)?;
+                self.other.remove(at).0
+            }
+        };
+        self.bytes -= size;
+        Some(chunk)
+    }
+
+    /// Admits chunks that fit within `most`; rejected chunks remain in `chunks`
+    /// so the caller drops their COM resources outside the pool lock.
+    fn give(&mut self, chunks: &mut Vec<(T, u64)>, most: u64) {
+        let mut rejected = Vec::new();
+        for (chunk, size) in chunks.drain(..) {
+            if size <= most.saturating_sub(self.bytes) {
+                self.bytes += size;
+                match size {
+                    SCRATCH_FIRST => self.first.push(chunk),
+                    SCRATCH_CHUNK => self.full.push(chunk),
+                    _ => self.other.push((chunk, size)),
+                }
+            } else {
+                rejected.push((chunk, size));
+            }
+        }
+        *chunks = rejected;
+    }
+
+    /// Drains oldest idle chunks until `self.bytes <= keep`, returning them so
+    /// their COM resources drop outside the pool lock.
+    fn trim(&mut self, keep: u64) -> Vec<(T, u64)> {
+        let mut freed = Vec::new();
+        let mut n = 0;
+        while n < self.other.len() && self.bytes > keep {
+            self.bytes -= self.other[n].1;
+            n += 1;
+        }
+        if n > 0 {
+            freed.extend(self.other.drain(..n));
+        }
+        let mut n = 0;
+        while n < self.full.len() && self.bytes > keep {
+            self.bytes -= SCRATCH_CHUNK;
+            n += 1;
+        }
+        if n > 0 {
+            freed.extend(self.full.drain(..n).map(|c| (c, SCRATCH_CHUNK)));
+        }
+        let mut n = 0;
+        while n < self.first.len() && self.bytes > keep {
+            self.bytes -= SCRATCH_FIRST;
+            n += 1;
+        }
+        if n > 0 {
+            freed.extend(self.first.drain(..n).map(|c| (c, SCRATCH_FIRST)));
+        }
+        freed
+    }
+}
+
 /// Scratch chunks no list holds.
-static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+static SPARE: Mutex<ChunkSpare> = Mutex::new(ChunkSpare::new());
 
 /// Whether [`HostList`] scratch chunks use CPU write-back (`L0`) memory
 /// instead of write-combined upload memory (on by default; `VICTORY_SCRATCH_WB=0`
@@ -3678,35 +3787,33 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
 /// or dropped): kept for the next list, or freed past [`spare_most`] and
-/// without the pool.
-fn give_chunks(chunks: Vec<(Chunk, u64)>) {
+/// outside the [`SPARE`] lock.
+fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
-    let mut freed = Vec::new();
-    {
+    if scratch_pool() {
+        let most = spare_most();
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        for (chunk, size) in chunks {
-            let back = if scratch_pool() {
-                spare.give(chunk, size, spare_most())
-            } else {
-                Some(chunk)
-            };
-            match back {
-                None => {
-                    ALIVE[3].fetch_add(1, Ordering::Relaxed);
-                    ALIVE[4].fetch_add(size, Ordering::Relaxed);
-                }
-                Some(chunk) => {
-                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
-                    ALIVE[2].fetch_sub(size, Ordering::Relaxed);
-                    freed.push(chunk);
-                }
-            }
+        let (before_count, before_bytes) = (chunks.len(), spare.bytes);
+        spare.give(chunks, most);
+        if chunks.len() != before_count {
+            ALIVE[3].fetch_add((before_count - chunks.len()) as u64, Ordering::Relaxed);
+            ALIVE[4].fetch_add(spare.bytes - before_bytes, Ordering::Relaxed);
         }
     }
-    // Freed outside the lock.
-    drop(freed);
+    if !chunks.is_empty() {
+        ALIVE[1].fetch_sub(chunks.len() as u64, Ordering::Relaxed);
+        let released = chunks.iter().fold(0u64, |sum, c| sum.wrapping_add(c.1));
+        ALIVE[2].fetch_sub(released, Ordering::Relaxed);
+    }
+    // Drop rejected COM resources outside the pool lock. Keep at most four
+    // empty slots per list for the next recording.
+    if chunks.capacity() > 4 {
+        *chunks = Vec::new();
+    } else {
+        chunks.clear();
+    }
 }
 
 /// The bytes of spare scratch chunks kept while host memory is pressured
@@ -3730,18 +3837,10 @@ pub(crate) static SPARE_PRESSURE_TRIMMED: [std::sync::atomic::AtomicU64; 2] =
 /// oldest first, down to `keep` bytes.
 fn trim_spare_chunks(keep: u64) {
     uav_pool::trim_uav_spare();
-    let freed: Vec<(Chunk, u64)> = {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut n = 0;
-        while n < spare.kept.len() && spare.bytes > keep {
-            spare.bytes -= spare.kept[n].1;
-            n += 1;
-        }
-        if n == 0 {
-            return;
-        }
-        spare.kept.drain(..n).collect()
-    };
+    let freed = SPARE.lock().unwrap_or_else(|e| e.into_inner()).trim(keep);
+    if freed.is_empty() {
+        return;
+    }
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
     SPARE_PRESSURE_TRIMMED[0].fetch_add(count, Ordering::Relaxed);
@@ -4983,6 +5082,46 @@ struct Deferred {
     indirect_readable: usize,
 }
 
+/// The most bytes of capacity one container of [`Deferred`] keeps across a
+/// list's reset; one that grew past it is dropped and starts empty.
+const KEEP_BYTES: usize = 256 << 10;
+
+/// Empties a container for the next recording while keeping its allocated
+/// capacity up to [`KEEP_BYTES`].
+trait Reuse {
+    fn reuse(&mut self);
+}
+
+impl<T> Reuse for Vec<T> {
+    fn reuse(&mut self) {
+        if self.capacity().saturating_mul(std::mem::size_of::<T>()) > KEEP_BYTES {
+            *self = Vec::new();
+        } else {
+            self.clear();
+        }
+    }
+}
+
+impl<K, V, S: Default> Reuse for std::collections::HashMap<K, V, S> {
+    fn reuse(&mut self) {
+        if self.capacity().saturating_mul(std::mem::size_of::<(K, V)>()) > KEEP_BYTES {
+            *self = Self::default();
+        } else {
+            self.clear();
+        }
+    }
+}
+
+impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
+    fn reuse(&mut self) {
+        if self.capacity().saturating_mul(std::mem::size_of::<K>()) > KEEP_BYTES {
+            *self = Self::default();
+        } else {
+            self.clear();
+        }
+    }
+}
+
 impl Deferred {
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
@@ -5010,6 +5149,91 @@ impl Deferred {
         self.filled.clear();
         self.constants.clear();
     }
+
+    /// Clears every field of `self` while preserving container capacity up to
+    /// [`KEEP_BYTES`], returning `(texture_backs, shared_uploads)` so the caller
+    /// can drop them only after `allocator.Reset()` + `list.Reset()`.
+    ///
+    /// Called completely outside `HostList::deferred`'s mutex so every COM
+    /// `Release` and pool return runs unlocked.
+    fn clear_and_take_drops(
+        &mut self,
+    ) -> (Vec<crate::texback::Back>, Vec<ReadbackLease<'static, Chunk>>) {
+        let Deferred {
+            copies,
+            placed_ranges,
+            uploads,
+            pooled_uploads,
+            retired_uavs,
+            plane_uploads,
+            prelude_uploads,
+            upload_bytes,
+            kept,
+            held,
+            rt_keys,
+            bound,
+            refresh_idx,
+            gpu_written,
+            batch_writes,
+            filled,
+            constants,
+            textures,
+            writes,
+            backs,
+            back_wanted,
+            texture_backs,
+            shared_uploads,
+            budget_zeroed,
+            front,
+            indirect_readable,
+        } = self;
+
+        let count = uploads.len() + pooled_uploads.len();
+        let bytes = std::mem::take(upload_bytes);
+        if count != 0 {
+            ALIVE[6].fetch_sub(count as u64, Ordering::Relaxed);
+        }
+        if bytes != 0 {
+            ALIVE[7].fetch_sub(bytes, Ordering::Relaxed);
+        }
+
+        // Take readback/shared-upload leases out so they drop only AFTER the
+        // native command allocator/list reset has discarded old commands.
+        let taken_texture_backs = std::mem::take(texture_backs);
+        let taken_shared_uploads = std::mem::take(shared_uploads);
+
+        // Clear `copies` FIRST so `Step::Fill(_, _, _, Some(FillTo::Buffer(..)))`
+        // drops local clones before `give_list_uploads` checks `references == 1`.
+        copies.reuse();
+        placed_ranges.reuse();
+        give_chunks(plane_uploads);
+        if !pooled_uploads.is_empty() {
+            give_list_uploads(std::mem::take(pooled_uploads));
+        }
+        if !retired_uavs.is_empty() {
+            uav_pool::retire_uavs(std::mem::take(retired_uavs));
+        }
+        uploads.reuse();
+        prelude_uploads.reuse();
+        kept.reuse();
+        held.reuse();
+        rt_keys.reuse();
+        bound.reuse();
+        refresh_idx.reuse();
+        gpu_written.reuse();
+        *batch_writes = None;
+        filled.reuse();
+        constants.reuse();
+        textures.reuse();
+        writes.reuse();
+        backs.reuse();
+        back_wanted.reuse();
+        *budget_zeroed = false;
+        *front = None;
+        *indirect_readable = 0;
+
+        (taken_texture_backs, taken_shared_uploads)
+    }
 }
 
 impl Drop for Deferred {
@@ -5018,11 +5242,19 @@ impl Drop for Deferred {
         // releases its local clones before `give_list_uploads` checks `references == 1`.
         self.copies.clear();
         let count = self.uploads.len() + self.pooled_uploads.len();
-        give_chunks(std::mem::take(&mut self.plane_uploads));
-        give_list_uploads(std::mem::take(&mut self.pooled_uploads));
-        uav_pool::retire_uavs(std::mem::take(&mut self.retired_uavs));
-        ALIVE[6].fetch_sub(count as u64, Ordering::Relaxed);
-        ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        give_chunks(&mut self.plane_uploads);
+        if !self.pooled_uploads.is_empty() {
+            give_list_uploads(std::mem::take(&mut self.pooled_uploads));
+        }
+        if !self.retired_uavs.is_empty() {
+            uav_pool::retire_uavs(std::mem::take(&mut self.retired_uavs));
+        }
+        if count != 0 {
+            ALIVE[6].fetch_sub(count as u64, Ordering::Relaxed);
+        }
+        if self.upload_bytes != 0 {
+            ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        }
     }
 }
 
@@ -7561,6 +7793,7 @@ impl Host {
             let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
             let meter = crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw();
             Ok(HostList {
+                dirty: std::sync::atomic::AtomicU16::new(0),
                 allocator: Mutex::new((allocator, now_ms())),
                 list,
                 list1,
@@ -11113,6 +11346,7 @@ impl HostList {
         self.take_coming();
         let at = self.deferred().copies.len();
         let coming = aside::begin(work);
+        self.mark_dirty(DIRTY_COMING);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = Some((at, coming));
     }
 
@@ -11193,6 +11427,14 @@ impl HostList {
         }
     }
 
+    /// Marks `bit` in [`Self::dirty`] without an atomic RMW if already set.
+    #[inline(always)]
+    fn mark_dirty(&self, bit: u16) {
+        if self.dirty.load(Ordering::Relaxed) & bit == 0 {
+            self.dirty.fetch_or(bit, Ordering::Relaxed);
+        }
+    }
+
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
@@ -11230,40 +11472,64 @@ impl HostList {
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         self.holding.store(false, Ordering::Relaxed);
-        *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let dirty = self.dirty.swap(0, Ordering::Relaxed);
+        if dirty & DIRTY_INDIRECT_RUN != 0 {
+            *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        if dirty & DIRTY_COMING != 0 {
+            *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         if crate::query::occlusion::enabled() {
             self.queries.lock().unwrap_or_else(|e| e.into_inner()).reset();
         }
-        let (texture_backs, shared_uploads) = {
-            let mut deferred = self.deferred();
-            let texture_backs = std::mem::take(&mut deferred.texture_backs);
-            let shared_uploads = std::mem::take(&mut deferred.shared_uploads);
-            *deferred = Deferred::default();
-            (texture_backs, shared_uploads)
+        let (texture_backs, shared_uploads) = if dirty & DIRTY_DEFERRED != 0 {
+            let mut taken = std::mem::take(
+                &mut *self.deferred.lock().unwrap_or_else(|e| e.into_inner()),
+            );
+            // Drop COM resources and return pooled buffers completely outside
+            // `self.deferred`'s mutex while preserving container capacity up to
+            // `KEEP_BYTES`.
+            let late_drops = taken.clear_and_take_drops();
+            let mut slot = self.deferred.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.copies.is_empty() && slot.uploads.is_empty() && slot.kept.is_empty() {
+                *slot = taken;
+            }
+            late_drops
+        } else {
+            (Vec::new(), Vec::new())
         };
-        self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if dirty & DIRTY_STATES != 0 {
+            self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dirty & DIRTY_TWINS != 0 {
+            self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.twins_writing.store(false, Ordering::Relaxed);
         self.has_twins.store(false, Ordering::Relaxed);
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.has_placed.store(false, Ordering::Relaxed);
         self.has_direct_barrier.store(false, Ordering::Relaxed);
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if dirty & DIRTY_PIPELINES != 0 {
+            self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         #[cfg(feature = "diagnostics")]
-        self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if dirty & DIRTY_INDIRECTS != 0 {
+            self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         #[cfg(feature = "diagnostics")]
-        self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        {
+        if dirty & DIRTY_NOTES != 0 {
+            self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dirty & DIRTY_SCRATCH != 0 {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
             // Every submission of the list has run: nothing reads its
             // scratch memory any more, and the next list to ask takes it.
             if scratch_pool() {
-                give_chunks(std::mem::take(&mut scratch.chunks));
+                give_chunks(&mut scratch.chunks);
             }
         }
-        {
+        if dirty & DIRTY_CARD_SCRATCH != 0 {
             let mut cs = self.card_scratch.lock().unwrap_or_else(|e| e.into_inner());
             (cs.current, cs.used) = (0, 0);
             for chunk in &mut cs.chunks {
@@ -11373,6 +11639,7 @@ impl HostList {
     pub(crate) fn indirect_run(
         &self,
     ) -> std::sync::MutexGuard<'_, Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>> {
+        self.mark_dirty(DIRTY_INDIRECT_RUN);
         self.indirect_run.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -11409,6 +11676,7 @@ impl HostList {
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
+        self.mark_dirty(DIRTY_STATES);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -11462,6 +11730,7 @@ impl HostList {
         }
         // SAFETY: as in `HostList::transition`; the list's `states` map holds `copy` alive.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
+        self.mark_dirty(DIRTY_STATES);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Occupied(mut o) => {
@@ -11505,6 +11774,7 @@ impl HostList {
     /// host copy (colour twins) and for the copies between the two.
     pub(crate) fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
+        self.mark_dirty(DIRTY_STATES);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -11564,6 +11834,7 @@ impl HostList {
             return false;
         };
         let side = usize::from(colour);
+        self.mark_dirty(DIRTY_TWINS);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         self.has_twins.store(true, Ordering::Relaxed);
         let u = twins
@@ -12057,6 +12328,7 @@ impl HostList {
             unsafe {
                 self.list.SetMarker(UNICODE, Some(text.as_ptr().cast()), 2 * text.len() as u32)
             };
+            self.mark_dirty(DIRTY_NOTES);
             self.notes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -12135,6 +12407,7 @@ impl HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) fn ran_indirect(&self, pipeline: usize, name: &str, kind: u32, count: u32, user: &[u32]) {
         if dred_on() || dred_light() {
+            self.mark_dirty(DIRTY_INDIRECTS);
             self.indirects.lock().unwrap_or_else(|e| e.into_inner()).note(pipeline, name, kind, count, user);
         }
     }
@@ -12142,6 +12415,7 @@ impl HostList {
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
         self.rotate_pipeline_meter(name);
+        self.mark_dirty(DIRTY_PIPELINES);
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
@@ -12178,6 +12452,7 @@ impl HostList {
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
+        self.mark_dirty(DIRTY_DEFERRED);
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -12377,6 +12652,7 @@ impl HostList {
             self.deferred().retired_uavs.push((buf.clone(), alloc));
             return Some((buf, 0, gpu, false));
         }
+        self.mark_dirty(DIRTY_CARD_SCRATCH);
         let mut cs = self.card_scratch.lock().unwrap_or_else(|e| e.into_inner());
         while cs.current < cs.chunks.len() && cs.used + aligned > cs.chunks[cs.current].1 {
             (cs.current, cs.used) = (cs.current + 1, 0);
@@ -12662,6 +12938,7 @@ impl HostList {
     fn scratch_at_small(&self, aligned_len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
         debug_assert!(aligned_len <= SCRATCH_CHUNK && aligned_len.is_multiple_of(256));
         let host = host()?;
+        self.mark_dirty(DIRTY_SCRATCH);
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         // The chunk in use while `aligned_len` fits in what is left of it, else
         // the next one (a list's first chunk may be a small one).
@@ -15469,10 +15746,33 @@ fn present_swap_format(
     }
 }
 
-const BUFFERS: u32 = 3;
+fn parse_swap_buffers(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(3, |n| n.clamp(2, 4))
+}
+
+/// Swap-chain back-buffer count (`VICTORY_SWAP_BUFFERS=2..=4`, default `3`;
+/// kept at `>= 3` when Streamline frame generation proxies the swap chain).
+fn swap_buffers(streamline_fg: bool) -> u32 {
+    static ASKED: OnceLock<u32> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let raw = std::env::var("VICTORY_SWAP_BUFFERS").ok();
+        let count = parse_swap_buffers(raw.as_deref());
+        if raw.is_some() {
+            tracing::info!(
+                buffers = count,
+                "swap chain: back-buffer count (VICTORY_SWAP_BUFFERS)"
+            );
+        }
+        count
+    });
+    if streamline_fg { asked.max(3) } else { asked }
+}
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    /// Back-buffer count configured for this swap chain (`2..=4`).
+    buffer_count: u32,
     /// Cached back-buffer handles; cleared before `ResizeBuffers`.
     buffers: Vec<ID3D12Resource>,
     /// Whether the swap chain was created with `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`
@@ -15495,6 +15795,31 @@ struct Presenter {
     panel: panel::Panel,
 }
 
+/// A copy counter pair (microseconds and bytes) tracked per frame for
+/// `VICTORY_HITCH_MS` warnings (#315). The once-a-second report drains
+/// `PREPARING`/`COPY_BACK` after a present; work between the frame sample and
+/// the drain carries into the next frame.
+///
+/// Ported from VODKA (`larp-gpu/src/host.rs`, GPL-3.0-or-later).
+#[derive(Default)]
+struct HitchCopies {
+    last: [u64; 2],
+    carry: [u64; 2],
+}
+
+impl HitchCopies {
+    fn sample(&mut self, now: [u64; 2]) -> [u64; 2] {
+        let last = std::mem::replace(&mut self.last, now);
+        let carry = std::mem::take(&mut self.carry);
+        std::array::from_fn(|i| carry[i] + now[i].saturating_sub(last[i]))
+    }
+
+    fn drained(&mut self, total: [u64; 2]) {
+        self.carry = self.sample(total);
+        self.last = [0; 2];
+    }
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -15505,6 +15830,8 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    prep_copies: HitchCopies,
+    back_copies: HitchCopies,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
 }
@@ -15520,6 +15847,8 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            prep_copies: HitchCopies::default(),
+            back_copies: HitchCopies::default(),
             caption: None,
         }
     }
@@ -15537,9 +15866,23 @@ impl Meter {
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
+        let thresh = hitch_threshold_us();
+        let [copies, back] = if thresh != 0 {
+            [
+                self.prep_copies.sample([
+                    PREPARING[0].load(Ordering::Relaxed),
+                    PREPARING[1].load(Ordering::Relaxed),
+                ]),
+                self.back_copies.sample([
+                    COPY_BACK[0].load(Ordering::Relaxed),
+                    COPY_BACK[1].load(Ordering::Relaxed),
+                ]),
+            ]
+        } else {
+            [[0; 2]; 2]
+        };
         if let Some(before) = self.presented.replace(now) {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
-            let thresh = hitch_threshold_us();
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::hold_present() {
                 // Samples overlap across workers and nested waits; they cannot be summed.
                 tracing::warn!(
@@ -15554,6 +15897,10 @@ impl Meter {
                     frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
                     heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),
                     pso_wait_ms = format_args!("{:.1}", h_us[HITCH_PSO_WAIT] as f64 / 1e3),
+                    copies_ms = format_args!("{:.1}", copies[0] as f64 / 1e3),
+                    copies_mb = format_args!("{:.2}", copies[1] as f64 / 1e6),
+                    copyback_ms = format_args!("{:.1}", back[0] as f64 / 1e3),
+                    copyback_mb = format_args!("{:.2}", back[1] as f64 / 1e6),
                     draws = frame_draws,
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
@@ -15583,12 +15930,18 @@ impl Meter {
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
+        let prep_raw = [0, 1, 2, 3].map(|i| PREPARING[i].swap(0, Ordering::Relaxed));
+        let back_raw = [0, 1].map(|i| COPY_BACK[i].swap(0, Ordering::Relaxed));
+        if thresh != 0 {
+            self.prep_copies.drained([prep_raw[0], prep_raw[1]]);
+            self.back_copies.drained(back_raw);
+        }
         let [copy_ms, copy_mb, texture_ms, texture_mb] = [0, 1, 2, 3].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
+            prep_raw[i] as f64 / scale / frames
         });
         let [back_ms, back_mb] = [0, 1].map(|i| {
-            COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
+            back_raw[i] as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
@@ -15619,6 +15972,8 @@ impl Meter {
         }
         let gpu_busy = card_clock_line(frames, ms);
         crate::overlay::perf::second(gpu_busy, copy_mb);
+        crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
+        crate::placedrt::second();
         crate::cardmeter::line(frames);
         {
             let [sent, worked, ring_wait, line_wait] = [0, 1, 2, 3].map(|i| {
@@ -15818,6 +16173,7 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            crate::list::record_priority_line();
             let list_uploads_made = LIST_UPLOADS_MADE.swap(0, Ordering::Relaxed);
             if list_uploads_made > 0 {
                 tracing::info!(
@@ -15992,6 +16348,9 @@ impl Host {
         };
         let (width, height) = target_size.unwrap_or(source_size);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if WINDOW_LOST.load(Ordering::Acquire) {
+            return None;
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -16004,19 +16363,32 @@ impl Host {
         let state_u32 = state;
         let p = presenter.as_mut()?;
         // If the game window was destroyed externally (forced close / session change),
-        // flush the pipeline cache and exit cleanly instead of running headless forever.
+        // release the presenter lock BEFORE calling lifecycle's `window_gone` handler
+        // so orderly shutdown (including save flushing) runs without deadlocking GPU locks.
         if !p.hwnd.0.is_null() {
             // SAFETY: Win32 `IsWindow` safely validates any HWND value.
             let alive = unsafe {
                 windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(p.hwnd)).as_bool()
             };
             if !alive {
-                tracing::error!(
-                    hwnd = ?p.hwnd,
-                    "present: game window handle is no longer valid; saving pipeline cache and exiting"
-                );
-                crate::pipeline::save_pipeline_cache();
-                std::process::exit(0);
+                let hwnd = p.hwnd.0 as usize;
+                finish_window_loss(presenter, &WINDOW_LOST, || {
+                    if let Some(handler) = ON_WINDOW_GONE.get() {
+                        tracing::info!(
+                            hwnd = format_args!("{hwnd:#x}"),
+                            "present: game window handle is no longer valid; invoking window_gone handler"
+                        );
+                        handler(hwnd);
+                    } else {
+                        tracing::error!(
+                            hwnd = format_args!("{hwnd:#x}"),
+                            "present: game window handle is no longer valid (no window_gone handler); saving pipeline cache and exiting"
+                        );
+                        crate::pipeline::save_pipeline_cache();
+                        std::process::exit(0);
+                    }
+                });
+                return None;
             }
         }
         if letterbox {
@@ -16069,7 +16441,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, swap_flags)
+                    .ResizeBuffers(p.buffer_count, width, height, format, swap_flags)
             };
             match resized {
                 Ok(()) => {
@@ -16078,8 +16450,8 @@ impl Host {
                     }
                     (p.width, p.height, p.format) = (width, height, format);
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
-                    // SAFETY: the swap chain was just resized to `BUFFERS` buffers.
-                    p.buffers = (0..BUFFERS)
+                    // SAFETY: the swap chain was just resized to `p.buffer_count` buffers.
+                    p.buffers = (0..p.buffer_count)
                         .filter_map(|i| unsafe { p.swap_chain.GetBuffer::<ID3D12Resource>(i).ok() })
                         .collect();
                     tracing::info!(
@@ -16423,6 +16795,7 @@ impl Host {
                     .is_ok()
                         && allow != 0
                 });
+            let buffer_count = swap_buffers(fg_proxy.is_some());
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -16432,7 +16805,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffer_count,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: if allow_tearing {
                     DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32
@@ -16490,7 +16863,7 @@ impl Host {
                 }
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
-            let buffers: Vec<ID3D12Resource> = (0..BUFFERS)
+            let buffers: Vec<ID3D12Resource> = (0..buffer_count)
                 .filter_map(|i| swap_chain.GetBuffer::<ID3D12Resource>(i).ok())
                 .collect();
             let copy = self.new_list()?;
@@ -16499,13 +16872,14 @@ impl Host {
                 width,
                 height,
                 format = format.0,
-                buffers = BUFFERS,
+                buffers = buffer_count,
                 allow_tearing,
                 "presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                buffer_count,
                 buffers,
                 allow_tearing,
                 presents_tearing: allow_tearing,
@@ -16660,8 +17034,65 @@ impl Drop for PerMonitorDpiAwareness {
     }
 }
 
-/// The HWND currently presenting our swap chain, for [`shown_dpi`].
+/// The HWND currently presenting our swap chain, for [`shown_dpi`] and
+/// [`closes_game_window`]; `0` before a swap chain is bound.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Registered callback invoked once (outside the presenter lock) when the
+/// presentation HWND disappears (`!IsWindow`), e.g. `lifecycle::window_gone`.
+static ON_WINDOW_GONE: OnceLock<fn(usize)> = OnceLock::new();
+
+/// One-shot guard ensuring window-loss shutdown triggers at most once.
+static WINDOW_LOST: AtomicBool = AtomicBool::new(false);
+
+/// Registers the handler called when the presentation window is destroyed
+/// externally (`!IsWindow`).
+pub fn on_window_gone(f: fn(usize)) {
+    let _ = ON_WINDOW_GONE.set(f);
+}
+
+/// Whether a Win32 message (`WM_CLOSE` or `WM_SYSCOMMAND / SC_CLOSE`) closes
+/// the game's presentation window. Before the first swap chain binds
+/// (`SHOWN_IN == 0`), any visible root-owner window matches.
+///
+/// Ported from VODKA (`larp-gpu/src/host.rs`, GPL-3.0-or-later).
+pub fn closes_game_window(hwnd: usize, message: u32, wparam: usize) -> bool {
+    is_close_message(message, wparam)
+        && close_target(hwnd, SHOWN_IN.load(Ordering::Acquire), || {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GA_ROOTOWNER, GetAncestor, IsWindowVisible,
+            };
+            let window = HWND(hwnd as *mut _);
+            // SAFETY: Win32 inspects the HWND handle without dereferencing it.
+            unsafe {
+                IsWindowVisible(window).as_bool() && GetAncestor(window, GA_ROOTOWNER) == window
+            }
+        })
+}
+
+fn is_close_message(message: u32, wparam: usize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{SC_CLOSE, WM_CLOSE, WM_SYSCOMMAND};
+    message == WM_CLOSE || (message == WM_SYSCOMMAND && (wparam & 0xfff0) == SC_CLOSE as usize)
+}
+
+fn close_target(hwnd: usize, shown: usize, visible_root: impl FnOnce() -> bool) -> bool {
+    hwnd != 0 && (hwnd == shown || (shown == 0 && visible_root()))
+}
+
+/// Publishes the window-lost flag while `presenter` is serialized, then drops
+/// the `presenter` mutex guard BEFORE invoking `end` so lifecycle teardown can
+/// safely take GPU locks.
+fn finish_window_loss<T>(
+    presenter: std::sync::MutexGuard<'_, T>,
+    lost: &AtomicBool,
+    end: impl FnOnce(),
+) {
+    let first = !lost.swap(true, Ordering::AcqRel);
+    drop(presenter);
+    if first {
+        end();
+    }
+}
 
 /// The monitor's DPI and the presenting window's physical client height, for
 /// DPI-aware overlay scaling (`overlay::corner_scale`). Dynamically probes
@@ -19761,6 +20192,116 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             let after = get_ctx();
             assert_ne!(equal_ctx(before, after), 0);
         }
+    }
+
+    #[test]
+    fn chunk_spare_is_lifo_tracks_bytes_and_trims() {
+        use super::{ChunkSpare, SCRATCH_CHUNK, SCRATCH_FIRST};
+        let mut spare: ChunkSpare<u32> = ChunkSpare::new();
+        let most = SCRATCH_FIRST * 2 + SCRATCH_CHUNK * 2 + 512;
+        let mut returned = vec![
+            (1, SCRATCH_FIRST),
+            (2, SCRATCH_FIRST),
+            (3, SCRATCH_CHUNK),
+            (4, 256),
+        ];
+        spare.give(&mut returned, most);
+        assert!(returned.is_empty(), "all chunks fit within budget");
+        assert_eq!(spare.bytes, SCRATCH_FIRST * 2 + SCRATCH_CHUNK + 256);
+
+        // LIFO order within each size bucket.
+        assert_eq!(spare.take(SCRATCH_FIRST), Some(2));
+        assert_eq!(spare.take(SCRATCH_CHUNK), Some(3));
+        assert_eq!(spare.take(256), Some(4));
+        assert_eq!(spare.take(SCRATCH_FIRST), Some(1));
+        assert_eq!(spare.take(SCRATCH_FIRST), None);
+        assert_eq!(spare.bytes, 0);
+
+        // Over-budget chunks are returned in `chunks` so callers drop outside the lock.
+        let mut overflow = vec![
+            (10, SCRATCH_CHUNK),
+            (11, SCRATCH_CHUNK),
+            (12, SCRATCH_CHUNK),
+        ];
+        spare.give(&mut overflow, SCRATCH_CHUNK * 2);
+        assert_eq!(overflow, vec![(12, SCRATCH_CHUNK)]);
+        assert_eq!(spare.bytes, SCRATCH_CHUNK * 2);
+
+        // `trim` drains oldest chunks first until <= keep.
+        let trimmed = spare.trim(SCRATCH_CHUNK);
+        assert_eq!(trimmed, vec![(10, SCRATCH_CHUNK)]);
+        assert_eq!(spare.bytes, SCRATCH_CHUNK);
+        assert_eq!(spare.take(SCRATCH_CHUNK), Some(11));
+        assert_eq!(spare.bytes, 0);
+    }
+
+    #[test]
+    fn hitch_copy_samples_separate_consecutive_frames() {
+        use super::HitchCopies;
+        let mut hc = HitchCopies::default();
+        assert_eq!(hc.sample([1_000, 4096]), [1_000, 4096]);
+        assert_eq!(hc.sample([2_500, 12_288]), [1_500, 8_192]);
+        assert_eq!(hc.sample([2_500, 12_288]), [0, 0]);
+    }
+
+    #[test]
+    fn hitch_copy_samples_straddle_the_second_counter_reset() {
+        use super::HitchCopies;
+        let mut hc = HitchCopies::default();
+        assert_eq!(hc.sample([1_000, 2048]), [1_000, 2048]);
+        // Work between last present sample (1000) and the 1-second drain (1700)
+        // carries into the next frame after the atomic counters reset to 0.
+        hc.drained([1_700, 6144]);
+        assert_eq!(hc.sample([300, 1024]), [1_000, 5120]);
+        assert_eq!(hc.sample([500, 2048]), [200, 1024]);
+    }
+
+    #[test]
+    fn window_close_detection_and_lock_free_window_loss() {
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{SC_CLOSE, SC_MINIMIZE, WM_CLOSE, WM_DESTROY, WM_SYSCOMMAND};
+
+        assert!(super::is_close_message(WM_CLOSE, 0));
+        assert!(super::is_close_message(WM_SYSCOMMAND, SC_CLOSE as usize));
+        // Lower 4 bits of WM_SYSCOMMAND wParam are reserved by Windows.
+        assert!(super::is_close_message(WM_SYSCOMMAND, (SC_CLOSE as usize) | 0x3));
+        assert!(!super::is_close_message(WM_SYSCOMMAND, SC_MINIMIZE as usize));
+        assert!(!super::is_close_message(WM_DESTROY, 0));
+
+        // Only the presenting window matches once bound; before binding, any visible root matches.
+        assert!(!super::close_target(0, 0, || true));
+        assert!(super::close_target(0x100, 0x100, || false));
+        assert!(!super::close_target(0x200, 0x100, || true));
+        assert!(super::close_target(0x200, 0, || true));
+        assert!(!super::close_target(0x200, 0, || false));
+
+        // `finish_window_loss` must drop the presenter mutex BEFORE calling `end` and run only once.
+        let presenter = Mutex::new(());
+        let lost = AtomicBool::new(false);
+        let calls = AtomicUsize::new(0);
+        super::finish_window_loss(presenter.lock().unwrap(), &lost, || {
+            assert!(presenter.try_lock().is_ok(), "presenter lock must be released before teardown");
+            calls.fetch_add(1, Ordering::Relaxed);
+        });
+        super::finish_window_loss(presenter.lock().unwrap(), &lost, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn swap_buffers_env_clamps_two_to_four_and_defaults_three() {
+        assert_eq!(super::parse_swap_buffers(None), 3);
+        assert_eq!(super::parse_swap_buffers(Some("")), 3);
+        assert_eq!(super::parse_swap_buffers(Some("invalid")), 3);
+        assert_eq!(super::parse_swap_buffers(Some("1")), 2);
+        assert_eq!(super::parse_swap_buffers(Some("2")), 2);
+        assert_eq!(super::parse_swap_buffers(Some(" 3 ")), 3);
+        assert_eq!(super::parse_swap_buffers(Some("4")), 4);
+        assert_eq!(super::parse_swap_buffers(Some("8")), 4);
     }
 }
 

@@ -8,6 +8,7 @@ mod live;
 mod pc_check;
 mod runner;
 mod save_import;
+mod stats;
 #[cfg(windows)]
 mod ui;
 

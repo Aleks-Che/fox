@@ -86,7 +86,7 @@ fn changed_copy(exe: &Path) -> String {
 }
 
 #[cfg(windows)]
-fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
+pub(crate) fn title_executable(given: &Path) -> Result<std::path::PathBuf> {
     if !given.is_dir() {
         anyhow::ensure!(
             given.exists(),
@@ -148,6 +148,14 @@ pub fn run(
         // SAFETY: no worker or title threads have been spawned yet.
         unsafe { std::env::set_var("VICTORY_DATA_DIR", &cfg.data_dir) };
     }
+    // Accept `VICTORY_STRETCH=1` as an alias for `VICTORY_FIT_BARS=0`.
+    if display::stretch_asked(
+        std::env::var("VICTORY_STRETCH").ok().as_deref(),
+        std::env::var("VICTORY_FIT_BARS").ok().as_deref(),
+    ) {
+        // SAFETY: no worker or title threads have been spawned yet.
+        unsafe { std::env::set_var("VICTORY_FIT_BARS", "0") };
+    }
     // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
     // only if it offers one of them does the title render through its
@@ -206,10 +214,19 @@ pub fn run(
     }
 
     // Opt-in built-in ultrawide / any-resolution support (`VICTORY_ULTRAWIDE=1`,
-    // VI-Ultrawide v0.1.9): bypasses `native_1440p::prepare_output` and disables
-    // `hud_layout` viewport shifting so they do not fight over UI layout, while
-    // still allowing `native_1440p::prepare_upscaler` unless `disable_upscaling = full`.
-    let uw_opts = if std::env::var("VICTORY_ULTRAWIDE").is_ok_and(|v| v.trim() == "1") {
+    // VI-Ultrawide v0.1.9) OR automatic preset engagement (#933) when
+    // `VICTORY_NATIVE_ULTRAWIDE=1`, `VICTORY_NATIVE_OUTPUT=3440x1440` (or 16:10
+    // presets like `2560x1600`/`3840x2400`), or `VICTORY_OUTPUT=3440x1440` is
+    // requested while `VICTORY_ULTRAWIDE` is unset (not explicitly `0`).
+    // Bypasses `native_1440p::prepare_output` and disables `hud_layout` viewport
+    // shifting so they do not fight over UI layout, while still allowing
+    // `native_1440p::prepare_upscaler` unless `disable_upscaling = full`.
+    let uw_env = std::env::var("VICTORY_ULTRAWIDE").ok();
+    let native_uw_env = std::env::var("VICTORY_NATIVE_ULTRAWIDE").ok();
+    let native_out_env = std::env::var("VICTORY_NATIVE_OUTPUT").ok();
+    let output_env = std::env::var("VICTORY_OUTPUT").ok();
+    let mut uw_auto_preset = false;
+    let mut uw_opts = if uw_env.as_deref().is_some_and(|v| v.trim() == "1") {
         let dir = std::env::current_exe().ok().and_then(|p| {
             let parent = p.parent()?;
             if parent.join("uw-options.ini").is_file() {
@@ -226,9 +243,35 @@ pub fn run(
             },
         };
         Some(opts)
+    } else if let Some((w, h)) = display::auto_ultrawide_preset(
+        uw_env.as_deref(),
+        native_uw_env.as_deref(),
+        native_out_env.as_deref(),
+        output_env.as_deref(),
+    ) {
+        uw_auto_preset = true;
+        println!(
+            "ultrawide      auto-enabled for {w}x{h} preset (set VICTORY_ULTRAWIDE=0 to opt out)"
+        );
+        Some(victory_ultrawide::Options {
+            res: Some((w, h)),
+            hosted: false,
+            ..Default::default()
+        })
     } else {
         None
     };
+    if let Some(opts) = uw_opts.as_mut()
+        && let Some(uw_fov) = guard_ultrawide_fov(opts, victory_hle::fov::any_chosen())
+    {
+        tracing::warn!(
+            uw_fov,
+            "ultrawide: ignoring uw-options.ini fov_scale because VICTORY_FOV_* is active (avoids double-scaling)"
+        );
+        eprintln!(
+            "ultrawide      ignoring uw-options.ini fov_scale={uw_fov}: VICTORY_FOV_* is active"
+        );
+    }
     let upscaler = upscaler.filter(|_| {
         uw_opts
             .as_ref()
@@ -358,6 +401,29 @@ pub fn run(
             };
             let scale_pct = (victory_gpu::hud_layout::selected_scale() * 100.0).round() as u32;
             println!("hud            minimap placement {placement}, scale {scale_pct}%");
+        }
+    }
+    if let Some(dir) = std::env::var_os("VICTORY_PIPELINE_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+    {
+        match victory_core::ensure_outside_repo(&dir)
+            .map_err(anyhow::Error::from)
+            .and_then(|()| {
+                std::fs::create_dir_all(&dir)
+                    .with_context(|| format!("creating pipeline cache dir {}", dir.display()))
+            }) {
+            Ok(()) => {
+                victory_gpu::pipeline::use_pipeline_cache(dir.clone());
+                println!(
+                    "pipelines      kept in {} (VICTORY_PIPELINE_CACHE_DIR)",
+                    dir.display()
+                );
+            }
+            Err(e) => tracing::warn!(
+                "pipeline cache: {} cannot be used ({e:#}); using default cache/pipelines",
+                dir.display()
+            ),
         }
     }
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
@@ -509,8 +575,30 @@ pub fn run(
         unsafe { victory_hle::mousehook::install(image.base()) };
         // SAFETY: as above; opt-in (`VICTORY_FIRST_PERSON=1`, F7 toggles).
         unsafe { victory_hle::firstperson::install(image.base()) };
+        // SAFETY: as above; always tell `vehicle` the build 1.0.2.1 base so `fov`
+        // and gameplay-state readers work even without keyboard driving enabled.
+        if victory_game::identify(&hash).is_some() {
+            unsafe { victory_hle::vehicle::know_image(image.base()) };
+        }
         // SAFETY: as above; the vehicle controls check the build hash themselves.
         unsafe { victory_hle::vehicle::install(&hash, image.base()) };
+        // Unconditional 4-view camera FOV hook on build 1.0.2.1 so live `live.toml`
+        // edits from Default -> 80..=120 work mid-run without restart.
+        // SAFETY: the image stays mapped and no title thread runs yet.
+        unsafe {
+            let _ = victory_hle::fov::install(image.base(), &hash);
+        }
+        // Unconditional zero-shader screen effects hook on build 1.0.2.1 (vignette,
+        // film grain, lens flares): when installed, tell `shader_cache` so
+        // `VICTORY_VIGNETTE=0` keeps 0% shader cache invalidation and live toggle.
+        // SAFETY: the image stays mapped and no title thread runs yet.
+        if unsafe { victory_hle::screenfx::install(image.base(), &hash) } {
+            victory_gpu::shader_cache::set_vignette_hooked(true);
+        }
+        // Audio mixer no-output lock release (#930 / #211) and spatial audio
+        // endpoint fallback (#3179 / #3794) on build 1.0.2.1.
+        apply_audio_mix_unlock(&hash, image.base(), image.info().size_of_image as usize);
+        install_spatial_audio_fallback(&hash, image.base());
         // SAFETY: as above; every map hook checks its prologue inside the image.
         unsafe { victory_hle::mapmouse::install(image.base()) };
         // SAFETY: as above; opt-in (`VICTORY_MENU_MOUSE=1`), checks all 9 FWUI prologues.
@@ -585,9 +673,20 @@ pub fn run(
         }
     }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
-    // VICTORY_UPSCALER; each off without it).
+    // VICTORY_UPSCALER; each off without it). If an unlisted ultrawide/16:10
+    // `VICTORY_OUTPUT` already auto-engaged `victory-ultrawide`, clear it before
+    // `resolution::apply_asked` so it does not warn about unlisted modes while
+    // `VICTORY_RENDER_SCALE`/`VICTORY_UPSCALER` still apply.
     #[cfg(windows)]
     if execute {
+        if uw_auto_preset
+            && output_env
+                .as_deref()
+                .is_some_and(|spec| victory_loader::resolution::parse_output(spec).is_none())
+        {
+            // SAFETY: no title threads have been spawned yet.
+            unsafe { std::env::remove_var("VICTORY_OUTPUT") };
+        }
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
@@ -603,7 +702,16 @@ pub fn run(
     // if `run` returns normally, errors out, or unwinds after startup.
     let _pad_release = PadReleaseGuard;
     victory_loader::report_crashes();
+    if victory_loader::parachute_guard::enabled_by_env() {
+        if victory_loader::enable_parachute_guard(&hash, image.base()) {
+            tracing::info!("parachute mission guard enabled (VICTORY_PARACHUTE_GUARD=1)");
+            println!("watchdog       parachute mission guard enabled (VICTORY_PARACHUTE_GUARD=1)");
+        } else {
+            tracing::warn!("parachute mission guard unavailable for this title image");
+        }
+    }
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    victory_hle::modules::kernel::save_pipelines_on_console_close();
     install_pad_panic_shutdown();
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
@@ -640,12 +748,158 @@ pub fn run(
     victory_hle::title_thread();
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
+    victory_hle::playtime::track(&main, temp.with_file_name("playtime.txt"));
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    victory_hle::modules::lifecycle::drain_saves();
     drop(_title_watchdog);
     println!("title exited with {code}");
     Ok(())
+}
+
+/// Prevents multiplicative FOV double-scaling when both `VICTORY_FOV_*`
+/// (`victory_hle::fov`) and `uw-options.ini` `fov_scale` are configured.
+/// Clears `opts.fov` and returns the dropped value when `hle_fov_chosen` is true.
+#[cfg(any(windows, test))]
+fn guard_ultrawide_fov(
+    opts: &mut victory_ultrawide::Options,
+    hle_fov_chosen: bool,
+) -> Option<f64> {
+    if hle_fov_chosen {
+        opts.fov.take()
+    } else {
+        None
+    }
+}
+
+/// Whether the title is in its mode without an audio output, as the last
+/// [`audio_output_mode`] saw it.
+#[cfg(windows)]
+static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(windows, test))]
+fn should_report_audio_change(
+    last: &std::sync::atomic::AtomicBool,
+    no_output: bool,
+    ending: bool,
+) -> bool {
+    let was = last.swap(no_output, std::sync::atomic::Ordering::Relaxed);
+    was != no_output && !ending
+}
+
+/// Entered at `aud_engine_set_no_output_q(engine, on)`: logs when the title
+/// gives up on an audio output and when it regains one.
+#[cfg(windows)]
+unsafe extern "C" fn audio_output_mode(regs: *mut victory_loader::callhook::Regs) {
+    // SAFETY: the thunk passes its saved registers.
+    let on = unsafe { (*regs).rdx } & 0xFF != 0;
+    if !should_report_audio_change(
+        &AUDIO_NO_OUTPUT,
+        on,
+        victory_hle::modules::lifecycle::title_ending(),
+    ) {
+        return;
+    }
+    if on {
+        tracing::warn!(
+            "audio: the title found no audio output it could use and runs without sound \
+             (it may stay silent until the playback device changes or the game restarts)"
+        );
+    } else {
+        tracing::info!("audio: the title has an output again");
+    }
+}
+
+/// Points the early return of the title's audio mix (taken when it has no
+/// output stream) at the function's unlocking exit so the stream manager's
+/// lock is released instead of deadlocking (#930 / #211; ported from
+/// `larp-main/apps/larp/src/hooks.rs`, GPL-3.0-or-later).
+#[cfg(windows)]
+fn apply_audio_mix_unlock(hash: &str, base: usize, size: usize) {
+    let Some(p) = victory_game::hooks::hooks(hash).and_then(|h| h.audio_mix_unlock.as_ref()) else {
+        tracing::debug!("hook: none for this build (audio mix lock)");
+        return;
+    };
+    let f = &p.no_output;
+    if f.rva.checked_add(f.entry.len()).is_some_and(|end| end <= size) {
+        // SAFETY: exact build hash verified, image mapped at `base`, prologue
+        // checked by `hook_entry`, and no title thread runs yet.
+        if let Err(e) =
+            unsafe { victory_loader::callhook::hook_entry(base + f.rva, f.entry, audio_output_mode) }
+        {
+            tracing::warn!("hook: audio output mode not watched: {e}");
+        }
+    }
+    if p.rva.checked_add(p.bytes.len()).is_none_or(|end| end > size)
+        || p.tail.checked_add(p.tail_bytes.len()).is_none_or(|end| end > size)
+    {
+        tracing::warn!(
+            "hook: audio mix lock out of image bounds (rva={:#x}, tail={:#x}, size={:#x})",
+            p.rva,
+            p.tail,
+            size
+        );
+        return;
+    }
+    // SAFETY: exact build hash matched, `tail..tail+tail_bytes.len()` checked
+    // inside mapped image `base..base+size`, and no title thread runs yet.
+    let tail =
+        unsafe { std::slice::from_raw_parts((base + p.tail) as *const u8, p.tail_bytes.len()) };
+    if tail != p.tail_bytes {
+        tracing::warn!(
+            "hook: audio mix lock not patched: the unlocking exit at title+{:#x} is {tail:02x?}, expected {:02x?}",
+            p.tail,
+            p.tail_bytes
+        );
+        return;
+    }
+    let Some(new) = p.patched() else {
+        tracing::warn!(
+            "hook: audio mix lock not patched: the unlocking exit is out of a jump's reach"
+        );
+        return;
+    };
+    // SAFETY: both `bytes` (checked inside `patch`) and `tail_bytes` (checked
+    // above) match the verified build 1.0.2.1 image, and no title thread runs
+    // yet. `victory_loader::patch` handles `VirtualProtect` + `FlushInstructionCache`.
+    match unsafe { victory_loader::patch(base + p.rva, &p.bytes, &new) } {
+        Ok(()) => tracing::info!(
+            "hook: audio mix unlocks when it has no output (title+{:#x} -> title+{:#x})",
+            p.rva,
+            p.tail
+        ),
+        Err(e) => tracing::warn!(
+            "hook: audio mix lock at title+{:#x} not patched: {e}",
+            p.rva
+        ),
+    }
+}
+
+/// Detours the title's spatial audio endpoint initializer on build 1.0.2.1 to
+/// diagnose COM failures and fall back to stereo or an active physical render
+/// endpoint (#3179 / #3794; ported from `vodka-main` / `larp-main`,
+/// GPL-3.0-or-later).
+#[cfg(windows)]
+fn install_spatial_audio_fallback(hash: &str, base: usize) {
+    let Some(spec) = victory_game::hooks::hooks(hash).and_then(|h| h.spatial_audio_init.as_ref())
+    else {
+        tracing::debug!("hook: none for this build (spatial audio fallback)");
+        return;
+    };
+    // SAFETY: exact build hash verified for Series X 1.0.2.1, mapped at `base`,
+    // and no title thread runs yet.
+    match unsafe { victory_hle::spatial_fallback::install_default(base) } {
+        Ok(()) => tracing::info!(
+            "hook: spatial audio initializer at title+{:#x} hooked for COM diagnostics and endpoint fallback",
+            spec.init.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: spatial audio initializer at title+{:#x} not hooked: {e}",
+            spec.init.rva
+        ),
+    }
 }
 
 /// Wires DualSense loader callbacks into `victory-hle` and installs the opt-in
@@ -1405,8 +1659,33 @@ mod runtime_hook_switch_tests {
     use crate::Console;
 
     use super::{
-        aim_vignette_disabled, keep_awake_enabled, series_s_taau_fallback_needed, turn_limit_kept,
+        aim_vignette_disabled, guard_ultrawide_fov, keep_awake_enabled,
+        series_s_taau_fallback_needed, should_report_audio_change, turn_limit_kept,
     };
+
+    #[test]
+    fn ultrawide_fov_is_cleared_when_hle_fov_is_chosen() {
+        let mut opts = victory_ultrawide::Options {
+            fov: Some(1.2),
+            ..Default::default()
+        };
+        assert_eq!(guard_ultrawide_fov(&mut opts, false), None);
+        assert_eq!(opts.fov, Some(1.2));
+
+        assert_eq!(guard_ultrawide_fov(&mut opts, true), Some(1.2));
+        assert_eq!(opts.fov, None);
+    }
+
+    #[test]
+    fn audio_no_output_reports_only_transitions_while_not_ending() {
+        let last = std::sync::atomic::AtomicBool::new(false);
+        assert!(!should_report_audio_change(&last, false, false));
+        assert!(should_report_audio_change(&last, true, false));
+        assert!(!should_report_audio_change(&last, true, false));
+        // Transitions during title shutdown stay quiet.
+        assert!(!should_report_audio_change(&last, false, true));
+        assert!(should_report_audio_change(&last, true, false));
+    }
 
     #[test]
     fn keep_awake_is_on_by_default_and_opts_out_with_zero() {

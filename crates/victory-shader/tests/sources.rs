@@ -65,12 +65,14 @@ const SCOPED: &[&str] = &[
     "emit/lower/memory.rs",
     "emit/lower/minmax.rs",
     "emit/lower/pair.rs",
+    "emit/lower/perm.rs",
     "emit/lower/round16.rs",
     "emit/meshcounts.rs",
     "emit/meshexact.rs",
     "emit/own_bits.rs",
     "emit/postfx.rs",
     "emit/rayquery.rs",
+    "emit/reflection_fullres.rs",
     "emit/sites/plan.rs",
     "emit/water_tile_append.rs",
 ];
@@ -219,6 +221,12 @@ fn core_reaches_scoped_only_at_known_sites() {
         "self.mesh_counts_at(",
         "self.mesh_check_primitive(",
         "self.mesh_exact_guard(",
+        "mod perm;",
+        "self.perm_constant(",
+        "self.perm_dynamic(",
+        "self.indexed_read(",
+        "mod reflection_fullres;",
+        "reflection_fullres::",
         "mod postfx;",
         "postfx::",
     ];
@@ -253,6 +261,7 @@ fn core_reaches_scoped_only_at_known_sites() {
     let expected_refs: Vec<(String, String)> = vec![
         ("emit/by_hash.rs", "pub fn postfx_key(rules: [u8; 32], strips: super::postfx::Strips) -> [u8; 32] {"),
         ("emit/by_hash.rs", "super::meshexact::mesh_exact(),"),
+        ("emit/by_hash.rs", "if super::reflection_fullres::matches_code(len, fnv) || lds.is_some() {"),
         ("emit/by_hash.rs", "mode: super::meshexact::MeshExact,"),
         ("emit/by_hash.rs", "f.u64(u64::from(mode == super::meshexact::MeshExact::Live));"),
         ("emit/by_hash.rs", "use super::super::meshexact::MeshExact;"),
@@ -267,6 +276,7 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "mod minmax;"),
         ("emit/lower.rs", "mod cube_array;"),
         ("emit/lower.rs", "use cube_array::cube_arrays;"),
+        ("emit/lower.rs", "mod perm;"),
         ("emit/lower.rs", "ray_queries: HashMap<u32, rayquery::OpenQuery>,"),
         ("emit/lower.rs", "mesh_mode: super::meshexact::MeshExact,"),
         ("emit/lower.rs", "mesh_plan: Option<super::meshexact::Plan>,"),
@@ -291,6 +301,7 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "if self.mesh_exact_live() {"),
         ("emit/lower.rs", "None if op == \"sub_u32\" => self.lds_sub(p, v0),"),
         ("emit/lower.rs", "return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));"),
+        ("emit/lower.rs", "self.indexed_read(c, m0, regs)"),
         ("emit/lower.rs", "\"v_max_f32\" => self.max_min(true, a, bb),"),
         ("emit/lower.rs", "_ => self.max_min(false, a, bb),"),
         ("emit/lower.rs", "let t = self.max_min(true, a, bb);"),
@@ -307,6 +318,8 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "_ => self.med3(a, b, acc),"),
         ("emit/lower.rs", "\"min_f16\" => self.max_min(false, xs[0], xs[1]),"),
         ("emit/lower.rs", "\"max_f16\" => self.max_min(true, xs[0], xs[1]),"),
+        ("emit/lower.rs", "Ok(x) => self.perm_constant(a, b, x),"),
+        ("emit/lower.rs", "Err(sv) => self.perm_dynamic(a, b, sv),"),
         ("emit/lower.rs", ".partial_typed_buffer_store(site, src, u, h, element, &vals, count, guard);"),
         ("emit/lower.rs", "let mesh_guard = self.mesh_exact_guard(mesh_guard, flat, primitive);"),
         ("emit/lower.rs", "let guard = self.mesh_exact_guard(guard, flat, true);"),
@@ -321,11 +334,14 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/mod.rs", "lower::pair::PROGRAM_KEY.set(program_key(container));"),
         ("emit/mod.rs", "lower::pair::keep_out(container);"),
         ("emit/mod.rs", "lower::intersect::note_program(container);"),
+        ("emit/mod.rs", "mod reflection_fullres;"),
         ("emit/mod.rs", "mod water_tile_append;"),
         ("emit/mod.rs", "if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {"),
         ("emit/mod.rs", "water_tile_append::rewrite(&mut native)?;"),
         ("emit/mod.rs", "} else if c.digest != water_tile_append::CONTAINER_ID {"),
         ("emit/mod.rs", "postfx::apply(&mut native);"),
+        ("emit/mod.rs", "reflection_fullres::rewrite(&mut native);"),
+        ("emit/mod.rs", "if by_hash::nvidia_pair_first(c) && !wide_off && lower::pair::pair_allowed() {"),
         ("emit/mod.rs", "if several && !wide_on && !wide_off && lower::pair::pair_allowed() {"),
         ("emit/mod.rs", "if groups && lower::pair::pair_allowed() && cs.threads.iter().product::<u32>() % 64 == 0"),
         ("emit/sites.rs", "mod plan;"),
@@ -357,6 +373,8 @@ fn core_reaches_scoped_only_at_known_sites() {
         "SCOPED_SITES_PLAN",
         "SCOPED_MESHEXACT",
         "SCOPED_MESHCOUNTS",
+        "SCOPED_PERM",
+        "SCOPED_REFLECTION_FULLRES",
         "SCOPED_POSTFX",
     ] {
         assert!(
@@ -364,7 +382,7 @@ fn core_reaches_scoped_only_at_known_sites() {
             "{name} is not fed in `rules_for`: its programs would keep stale translations"
         );
     }
-    assert_eq!(victory_shader::scoped_sources().len(), 14);
+    assert_eq!(victory_shader::scoped_sources().len(), 16);
 }
 
 /// Only a module its parent declares for tests (or a submodule of one) is

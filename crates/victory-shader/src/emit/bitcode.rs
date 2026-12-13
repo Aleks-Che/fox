@@ -305,6 +305,12 @@ pub(crate) struct Module {
     redirect: HashMap<usize, usize>,
     /// Pixel blocks guaranteed to execute in whole 2x2 quads (for `fold_quad_derivatives`).
     whole_quad: HashSet<usize>,
+    /// Output signature IDs (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`)
+    /// whose backward dataflow cone stays strictly IEEE-exact (no `FMad` contraction).
+    strict_outputs: Vec<u32>,
+    /// Allows contracting single-use same-block non-strict `fmul + fadd` (and `fmul - k`)
+    /// into `dx.op.tertiary.f32(FMad)` during optimisation (enabled on NVIDIA in `Shader::finish`).
+    allow_fmad_contract: bool,
 }
 
 impl Module {
@@ -439,6 +445,162 @@ impl Module {
             },
             _ => None,
         }
+    }
+
+    /// The value of an `f32` constant; `None` for anything else.
+    pub(crate) fn f32_value(&self, v: V) -> Option<f32> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Float(bits) => Some(f32::from_bits(bits)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Marks output signature IDs whose backward dataflow cone must stay
+    /// strictly IEEE-exact (no `FMad` contraction).
+    pub fn set_strict_outputs(&mut self, ids: Vec<u32>) {
+        self.strict_outputs = ids;
+    }
+
+    /// Enables safe non-strict `fmul + fadd -> FMad` contraction in
+    /// [`Module::optimise`] (always skipping [`Self::strict_fp_insts`]).
+    pub fn set_allow_fmad_contract(&mut self, on: bool) {
+        self.allow_fmad_contract = on;
+    }
+
+    /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct
+    /// non-finite-producing op (`fdiv`, `log2`, `rsqrt`, `exp2`, or a non-finite
+    /// constant), traced up to `depth` hops through selects, phis, bitcasts,
+    /// negations, and `fabs`. Ported from `vodka-main` (GPL-3.0-or-later).
+    pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
+        match v {
+            V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
+            V::Inst(idx) => {
+                let inst = &self.insts[idx as usize];
+                match &inst.op {
+                    Op::Bin(Bin::SDiv, _, _) => {
+                        matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if name == "dx.op.unary.f32" {
+                            match args.first().and_then(|&op| self.int_value(op)) {
+                                // 21 = Exp, 23 = Log, 25 = Rsqrt
+                                Some(21 | 23 | 25) => true,
+                                // 6 = FAbs
+                                Some(6) if depth > 0 => {
+                                    args.get(1).is_some_and(|&a| self.may_be_non_finite(a, depth - 1))
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                    Op::Bin(Bin::Sub, a, b)
+                        if depth > 0
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && self.f32_value(*a) == Some(0.0) =>
+                    {
+                        self.may_be_non_finite(*b, depth - 1)
+                    }
+                    Op::Select(_, t, f) if depth > 0 => {
+                        self.may_be_non_finite(*t, depth - 1)
+                            || self.may_be_non_finite(*f, depth - 1)
+                    }
+                    Op::Phi(arms) if depth > 0 => {
+                        arms.iter().any(|&(a, _)| self.may_be_non_finite(a, depth - 1))
+                    }
+                    Op::Cast(Cast::Bitcast, x) if depth > 0 => {
+                        self.may_be_non_finite(*x, depth - 1)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Instructions whose f32 binary ops must stay strictly IEEE-exact (no
+    /// `FMad` contraction): backward cone of `self.strict_outputs`,
+    /// `dx.op.isSpecialFloat.*`, `fcmp ord`/`uno`, float `fdiv`, and float ops
+    /// consuming potentially non-finite operands. Ported from `vodka-main`
+    /// (GPL-3.0-or-later).
+    pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
+        let mut strict = vec![false; self.insts.len()];
+        let mut work: Vec<u32> = Vec::new();
+        let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {
+            if let V::Inst(idx) = v
+                && !strict[idx as usize]
+            {
+                strict[idx as usize] = true;
+                work.push(idx);
+            }
+        };
+        let mut has_stores = false;
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let inst = &self.insts[i as usize];
+                match &inst.op {
+                    Op::Store(..) => has_stores = true,
+                    Op::Bin(Bin::SDiv, _, _)
+                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
+                    {
+                        strict[i as usize] = true;
+                    }
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
+                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                            && (self.may_be_non_finite(*a, 2)
+                                || self.may_be_non_finite(*b, 2)) =>
+                    {
+                        strict[i as usize] = true;
+                    }
+                    Op::Cmp(p, a, b) if matches!(*p, pred::ORD | pred::UNO) => {
+                        mark(*a, &mut strict, &mut work);
+                        mark(*b, &mut strict, &mut work);
+                    }
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        if !self.strict_outputs.is_empty()
+                            && (name.starts_with("dx.op.storeOutput.")
+                                || name.starts_with("dx.op.storeVertexOutput."))
+                            && let Some(&sig_v) = args.get(1)
+                            && let Some(sig_id) = self.int_value(sig_v)
+                            && u32::try_from(sig_id)
+                                .ok()
+                                .is_some_and(|id| self.strict_outputs.contains(&id))
+                            && let Some(&val) = args.get(4)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        } else if name.starts_with("dx.op.isSpecialFloat.")
+                            && let Some(&val) = args.get(1)
+                        {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut seeded_lds = false;
+        while let Some(i) = work.pop() {
+            if matches!(self.insts[i as usize].op, Op::Load(..)) && has_stores && !seeded_lds {
+                seeded_lds = true;
+                for blk in &self.blocks {
+                    for &s in &blk.body {
+                        if let Op::Store(_, val) = self.insts[s as usize].op {
+                            mark(val, &mut strict, &mut work);
+                        }
+                    }
+                }
+            }
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                mark(v, &mut strict, &mut work);
+            });
+        }
+        strict
     }
 
     #[cfg(test)]
@@ -823,6 +985,11 @@ impl Module {
         let V::Inst(i) = phi else { panic!() };
         self.insts[i as usize].op = Op::Phi(incoming);
     }
+    pub fn term(&self, block: usize) -> Option<Term> {
+        let block = self.follow(block);
+        self.blocks[block].term
+    }
+
     pub fn terminate(&mut self, block: usize, t: Term) {
         let block = self.follow(block);
         self.blocks[block].term = Some(t);

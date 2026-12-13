@@ -3359,18 +3359,27 @@ impl HostHeap {
             if !stale_release(seen, now, super::record_alive(now)) {
                 continue;
             }
-            let held = self.kept[index]
+            let (held, is_buffer) = self.kept[index]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
-                .map(resource_bytes_approx);
-            self.make_null(index as u32);
+                .map_or((0, false), |res| {
+                    // SAFETY: live D3D12 resource inspected under `kept` lock (#910).
+                    let is_buf =
+                        unsafe { res.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+                    (resource_bytes_approx(res), is_buf)
+                });
+            if is_buffer && !self.sampler {
+                self.make_null_buffer(index as u32);
+            } else {
+                self.make_null(index as u32);
+            }
             self.made.set(index as u32, 0);
             if let Some(q) = self.quick.get(index) {
                 q.store(0, std::sync::atomic::Ordering::Release);
             }
             nulled += 1;
-            bytes += held.unwrap_or(0);
+            bytes += held;
         }
         (nulled, bytes)
     }
@@ -5237,6 +5246,27 @@ impl HostHeap {
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
         if let Some(old) = self.make_null_inner(index) {
+            crate::host::retire_resource(old);
+        }
+    }
+
+    /// Makes view slot `index` a null buffer SRV (`copy_null_buffer_view`) and
+    /// retires its kept resource (#910: avoids writing a null 2D texture SRV
+    /// over a stale buffer slot).
+    fn make_null_buffer(&self, index: u32) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(written) = self.written.get(index as usize) {
+            written.store(
+                crate::host::coarse_ms() as u32,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        copy_null_buffer_view(self.cpu(index));
+        self.note_null_kind(index, NULL_KIND_BUF_SRV);
+        self.write_stride(index, 0);
+        self.write_address(index, 0);
+        self.clear_twin(index);
+        if let Some(old) = self.replace_kept(index, None) {
             crate::host::retire_resource(old);
         }
     }
@@ -10836,6 +10866,7 @@ mod bake_flip_tests {
             return; // no host GPU
         };
         let h = &heap;
+        h.note_null_kind(0, NULL_KIND_CBV);
         std::thread::scope(|scope| {
             for t in 0..8u8 {
                 scope.spawn(move || {

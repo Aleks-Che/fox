@@ -421,10 +421,9 @@ fn load(dir: &Path) -> Result<Ffx, String> {
     })
 }
 
-/// A provider of `effect` for `device` whose name begins with `prefix` (`4.`): its id. A null device
-/// asks for the SDK's own providers; a device, also for its driver's.
+/// All providers of `effect` offered for `device`: `(id, name)`.
 #[allow(dead_code)] // Phase 2 wires swap_chain / before_present
-fn find_provider(ffx: &Ffx, effect: u64, device: *mut c_void, prefix: &[u8]) -> Option<u64> {
+fn list_providers(ffx: &Ffx, effect: u64, device: *mut c_void) -> Vec<(u64, String)> {
     let mut count = 0u64;
     let mut asked = Versions {
         header: Header::new(GET_VERSIONS),
@@ -436,7 +435,7 @@ fn find_provider(ffx: &Ffx, effect: u64, device: *mut c_void, prefix: &[u8]) -> 
     };
     // SAFETY: a version query (no context); the description lives through both calls.
     if unsafe { (ffx.query)(std::ptr::null_mut(), (&raw mut asked).cast()) } != OK || !(1..=64).contains(&count) {
-        return None;
+        return Vec::new();
     }
     let mut ids = vec![0u64; count as usize];
     let mut names = vec![std::ptr::null::<std::ffi::c_char>(); count as usize];
@@ -444,25 +443,178 @@ fn find_provider(ffx: &Ffx, effect: u64, device: *mut c_void, prefix: &[u8]) -> 
     asked.names = names.as_mut_ptr();
     // SAFETY: as above, with room for `count` entries.
     if unsafe { (ffx.query)(std::ptr::null_mut(), (&raw mut asked).cast()) } != OK {
-        return None;
+        return Vec::new();
     }
-    ids.into_iter().zip(names).take(count as usize).find_map(|(id, name)| {
-        // SAFETY: static NUL-terminated names of the SDK's.
-        (id != 0 && !name.is_null() && unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes().starts_with(prefix)).then_some(id)
-    })
+    ids.into_iter()
+        .zip(names)
+        .take(count as usize)
+        .filter_map(|(id, name)| {
+            if id == 0 || name.is_null() {
+                return None;
+            }
+            // SAFETY: static NUL-terminated names owned by the SDK DLL.
+            let name = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+            Some((id, name))
+        })
+        .collect()
+}
+
+/// A provider of `effect` for `device` whose name begins with `prefix` (`4.`): its id. A null device
+/// asks for the SDK's own providers; a device, also for its driver's.
+#[allow(dead_code)] // Phase 2 wires swap_chain / before_present
+fn find_provider(ffx: &Ffx, effect: u64, device: *mut c_void, prefix: &[u8]) -> Option<u64> {
+    list_providers(ffx, effect, device)
+        .into_iter()
+        .find_map(|(id, name)| name.as_bytes().starts_with(prefix).then_some(id))
+}
+
+fn parse_version_tuple(name: &str) -> Vec<u32> {
+    name.trim()
+        .split('.')
+        .map(|part| {
+            part.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u32>()
+                .unwrap_or(0)
+        })
+        .collect()
+}
+
+fn version_matches(requested: &str, offered: &str) -> bool {
+    let req = requested.trim();
+    let off = offered.trim();
+    if req.is_empty() {
+        return false;
+    }
+    off.eq_ignore_ascii_case(req)
+        || (off.len() > req.len()
+            && off.get(..req.len()).is_some_and(|p| p.eq_ignore_ascii_case(req))
+            && off.as_bytes().get(req.len()) == Some(&b'.'))
+}
+
+/// Resolves `VICTORY_FSR_FG_VERSION` against AMD's offered frame-generation providers.
+fn resolve_fg_version_override(
+    requested: Option<&str>,
+    offered: &[(u64, String)],
+) -> Option<(u64, String)> {
+    let req = requested.map(str::trim).filter(|s| !s.is_empty())?;
+    let best = offered
+        .iter()
+        .filter(|(_, name)| version_matches(req, name))
+        .max_by(|(_, a), (_, b)| parse_version_tuple(a).cmp(&parse_version_tuple(b)))
+        .cloned();
+    if let Some((id, name)) = best {
+        tracing::info!(
+            requested = req,
+            selected = %name,
+            id,
+            "FSR frame generation: VICTORY_FSR_FG_VERSION selected provider"
+        );
+        Some((id, name))
+    } else {
+        let list = offered
+            .iter()
+            .map(|(_, n)| n.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        tracing::warn!(
+            requested = req,
+            offered = %list,
+            "FSR frame generation: VICTORY_FSR_FG_VERSION matched no offered provider; using runtime default"
+        );
+        None
+    }
+}
+
+/// Returns older offered AMD FG providers in descending version order, skipping
+/// the highest (default) provider already tried by an unpinned create call.
+fn fallback_fg_providers(offered: &[(u64, String)]) -> Vec<(u64, String)> {
+    if offered.len() <= 1 {
+        return Vec::new();
+    }
+    let mut sorted = offered.to_vec();
+    sorted.sort_by(|(_, a), (_, b)| parse_version_tuple(b).cmp(&parse_version_tuple(a)));
+    sorted.into_iter().skip(1).collect()
+}
+
+/// Attempts context creation with either a pinned `VICTORY_FSR_FG_VERSION` provider
+/// (retrying once unpinned on failure) or the runtime default (automatically
+/// falling back to older offered AMD FG providers in descending order on failure).
+fn create_fg_context_with_fallback<T, F>(
+    pinned: Option<&(u64, String)>,
+    offered: &[(u64, String)],
+    mut try_create: F,
+) -> Result<T, String>
+where
+    F: FnMut(Option<u64>) -> Result<T, String>,
+{
+    if let Some((id, name)) = pinned {
+        match try_create(Some(*id)) {
+            Ok(ctx) => return Ok(ctx),
+            Err(err) => {
+                tracing::warn!(
+                    provider = %name,
+                    id,
+                    %err,
+                    "FSR frame generation: pinned VICTORY_FSR_FG_VERSION provider failed; retrying unpinned"
+                );
+                return try_create(None);
+            }
+        }
+    }
+    match try_create(None) {
+        Ok(ctx) => Ok(ctx),
+        Err(first_err) => {
+            let fallbacks = fallback_fg_providers(offered);
+            if fallbacks.is_empty() {
+                return Err(first_err);
+            }
+            tracing::warn!(
+                err = %first_err,
+                "FSR frame generation: default provider failed context creation; trying older offered providers"
+            );
+            let mut last_err = first_err;
+            for (id, name) in fallbacks {
+                match try_create(Some(id)) {
+                    Ok(ctx) => {
+                        tracing::info!(
+                            provider = %name,
+                            id,
+                            "FSR frame generation: fallback provider succeeded"
+                        );
+                        return Ok(ctx);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            provider = %name,
+                            id,
+                            %err,
+                            "FSR frame generation: fallback provider failed"
+                        );
+                        last_err = err;
+                    }
+                }
+            }
+            Err(last_err)
+        }
+    }
 }
 
 /// FSR 4 frame generation for `device` where AMD's driver offers it: the ids of its ML generator and
 /// its swap chain (both are needed); `None` for FSR 3 frame generation, as on any card whose driver
 /// lacks them (RX 6000/7000 without a current driver, every other maker's). Asked once.
-/// `VICTORY_FSR_FRAMEGEN_VERSION=3`: FSR 3 always. After VIctory-Belobug-AMD 17460c98 (eikkapine):
-/// refused here, not found out when the swap chain is made, after which frame generation waited
-/// for good.
+/// `VICTORY_FSR_FRAMEGEN_VERSION=3` (or `VICTORY_FSR_FG_VERSION=3*`): FSR 3 always.
 #[allow(dead_code)] // Phase 2 wires swap_chain / before_present
 fn ml(ffx: &Ffx, device: *mut c_void) -> Option<(u64, u64)> {
     static ML: OnceLock<Option<(u64, u64)>> = OnceLock::new();
     *ML.get_or_init(|| {
-        if std::env::var("VICTORY_FSR_FRAMEGEN_VERSION").is_ok_and(|v| v.trim() == "3") || device.is_null() {
+        let force_3 = std::env::var("VICTORY_FSR_FRAMEGEN_VERSION").is_ok_and(|v| v.trim() == "3")
+            || std::env::var("VICTORY_FSR_FG_VERSION").is_ok_and(|v| {
+                let t = v.trim();
+                t == "3" || t.starts_with("3.")
+            });
+        if force_3 || device.is_null() {
             return None;
         }
         let generator = find_provider(ffx, CREATE_FRAMEGENERATION, device, b"4.");
@@ -898,26 +1050,48 @@ fn create_context(
     };
     version.header.next = first_after_version;
     create.header.next = (&raw mut version).cast();
-    let mut generator = OverrideVersion { header: Header::new(OVERRIDE_VERSION), id: 0 };
-    if let Some((g, _)) = ml(ffx, device.as_raw()) {
-        generator.id = g;
-        generator.header.next = (&raw mut version).cast();
-        create.header.next = (&raw mut generator).cast();
+    let offered = list_providers(ffx, CREATE_FRAMEGENERATION, device.as_raw());
+    let requested = std::env::var("VICTORY_FSR_FG_VERSION").ok();
+    let pinned = resolve_fg_version_override(requested.as_deref(), &offered);
+    let ml_default = pinned
+        .is_none()
+        .then(|| ml(ffx, device.as_raw()).map(|(g, _)| g))
+        .flatten();
+    let result = create_fg_context_with_fallback(pinned.as_ref(), &offered, |override_id| {
+        let effective_id = override_id.or(ml_default);
+        let mut generator = effective_id.map(|id| OverrideVersion {
+            header: Header::new(OVERRIDE_VERSION),
+            id,
+        });
+        if let Some(g) = generator.as_mut() {
+            g.header.next = (&raw mut version).cast();
+            create.header.next = (&raw mut *g).cast();
+        } else {
+            create.header.next = (&raw mut version).cast();
+        }
+        let mut context: Box<Context> = Box::new(std::ptr::null_mut());
+        // SAFETY: filled descriptions that live through the call.
+        let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
+        create.header.next = (&raw mut version).cast();
+        if code != OK || context.is_null() {
+            Err(format!("the context could not be made (FidelityFX {code})"))
+        } else {
+            Ok(context)
+        }
+    });
+    match result {
+        Ok(context) => Some(context),
+        Err(why) => {
+            tracing::warn!(
+                %why,
+                display = ?size,
+                max_render = ?render,
+                format = format.0,
+                "FSR 3 frame generation: its context was not made; presents stay plain"
+            );
+            None
+        }
     }
-    let mut context: Box<Context> = Box::new(std::ptr::null_mut());
-    // SAFETY: filled descriptions that live through the call.
-    let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
-    if code != OK || context.is_null() {
-        tracing::warn!(
-            code,
-            display = ?size,
-            max_render = ?render,
-            format = format.0,
-            "FSR 3 frame generation: its context was not made; presents stay plain"
-        );
-        return None;
-    }
-    Some(context)
 }
 
 /// Whether `format` carries high dynamic range content (scRGB half-float, or
@@ -1097,5 +1271,46 @@ mod tests {
         assert!(is_hdr_back_buffer(DXGI_FORMAT_R10G10B10A2_UNORM, true));
         assert!(!is_hdr_back_buffer(DXGI_FORMAT_R10G10B10A2_UNORM, false));
         assert!(!is_hdr_back_buffer(DXGI_FORMAT_R8G8B8A8_UNORM, true));
+    }
+
+    #[test]
+    fn fg_version_override_and_descending_fallback() {
+        let offered = vec![
+            (10, "3.1.4".to_owned()),
+            (30, "4.0.1".to_owned()),
+            (20, "3.1.5".to_owned()),
+        ];
+        assert_eq!(
+            resolve_fg_version_override(Some("3.1"), &offered),
+            Some((20, "3.1.5".to_owned()))
+        );
+        assert_eq!(
+            resolve_fg_version_override(Some("3.1.4"), &offered),
+            Some((10, "3.1.4".to_owned()))
+        );
+        assert_eq!(resolve_fg_version_override(Some("2.0"), &offered), None);
+        assert_eq!(
+            fallback_fg_providers(&offered),
+            vec![(20, "3.1.5".to_owned()), (10, "3.1.4".to_owned())]
+        );
+
+        // Unpinned failure tries descending older providers.
+        let mut tried = Vec::new();
+        let res = create_fg_context_with_fallback(None, &offered, |id| {
+            tried.push(id);
+            if id == Some(10) { Ok(10u64) } else { Err("fail".into()) }
+        });
+        assert_eq!(res, Ok(10));
+        assert_eq!(tried, vec![None, Some(20), Some(10)]);
+
+        // Pinned failure retries unpinned once.
+        let mut tried = Vec::new();
+        let pinned = (20, "3.1.5".to_owned());
+        let res = create_fg_context_with_fallback(Some(&pinned), &offered, |id| {
+            tried.push(id);
+            if id.is_none() { Ok(99u64) } else { Err("pinned fail".into()) }
+        });
+        assert_eq!(res, Ok(99));
+        assert_eq!(tried, vec![Some(20), None]);
     }
 }

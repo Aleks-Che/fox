@@ -466,15 +466,7 @@ thread_local! {
 /// with it too. The override is per thread and per call: the global
 /// `shader_opt()` the shader cache keys its build by is never changed.
 pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
-    struct Reset(Option<u32>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            SHADER_OPT_HERE.with(|c| c.set(self.0));
-        }
-    }
-    let prev = SHADER_OPT_HERE.with(|c| c.replace(Some(passes)));
-    let _guard = Reset(prev);
-    f()
+    crate::scope::with_cell(&SHADER_OPT_HERE, Some(passes), f)
 }
 
 static HOST_NVIDIA_BLACKWELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -793,6 +785,7 @@ fn translate_with_retry(container: &[u8]) -> Result<HostShader, ShaderError> {
 
 mod mesh_link;
 pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
+mod reflection_fullres;
 mod water_tile_append;
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -818,6 +811,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     } else if c.digest != water_tile_append::CONTAINER_ID {
         postfx::apply(&mut native);
     }
+    reflection_fullres::rewrite(&mut native);
     let p = crate::spill::build(&native)?;
     // C2 HWRT: host inline ray queries in place of listed console structure
     // walks (`VICTORY_HW_RT=1`, `emit::sites`); falls back to the software
@@ -868,22 +862,29 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
-    let first = emit_with_loop_retry(c, native, p, st, io, res);
-    if matches!(&first, Err(ShaderError::Unsupported { what, .. }) if *what == NO_WAVE32_LOWERING)
-        && native.stage == HwStage::Cs
-        && native.wave64
-        && lower::host_max_wave() == 32
-        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
-        && known_write_only_kernel(c.digest)
-        && std::env::var_os("VICTORY_LDS_WRITE_ONLY_OK").is_none()
-        && let Ok(shader) = lds::with_known_write_only_retry(|| emit_with_loop_retry(c, native, p, st, io, res))
-    {
-        if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
-            eprintln!("WAVE64-RETRY known write-only LDS kernel: wave Some(32)");
-        }
-        return Ok(shader);
-    }
-    first
+    by_hash::with_rounded_points(by_hash::rounded_point_samples(c), || {
+        ir::with_gone(by_hash::stripped_gone(c), || {
+            ir::with_loops_open(by_hash::loops_open(c), || {
+                let first = emit_with_loop_retry(c, native, p, st, io, res);
+                if matches!(&first, Err(ShaderError::Unsupported { what, .. }) if *what == NO_WAVE32_LOWERING)
+                    && native.stage == HwStage::Cs
+                    && native.wave64
+                    && lower::host_max_wave() == 32
+                    && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+                    && known_write_only_kernel(c.digest)
+                    && std::env::var_os("VICTORY_LDS_WRITE_ONLY_OK").is_none()
+                    && let Ok(shader) =
+                        lds::with_known_write_only_retry(|| emit_with_loop_retry(c, native, p, st, io, res))
+                {
+                    if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                        eprintln!("WAVE64-RETRY known write-only LDS kernel: wave Some(32)");
+                    }
+                    return Ok(shader);
+                }
+                first
+            })
+        })
+    })
 }
 
 const NO_WAVE32_LOWERING: &str = "no wave32 lowering for this wave64 program";
@@ -908,9 +909,9 @@ fn emit_with_loop_retry(
     if !matches!(first, Err(ShaderError::Unsupported { .. })) || !loops_wave(native) {
         return first;
     }
-    LOOPS_OFF.with(|off| off.set(true));
-    let again = emit_once(c, native, p, st, io, res);
-    LOOPS_OFF.with(|off| off.set(false));
+    let again = crate::scope::with_cell(&LOOPS_OFF, true, || {
+        emit_once(c, native, p, st, io, res)
+    });
     match again {
         Ok(shader) => {
             if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
@@ -1025,10 +1026,7 @@ thread_local! {
 /// Runs `f` (a translation) with the wave-wide form on, as `VICTORY_WAVE_WIDE=1` has it for
 /// every program.
 fn with_wide_fallback<T>(f: impl FnOnce() -> T) -> T {
-    let before = WIDE_FALLBACK.replace(true);
-    let out = f();
-    WIDE_FALLBACK.set(before);
-    out
+    crate::scope::with_cell(&WIDE_FALLBACK, true, f)
 }
 
 /// `VICTORY_WAVE_WIDE_FALLBACK=0`: a wave64 compute program no other form lowers on a 32-lane
@@ -1191,6 +1189,7 @@ fn emit_strict(
             && c.digest == [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
             && threads == 64;
         let wide_on = WIDE_FALLBACK.get() || wide_option.as_ref().map_or(scene_kernel || water_portals, |v| v == "1");
+        let wide_off = wide_option.as_ref().is_some_and(|v| v == "0");
         // CS_DefragHeap_ComputeRelocations: a group of two console waves. Its
         // divergent LDS is read and written in one region, so it only lowers
         // once that region is taken by both halves of a wave. The other wave
@@ -1285,6 +1284,33 @@ fn emit_strict(
                         }
                     }
                 }
+                // `CS_ShadowRenderTiledCascadesAlphaCB` (`922e1d0ee1e19a85`): chooses a
+                // filter for the whole console wave; on NVIDIA wave32 try exact wave-pair
+                // lowering before approximate local-waves fallback so both 32-lane halves
+                // stay aligned (`by_hash::NVIDIA_PAIR_FIRST`).
+                if by_hash::nvidia_pair_first(c) && !wide_off && lower::pair::pair_allowed() {
+                    let bases = [
+                        deep.as_ref().map(|f| &f.0),
+                        forms[1].1.as_ref().map(|f| &f.0),
+                        forms[0].1.as_ref().map(|f| &f.0),
+                        Some(p),
+                    ];
+                    if let Some(base) = bases.into_iter().flatten().next() {
+                        let again = widen(c, native, base, why, WidenMode::All, true);
+                        report("nvidia pair-first wave-wide branches", &again);
+                        if done(&again) {
+                            return again.map(|(shader, _)| shader);
+                        }
+                    }
+                }
+                if by_hash::nvidia_pair_first(c)
+                    && crate::fold::enabled()
+                    && fold_named(c)
+                    && !crate::fold::fits_host_regs(native.vgprs)
+                    && let Ok(shader) = try_fold()
+                {
+                    return Ok(shader);
+                }
                 if strict {
                     break;
                 }
@@ -1339,7 +1365,6 @@ fn emit_strict(
         // and so does `VICTORY_WAVE_WIDE=0`, which turns the wave-wide forms off.
         let several = matches!(native.io, crate::native::StageIo::Cs(cs)
             if cs.threads.iter().product::<u32>() > 64 && cs.threads.iter().product::<u32>() % 64 == 0);
-        let wide_off = wide_option.as_ref().is_some_and(|v| v == "0");
         if several && !wide_on && !wide_off && lower::pair::pair_allowed() {
             let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
             let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
@@ -1739,6 +1764,35 @@ fn folded(c: &Container, native: &NativeProgram, why: bool) -> Result<HostShader
     lower::with_folded(|| emit(c, &f, &p, &st, &io, &res))
 }
 
+/// What [`widen`] stops with for a group barrier in a widened branch's region in a thread group
+/// of several console waves (ported from `vodka-main`, GPL-3.0-or-later).
+const BARRIER_IN_WIDE: ShaderError = ShaderError::Unsupported {
+    offset: 0,
+    what: "a group barrier in a wave-wide branch in a thread group of several console waves",
+};
+
+/// Whether a group barrier (`s_barrier`) of `p` stands in the region of one of the branches
+/// `wide` names; where regions are unknown (an indirect exit), whether `p` has any `s_barrier`.
+fn barrier_in_wide(
+    p: &ir::Program,
+    st: &structure::Structured,
+    wide: &std::collections::HashSet<usize>,
+) -> bool {
+    let barrier = |blk: &ir::Block| blk.insts.iter().any(|i| i.name() == "s_barrier");
+    if wide.is_empty() || !p.blocks.iter().any(barrier) {
+        return false;
+    }
+    let Some(regions) = lower::branch_regions(st, true) else {
+        return true;
+    };
+    regions.iter().filter(|(b, _)| wide.contains(b)).any(|(_, region)| {
+        region
+            .iter()
+            .enumerate()
+            .any(|(blk, &inside)| inside && p.blocks.get(blk).is_some_and(barrier))
+    })
+}
+
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane
 /// branches around its cross-lane code taken wave-wide ([`structure::structure_wide`]): the
 /// lowering names the blocks where the two host waves must meet and could not
@@ -1791,9 +1845,18 @@ fn widen(
         }
         idx
     });
+    let several_waves = match native.io {
+        crate::native::StageIo::Cs(cs) => {
+            cs.threads.iter().product::<u32>() > if native.wave64 { 64 } else { 32 }
+        }
+        _ => false,
+    };
     let mut wide: std::collections::HashSet<usize> = std::collections::HashSet::new();
     loop {
         let st = structure::structure_wide(p, &wide)?;
+        if several_waves && barrier_in_wide(p, &st, &wide) {
+            return Err(BARRIER_IN_WIDE);
+        }
         let io = io::raise(p, native)?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
@@ -5540,6 +5603,142 @@ mod barycentric_tests {
             assert!(
                 err.to_string().contains("one input interpolated two ways"),
                 "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn barrier_in_wide_guards_multi_wave_groups_and_allows_single_wave_or_outside() {
+        use crate::native::{
+            ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+            UsedResource,
+        };
+
+        const S_BARRIER: u32 = 0xBF8A_0000;
+        const VCC_LO: u32 = 106;
+        const EXEC_LO: u32 = 126;
+
+        let s_mov_b32 = |sdst: u32, src0: u32| 0xBE80_0000 | sdst << 16 | 0x03 << 8 | src0;
+        let s_load_dwordx4 =
+            |dst: u32, base: u32| [0x3D << 26 | 0x02 << 18 | dst << 6 | (base >> 1), 125 << 25];
+        let scc_after_skip = |wave64: bool, barrier: bool| {
+            let (saveexec, and, or) = if wave64 { (0x24, 0x0F, 0x11) } else { (0x3C, 0x0E, 0x10) };
+            let mut body = vec![
+                0x7C00_0000 | 0xC2 << 17 | 128,
+                0xBE80_0000 | 20 << 16 | saveexec << 8 | VCC_LO,
+                0xBF80_0000 | 8 << 16 | (1 + u32::from(barrier)),
+                0x8000_0000 | and << 23 | 22 << 16 | EXEC_LO << 8 | VCC_LO,
+            ];
+            if barrier {
+                body.push(S_BARRIER);
+            }
+            body.extend([
+                0x8000_0000 | 0x0A << 23 | 23 << 16 | 128 << 8 | 129,
+                0x8000_0000 | or << 23 | EXEC_LO << 16 | 20 << 8 | EXEC_LO,
+                0x7E00_0000 | 0x001 << 9 | 23,
+            ]);
+            body
+        };
+        let build = |body: &[u32], threads: u32, wave64: bool| {
+            let mut words = vec![s_mov_b32(5, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(8, 4));
+            words.extend_from_slice(body);
+            words.extend([0x38 << 26 | 0x1C << 18, 0x80 << 24 | (8 >> 2) << 16]);
+            words.push(S_ENDPGM);
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64,
+                vgprs: 8,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 5 << 1,
+                    threads: [threads, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = crate::structure::structure(&p).expect("structure");
+            let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let io = crate::io::raise(&p, &native).expect("io::raise");
+            (native, p, st, io, res)
+        };
+        let empty = Container {
+            digest: [0; 16],
+            version: (0, 0),
+            parts: Vec::new(),
+            raw: &[],
+        };
+
+        // Single-wave group: barrier inside widened branch is safe (all threads are one wave).
+        for (threads, wave64) in [(32, false), (64, true)] {
+            for barrier in [false, true] {
+                let (native, p, st, io, res) = build(&scc_after_skip(wave64, barrier), threads, wave64);
+                let r = super::emit(&empty, &native, &p, &st, &io, &res);
+                assert!(
+                    r.is_ok(),
+                    "single-wave {threads} wave64={wave64} barrier={barrier}: {:?}",
+                    r.err()
+                );
+            }
+        }
+
+        // Multi-wave group without a barrier inside the region (or with a barrier after the join): allowed.
+        for (threads, wave64) in [(128, false), (128, true)] {
+            let (native, p, st, io, res) = build(&scc_after_skip(wave64, false), threads, wave64);
+            let r = super::emit(&empty, &native, &p, &st, &io, &res);
+            assert!(r.is_ok(), "multi-wave no-barrier {threads} wave64={wave64}: {:?}", r.err());
+
+            let mut after = scc_after_skip(wave64, false);
+            after.push(S_BARRIER);
+            let (native, p, st, io, res) = build(&after, threads, wave64);
+            let r = super::emit(&empty, &native, &p, &st, &io, &res);
+            assert!(r.is_ok(), "multi-wave barrier-after {threads} wave64={wave64}: {:?}", r.err());
+        }
+
+        // Multi-wave group WITH `s_barrier` inside the widened branch: `widen()` returns `BARRIER_IN_WIDE`
+        // and `emit()` refuses instead of emitting a deadlocking barrier.
+        for (threads, wave64) in [(64, false), (128, false), (128, true)] {
+            let (native, p, st, io, res) = build(&scc_after_skip(wave64, true), threads, wave64);
+            if !wave64 {
+                let w = super::widen(&empty, &native, &p, false, super::WidenMode::All, false);
+                assert_eq!(
+                    w.err(),
+                    Some(super::BARRIER_IN_WIDE),
+                    "widen must return BARRIER_IN_WIDE for {threads} wave64={wave64}"
+                );
+            }
+            let r = super::emit(&empty, &native, &p, &st, &io, &res);
+            assert!(
+                matches!(r, Err(ShaderError::Unsupported { .. })),
+                "multi-wave barrier-in-wide {threads} wave64={wave64} must be refused"
             );
         }
     }

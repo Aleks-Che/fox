@@ -67,19 +67,26 @@ pub fn toggle() {
 /// `mode` is the title's view mode, readable and writable, on the thread that
 /// selects the camera.
 pub unsafe fn selecting(mode: *mut u32) {
-    // SAFETY: the caller's view mode.
-    let now = unsafe { mode.read_unaligned() };
+    let at = mode as usize;
+    // SAFETY: the caller's view mode, guarded through `memcheck`.
+    let Some(now) = (unsafe { crate::memcheck::read::<u32>(at) }) else {
+        return;
+    };
     if on() {
         if now != FIRST_PERSON {
             if !HELD.swap(true, Ordering::Relaxed) {
                 SAVED.store(now, Ordering::Relaxed);
             }
             // SAFETY: as above.
-            unsafe { mode.write_unaligned(FIRST_PERSON) };
+            unsafe {
+                let _ = crate::memcheck::write::<u32>(at, FIRST_PERSON);
+            }
         }
     } else if HELD.swap(false, Ordering::Relaxed) {
         // SAFETY: as above.
-        unsafe { mode.write_unaligned(SAVED.load(Ordering::Relaxed)) };
+        unsafe {
+            let _ = crate::memcheck::write::<u32>(at, SAVED.load(Ordering::Relaxed));
+        }
     }
 }
 

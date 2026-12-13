@@ -424,12 +424,61 @@ struct Packed {
     header: u64,
 }
 
+/// Frames an orphaned numbered copy (`Arc::strong_count == 1`, sole owner is
+/// `memory.rs`) must remain unreferenced before its slot and directory entries
+/// are reclaimed (`VICTORY_MEMORY_ORPHANS=1`, #468).
+const ORPHAN_IDLE_FRAMES: u64 = 8;
+
+fn parse_orphans_on(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim(), "1" | "on" | "true"))
+}
+
+fn orphans_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_orphans_on(std::env::var("VICTORY_MEMORY_ORPHANS").ok().as_deref()))
+}
+
+/// Evaluates whether a non-arena copy entry is eligible for orphan reclamation
+/// at `frame`, updating its `idle_since` timestamp.
+fn orphan_ready(idle_since: &mut Option<u64>, sole_owner: bool, frame: u64) -> bool {
+    if !sole_owner {
+        *idle_since = None;
+        return false;
+    }
+    let since = *idle_since.get_or_insert(frame);
+    frame.saturating_sub(since) >= ORPHAN_IDLE_FRAMES
+}
+
+/// A numbered copy in `Memory::copies`.
+struct CopyEntry {
+    shadow: Arc<Shadow>,
+    /// Monotonic hand-out ID (unique over the run; lets `HeapRun` detect reused slots).
+    id: u64,
+    /// Arena copies are managed by `Memory::arenas`/`pages` and never orphan-evicted.
+    arena: bool,
+    /// First frame this copy was seen with `Arc::strong_count == 1`.
+    idle_since: Option<u64>,
+    /// Directory pages filled for this copy (cleared on orphan reclamation).
+    pages: Vec<u32>,
+}
+
+/// Per host view heap run of `COPIES + 1` dynamic UAV slots.
+struct HeapRun {
+    base: u32,
+    shown: Vec<u64>,
+    handed: u64,
+}
+
 struct Memory {
     /// The CPU's entries (number, offset), and the copy shaders read.
     directory: (*mut u32, Arc<Shadow>),
     faults: Faults,
-    /// Copy `n` is `copies[n - 1]`.
-    copies: Vec<Arc<Shadow>>,
+    /// Copy `n` is `copies[n - 1]`; `None`: slot freed for reuse (`free_copies`).
+    copies: Vec<Option<CopyEntry>>,
+    /// Freed indices in `copies` available for reuse (`VICTORY_MEMORY_ORPHANS=1`).
+    free_copies: Vec<usize>,
+    /// Monotonic hand-out counter bumped whenever a copy is assigned or reclaimed.
+    handed: u64,
     /// Places of title buffers' copies among `copies`.
     numbers: HashMap<usize, usize>,
     /// Arenas: place in `copies`, address.
@@ -452,9 +501,8 @@ struct Memory {
     open: HashSet<usize>,
     /// Pages taken from faults.
     faulted: usize,
-    /// Per host view heap (by address): the first slot of its run, and how
-    /// many copies have their view there.
-    heaps: HashMap<usize, (u32, u32)>,
+    /// Per host view heap (by address): its run of slots and per-slot hand-out IDs.
+    heaps: HashMap<usize, HeapRun>,
     /// The frame the faults were last read in.
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
@@ -486,6 +534,8 @@ struct Stats {
     packed: u64,
     packed_bytes: u64,
     gone: u64,
+    /// Orphaned copies reclaimed (`VICTORY_MEMORY_ORPHANS=1`).
+    orphans_reclaimed: u64,
     /// Pages that came for an address in constants, a written view, another
     /// view, a structure named in upload memory.
     came: [u64; 4],
@@ -542,6 +592,8 @@ impl Memory {
             directory: (entries_ptr, directory),
             faults,
             copies: Vec::new(),
+            free_copies: Vec::new(),
+            handed: 0,
             numbers: HashMap::new(),
             arenas: Vec::new(),
             pages: HashMap::new(),
@@ -622,26 +674,91 @@ impl Memory {
         ours
     }
 
-    /// Gives a copy a number, if one is left.
-    fn number(&mut self, shadow: Arc<Shadow>) -> Option<usize> {
+    /// Gives a copy a number, reusing a freed orphan slot when available.
+    fn number(&mut self, shadow: Arc<Shadow>, arena: bool) -> Option<usize> {
         let key = Arc::as_ptr(&shadow) as usize;
         if let Some(&n) = self.numbers.get(&key) {
             return Some(n);
-        }
-        if self.copies.len() >= COPIES as usize {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(COPIES, "title memory by address: no number left for another copy; its pages read zeros"));
-            return None;
         }
         // SAFETY: a live buffer.
         let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
             return None;
         }
-        self.copies.push(shadow);
-        let n = self.copies.len() - 1;
+        let n = if let Some(slot) = self.free_copies.pop() {
+            slot
+        } else {
+            if self.copies.len() >= COPIES as usize {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(COPIES, "title memory by address: no number left for another copy; its pages read zeros"));
+                return None;
+            }
+            self.copies.push(None);
+            self.copies.len() - 1
+        };
+        self.handed = self.handed.wrapping_add(1).max(1);
+        self.copies[n] = Some(CopyEntry {
+            shadow,
+            id: self.handed,
+            arena,
+            idle_since: None,
+            pages: Vec::new(),
+        });
         self.numbers.insert(key, n);
         Some(n)
+    }
+
+    /// Reclaims orphaned non-arena copies (`Arc::strong_count == 1`) that have
+    /// been unreferenced for at least [`ORPHAN_IDLE_FRAMES`] frames (#468).
+    /// Returns the evicted `Arc<Shadow>` handles so the caller drops their
+    /// D3D12 COM buffers **outside** the `MEMORY` mutex.
+    fn reclaim_orphans(&mut self, frame: u64) -> Vec<Arc<Shadow>> {
+        if !orphans_on() {
+            return Vec::new();
+        }
+        let mut evict = Vec::new();
+        for (n, slot) in self.copies.iter_mut().enumerate() {
+            let Some(entry) = slot.as_mut() else {
+                continue;
+            };
+            if entry.arena {
+                continue;
+            }
+            let sole = Arc::strong_count(&entry.shadow) == 1;
+            if orphan_ready(&mut entry.idle_since, sole, frame) {
+                evict.push(n);
+            }
+        }
+        if evict.is_empty() {
+            return Vec::new();
+        }
+        let mut dropped = Vec::with_capacity(evict.len());
+        for n in evict {
+            let Some(entry) = self.copies[n].take() else {
+                continue;
+            };
+            let key = Arc::as_ptr(&entry.shadow) as usize;
+            self.numbers.remove(&key);
+            self.open.remove(&n);
+            for page in entry.pages {
+                let p = u64::from(page);
+                if self.copy_of(p) == Some(n) {
+                    let dir = self.entry(p);
+                    // SAFETY: clearing our own directory entry under the mutex.
+                    unsafe {
+                        dir.write_volatile(0);
+                        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                        dir.add(1).write_volatile(0);
+                    }
+                    crate::watch::wrote(dir as usize, 8);
+                }
+            }
+            self.free_copies.push(n);
+            self.handed = self.handed.wrapping_add(1).max(1);
+            self.stats.orphans_reclaimed += 1;
+            dropped.push(entry.shadow);
+        }
+        dropped
     }
 
     /// Gives `page` a place, if it has none and the memory is the title's;
@@ -659,7 +776,7 @@ impl Memory {
                 return false;
             };
             let fresh = !self.numbers.contains_key(&(Arc::as_ptr(&shadow) as usize));
-            let Some(n) = self.number(shadow.clone()) else {
+            let Some(n) = self.number(shadow.clone(), false) else {
                 return false;
             };
             // Every page the copy holds whole, not only the one asked for.
@@ -669,10 +786,14 @@ impl Memory {
                 let (first, len) = shadow.span();
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    let entry = self.entry(at / PAGE);
+                    let p = at / PAGE;
+                    let entry = self.entry(p);
                     // SAFETY: an entry of the directory.
                     if unsafe { entry.read() } & !ENTRY_FLAGS == 0 {
                         close(entry, n, at - first);
+                        if let Some(c) = self.copies[n].as_mut() {
+                            c.pages.push(p as u32);
+                        }
                     }
                     at += PAGE;
                 }
@@ -680,6 +801,9 @@ impl Memory {
             // SAFETY: as above.
             if unsafe { self.entry(page).read() } & !ENTRY_FLAGS == 0 {
                 close(self.entry(page), n, start - shadow.span().0);
+                if let Some(c) = self.copies[n].as_mut() {
+                    c.pages.push(page as u32);
+                }
             }
             return true;
         }
@@ -687,10 +811,13 @@ impl Memory {
         // back, so title memory itself.
         if self.windows < WINDOWS && crate::shadow::small_buffer_in(start, PAGE, BACK) {
             if let Some(shadow) = crate::shadow::by_address(start, PAGE)
-                && let Some(n) = self.number(shadow)
+                && let Some(n) = self.number(shadow, false)
             {
                 self.windows += 1;
                 fill(self.entry(page), n, 0);
+                if let Some(c) = self.copies[n].as_mut() {
+                    c.pages.push(page as u32);
+                }
                 return true;
             }
             return false;
@@ -719,7 +846,7 @@ impl Memory {
         let Some(at) = crate::upload::reserve(ARENA as usize) else {
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s, true)) else {
             return false;
         };
         self.arenas.push((n, at));
@@ -730,9 +857,13 @@ impl Memory {
 
     /// `page` is held at `at` in the arena that is `copy`.
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
+        let Some(entry) = self.copies[copy].as_ref() else {
+            return;
+        };
+        let base = entry.shadow.span().0;
         self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
-        fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        fill(self.entry(page), copy, at as u64 - base);
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -831,8 +962,11 @@ impl Memory {
             return;
         }
         // (Its pages hold what the CPU writes beside the builder's scratch.)
-        self.copies[n].keep_stores();
-        let (first, len) = self.copies[n].span();
+        let Some(entry) = self.copies[n].as_ref() else {
+            return;
+        };
+        entry.shadow.keep_stores();
+        let (first, len) = entry.shadow.span();
         tracing::info!(
             start = format_args!("{first:#x}"),
             len,
@@ -885,7 +1019,10 @@ impl Memory {
                 continue;
             }
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
-            let shadow = &self.copies[held.copy];
+            let Some(entry) = self.copies[held.copy].as_ref() else {
+                continue;
+            };
+            let shadow = &entry.shadow;
             let base = held.at - shadow.span().0 as usize;
             let mut title = [0u8; PIECE];
             for piece in (0..PAGE as usize).step_by(PIECE) {
@@ -993,7 +1130,8 @@ impl Memory {
     /// or not.
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
         let Some(held) = self.pages.get(&page) else { return };
-        let shadow = &self.copies[held.copy];
+        let Some(entry) = self.copies[held.copy].as_ref() else { return };
+        let shadow = &entry.shadow;
         let base = held.at - shadow.span().0 as usize;
         let mut title = [0u8; PIECE];
         let mut at = from;
@@ -1082,9 +1220,10 @@ impl Memory {
             self.map(page);
             if let Some(k) = self.copy_of(page)
                 && !self.pages.contains_key(&page)
+                && let Some(entry) = self.copies[k].as_ref()
             {
-                self.copies[k].refresh(list, at, n);
-                self.copies[k].gpu_writes(list, at, n);
+                entry.shadow.refresh(list, at, n);
+                entry.shadow.gpu_writes(list, at, n);
                 self.stats.back += 1;
             }
             at += n;
@@ -1096,9 +1235,9 @@ impl Memory {
     fn bring_up(&self, list: &HostList) {
         let (start, len) = self.directory.1.span();
         self.directory.1.refresh(list, start, len);
-        for shadow in &self.copies {
-            let (start, len) = shadow.span();
-            shadow.refresh(list, start, len);
+        for entry in self.copies.iter().flatten() {
+            let (start, len) = entry.shadow.span();
+            entry.shadow.refresh(list, start, len);
         }
     }
 
@@ -1111,15 +1250,17 @@ impl Memory {
         }
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
         let s = std::mem::take(&mut self.stats);
+        let live_copies = self.copies.iter().flatten().count();
         tracing::info!(
-            "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
+            "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all (orphans reclaimed {}); per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
-            self.copies.len(),
+            live_copies,
+            s.orphans_reclaimed,
             s.uses[0] as f64 / frames,
             s.uses[1] as f64 / frames,
             s.faults as f64 / frames,
@@ -1253,21 +1394,24 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
-    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.is_none() {
-        *guard = Memory::new();
-    }
-    let m = guard.as_mut()?;
-    let frame = crate::frame::current();
-    if m.frame != frame {
-        m.frame = frame;
-        m.refused.clear();
-        m.take_faults();
-        m.look_again();
-        m.report();
-        #[cfg(feature = "diagnostics")]
-        m.trace.look(frame);
-    }
+    let mut dropped_orphans = Vec::new();
+    let result = (|| {
+        let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Memory::new();
+        }
+        let m = guard.as_mut()?;
+        let frame = crate::frame::current();
+        if m.frame != frame {
+            m.frame = frame;
+            m.refused.clear();
+            dropped_orphans = m.reclaim_orphans(frame);
+            m.take_faults();
+            m.look_again();
+            m.report();
+            #[cfg(feature = "diagnostics")]
+            m.trace.look(frame);
+        }
     #[cfg(feature = "diagnostics")]
     if use_ != Use::Reads {
         m.trace.dispatch(frame, list, addresses, written, constants, threads);
@@ -1376,23 +1520,37 @@ pub(crate) fn ready(
         *sum += n;
     }
     let key = std::ptr::from_ref(heap) as usize;
-    let (base, made) = match m.heaps.get(&key) {
-        Some(&run) => run,
-        None => {
-            // Held for the heap's life: not given back with a list's slots.
-            let base = heap.dynamic(COPIES + 1)?;
-            // Every slot of the run: a number shows no view of another kind.
-            for n in 0..=COPIES {
-                heap.null_raw_uav_at(base + n);
-            }
-            (base, 0)
+    if let std::collections::hash_map::Entry::Vacant(e) = m.heaps.entry(key) {
+        // Held for the heap's life: not given back with a list's slots.
+        let base = heap.dynamic(COPIES + 1)?;
+        // Every slot of the run: a number shows no view of another kind.
+        for n in 0..=COPIES {
+            heap.null_raw_uav_at(base + n);
         }
-    };
-    for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
-        let (_, len) = shadow.span();
-        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
+        e.insert(HeapRun { base, shown: Vec::new(), handed: 0 });
     }
-    m.heaps.insert(key, (base, m.copies.len() as u32));
+    let handed = m.handed;
+    let copies = &m.copies;
+    let run = m.heaps.get_mut(&key)?;
+    if run.handed != handed {
+        run.shown.resize(copies.len(), 0);
+        for (n, entry) in copies.iter().enumerate() {
+            let id = entry.as_ref().map_or(0, |e| e.id);
+            if run.shown[n] == id {
+                continue;
+            }
+            match entry {
+                Some(e) => {
+                    let (_, len) = e.shadow.span();
+                    heap.raw_uav_at(run.base + 1 + n as u32, &e.shadow.buffer, 0, len);
+                }
+                None => heap.null_raw_uav_at(run.base + 1 + n as u32),
+            }
+            run.shown[n] = id;
+        }
+        run.handed = handed;
+    }
+    let base = run.base;
     // Every copy by every list that has come to by-address memory, whoever
     // numbered it: an arena another list made while this one was being
     // recorded was brought up to date by that list's submission alone, which
@@ -1400,7 +1558,7 @@ pub(crate) fn ready(
     // written over by the arena's first upload: in frames that stream much in
     // half of them, run light-8).
     let first_read = list.first_use(READ);
-    if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
+    if list.first_use(usize::MAX - (6 << 33) - (m.handed as usize & 0x0FFF_FFFF)) {
         m.bring_up(list);
     }
     if first_read {
@@ -1419,6 +1577,10 @@ pub(crate) fn ready(
         faults: m.faults.gpu(),
         base,
     })
+    })();
+    // Drop reclaimed orphan `Arc<Shadow>` COM resources outside `MEMORY` mutex (#468).
+    drop(dropped_orphans);
+    result
 }
 
 /// `VICTORY_BVH_TRACE=1`: the sizes the builder is asked for (its program of
@@ -1607,7 +1769,8 @@ mod dump {
             let Some(host) = host() else { return };
             let mut copies = Vec::new();
             for &(n, _) in &self.arenas {
-                let buffer = &self.copies[n].buffer;
+                let Some(entry) = self.copies[n].as_ref() else { continue };
+                let buffer = &entry.shadow.buffer;
                 let Some((to, data)) = host.shared_buffer(ARENA) else { break };
                 // SAFETY: an open list; live buffers of those sizes. The list
                 // has not used the arena yet.
@@ -1660,5 +1823,29 @@ mod tests {
         assert_eq!(parse_limit(Some("bogus"), DEFAULT_FAULTS_ALL), DEFAULT_FAULTS_ALL);
         assert_eq!(parse_limit(Some("9999999"), DEFAULT_FAULTS_ALL), MOST);
         assert_eq!(parse_limit(Some("0"), DEFAULT_FAULTS), 0);
+    }
+
+    #[test]
+    fn orphan_reclaim_waits_eight_idle_frames_and_resets_if_reacquired() {
+        assert!(!parse_orphans_on(None));
+        assert!(!parse_orphans_on(Some("0")));
+        assert!(parse_orphans_on(Some("1")));
+        assert!(parse_orphans_on(Some("true")));
+
+        let mut idle = None;
+        // Not sole owner -> stays None.
+        assert!(!orphan_ready(&mut idle, false, 10));
+        assert_eq!(idle, None);
+        // First seen as sole owner at frame 10 -> not ready until frame 18.
+        assert!(!orphan_ready(&mut idle, true, 10));
+        assert_eq!(idle, Some(10));
+        assert!(!orphan_ready(&mut idle, true, 17));
+        // If re-acquired before frame 18, timer resets.
+        assert!(!orphan_ready(&mut idle, false, 17));
+        assert_eq!(idle, None);
+        // Re-orphaned at frame 20 -> ready at frame 28.
+        assert!(!orphan_ready(&mut idle, true, 20));
+        assert!(!orphan_ready(&mut idle, true, 27));
+        assert!(orphan_ready(&mut idle, true, 28));
     }
 }

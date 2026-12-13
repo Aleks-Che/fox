@@ -77,6 +77,18 @@ thread_local! {
     pub(in crate::emit) static SYNTHETIC_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Validate, trace and sample the same interval in both traversal paths.
+/// Ordered `<=` maps `-0.0` to `+0.0` and leaves `NaN`s for `ray_valid` to reject.
+///
+/// Ported from `vodka-main` (`crates/larp-shader/src/emit/rayquery.rs`, GPL-3.0-or-later).
+pub(super) fn clamp_tmin(s: &mut super::super::shader::Shader, c: usize, bits: V) -> V {
+    let t = s.m.cast(c, Cast::Bitcast, bits, s.t.f32);
+    let zero = s.m.f32(0);
+    let non_positive = s.m.cmp(c, pred::OLE, t, zero);
+    let zero_bits = s.m.i32(0);
+    s.m.select(c, non_positive, zero_bits, bits)
+}
+
 impl<'a> Lower<'a> {
     /// A synthetic instruction of [`sites`].
     pub(super) fn synthetic(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic) -> Result<(), Why> {
@@ -189,10 +201,11 @@ impl<'a> Lower<'a> {
             bits.push(self.i32_of(v)?);
         }
         let tmin_bits = match site.tmin {
-            Tmin::Const(f) => self.s.m.i32(f.to_bits()),
+            Tmin::Const(f) => self.s.m.i32(if f <= 0.0 { 0 } else { f.to_bits() }),
             Tmin::Reg { reg, .. } => {
                 let v = inst.read(Reg::V(u16::from(reg))).ok_or("an unread t min register")?;
-                self.i32_of(v)?
+                let bits = self.i32_of(v)?;
+                clamp_tmin(&mut self.s, self.cur, bits)
             }
         };
         bits.push(tmin_bits);
@@ -208,15 +221,39 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// Whether the ray is valid: every input ordered, t min <= t max (in `self.cur`).
+    /// Whether the ray is valid: every input ordered, `t min <= t max` (in `self.cur`).
+    /// `t min <= t max` is compared on the endpoints' bits (as ordered integers, `-0` taken as `+0`),
+    /// so the guard agrees with the range the host traces even where the GPU's float compare
+    /// flushes subnormals to zero (`larp#4550`, GPL-3.0-or-later).
     fn ray_valid(&mut self, tmin: V, tmax: V, origin: [V; 3], direction: [V; 3]) -> V {
         let c = self.cur;
-        let mut valid = self.s.m.cmp(c, pred::OLE, tmin, tmax);
+        let lo = self.order_key(tmin);
+        let hi = self.order_key(tmax);
+        let in_order = self.s.m.cmp(c, pred::SLE, lo, hi);
+        let ordered = self.s.m.cmp(c, pred::ORD, tmin, tmax);
+        let mut valid = self.s.m.bin(c, Bin::And, ordered, in_order);
         for &v in origin.iter().chain(&direction) {
             let ordered = self.s.m.cmp(c, pred::ORD, v, v);
             valid = self.s.m.bin(c, Bin::And, valid, ordered);
         }
         valid
+    }
+
+    /// `v`'s bits as an i32 that orders as the float does (in `self.cur`): `-0` becomes `+0`, a
+    /// negative value's magnitude bits are flipped so it sorts below every positive one.
+    fn order_key(&mut self, v: V) -> V {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let bits = self.s.m.cast(c, Cast::Bitcast, v, i32t);
+        let neg_zero = self.s.m.i32((-0.0_f32).to_bits());
+        let zero = self.s.m.i32(0);
+        let is_neg_zero = self.s.m.cmp(c, pred::EQ, bits, neg_zero);
+        let bits = self.s.m.select(c, is_neg_zero, zero, bits);
+        let k31 = self.s.m.i32(31);
+        let sign = self.s.m.bin(c, Bin::AShr, bits, k31);
+        let low = self.s.m.i32(0x7fff_ffff);
+        let flip = self.s.m.bin(c, Bin::And, sign, low);
+        self.s.m.bin(c, Bin::Xor, bits, flip)
     }
 
     /// The root parameter slot and table dword of the structure view the scalar load at
@@ -919,5 +956,71 @@ mod tests {
         assert_ne!(sfi0_features(&shader.dxil) & 0x10_0000, 0);
         assert!(psv0_has_rtas_binding(&shader.dxil, u32::from(SLOT_RTAS)));
         validate_dxil(&shader.dxil);
+    }
+
+    /// Reference bit model of `order_key` and `clamp_tmin`: `-0.0` normalizes
+    /// to `+0.0`, subnormal ordering stays exact (not flushed to zero), and
+    /// `clamp_tmin` maps `<= 0.0` to `+0.0` while preserving `NaN`s.
+    #[test]
+    fn clamp_tmin_and_order_key_preserve_ieee_semantics() {
+        fn clamp_model(bits: u32) -> u32 {
+            let f = f32::from_bits(bits);
+            if f <= 0.0 { 0 } else { bits }
+        }
+        fn order_key_model(bits: u32) -> i32 {
+            let b = if bits == (-0.0_f32).to_bits() { 0 } else { bits } as i32;
+            let sign = b >> 31;
+            b ^ (sign & 0x7fff_ffff)
+        }
+
+        // Negative values and -0.0 clamp to +0.0.
+        assert_eq!(clamp_model((-1.5_f32).to_bits()), 0);
+        assert_eq!(clamp_model(f32::NEG_INFINITY.to_bits()), 0);
+        assert_eq!(clamp_model((-0.0_f32).to_bits()), 0);
+        assert_eq!(clamp_model(0.0_f32.to_bits()), 0);
+        // Positive subnormal and normal values are preserved verbatim.
+        assert_eq!(clamp_model(1), 1);
+        assert_eq!(clamp_model(0.25_f32.to_bits()), 0.25_f32.to_bits());
+        assert_eq!(clamp_model(f32::INFINITY.to_bits()), f32::INFINITY.to_bits());
+        // NaN is preserved verbatim so `ray_valid` rejects the ray.
+        let qnan = 0x7fc0_0001_u32;
+        assert_eq!(clamp_model(qnan), qnan);
+
+        // `order_key` total order across signs, -0/+0, and positive subnormals.
+        assert_eq!(order_key_model((-0.0_f32).to_bits()), order_key_model(0.0_f32.to_bits()));
+        let ordered_samples = [
+            f32::NEG_INFINITY.to_bits(),
+            (-10.0_f32).to_bits(),
+            (-1.0_f32).to_bits(),
+            0x8000_0001, // -min_subnormal
+            0x0000_0000, // +0.0
+            0x0000_0001, // +min_subnormal
+            0x0000_0002, // +2*min_subnormal (subnormal > min_subnormal even under FTZ)
+            0.001_f32.to_bits(),
+            1.0_f32.to_bits(),
+            f32::INFINITY.to_bits(),
+        ];
+        for pair in ordered_samples.windows(2) {
+            assert!(
+                order_key_model(pair[0]) < order_key_model(pair[1]),
+                "{:#010x} must sort below {:#010x}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    #[test]
+    fn clamp_tmin_emits_bitcast_ole_and_select() {
+        let mut s = super::super::super::shader::Shader::new(false);
+        let c = s.entry;
+        let zero = s.m.i32(0);
+        let raw = s.m.bin(c, Bin::Add, zero, zero);
+        let clamped = clamp_tmin(&mut s, c, raw);
+        assert!(s.m.cmp_preds().contains(&pred::OLE));
+        assert!(matches!(
+            s.m.select_operands(clamped),
+            Some((_, z, orig)) if z == zero && orig == raw
+        ));
     }
 }

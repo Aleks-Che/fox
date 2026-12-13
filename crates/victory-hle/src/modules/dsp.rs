@@ -34,6 +34,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
 
 mod convolve;
+mod fft;
 
 /// `VICTORY_AUDIO_ASYNC` (default on outside unit tests): run Opus decode
 /// (`apu.rs`) and DSP convolution (`dsp.rs`) on dedicated high-priority
@@ -79,10 +80,42 @@ pub(crate) fn wait_until_none(count: &AtomicU32, what: &str) {
     }
 }
 
-/// Whether mono convolutions are computed (`VICTORY_DSP_CONVOLVE=0`: not).
+/// Whether mono convolutions are computed (`VICTORY_DSP_CONVOLVE=0`: legacy
+/// silence output for testing).
 fn convolve_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_DSP_CONVOLVE").is_none_or(|v| v != "0"))
+}
+
+/// Whether CPU convolution reverb is enabled (`VICTORY_DSP_REVERB=0`: dry
+/// passthrough preserving the gain ramp so TVs and phone calls stay audible).
+fn reverb_enabled_value(value: Option<&str>) -> bool {
+    victory_core::switch::asked_in("VICTORY_DSP_REVERB", value.map(std::ffi::OsStr::new))
+        .unwrap_or(true)
+}
+
+fn reverb_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = victory_core::switch::asked("VICTORY_DSP_REVERB").unwrap_or(true);
+        if !enabled {
+            tracing::info!(
+                "audio DSP: CPU convolution reverb disabled (VICTORY_DSP_REVERB=0); passing dry input through"
+            );
+        }
+        enabled
+    })
+}
+
+/// Dry bypass for a mono 1024-frame convolution stream, preserving the DSP
+/// command's linear gain ramp so world speakers (TVs, phone calls) stay audible.
+fn dry_passthrough(input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+    let gain_step = (gains[1] - gains[0]) / (convolve::B as f32);
+    for i in 0..convolve::B {
+        let s = input[i];
+        let clean = if s.is_finite() { s } else { 0.0 };
+        output[i] = clean * (gains[0] + gain_step * i as f32);
+    }
 }
 
 /// What the computed convolutions are scaled by: `VICTORY_DSP_GAIN`, else 2.
@@ -153,6 +186,12 @@ struct SubmitTicket {
     last: u32,
 }
 
+enum StreamProcessor {
+    Silence,
+    DryBypass,
+    Convolve(convolve::Convolver),
+}
+
 pub struct Stream {
     dsp: *mut Dsp,
     frames: u32,
@@ -163,8 +202,8 @@ pub struct Stream {
     /// Serializes ticket assignment and worker queue insertion so tickets
     /// advance monotonically and each stream's jobs always execute in order.
     submit: Mutex<SubmitTicket>,
-    /// Set for a stream whose convolution is computed.
-    convolver: Mutex<Option<convolve::Convolver>>,
+    /// Active processor for this stream (convolution, dry passthrough, or silence).
+    processor: Mutex<StreamProcessor>,
     /// Pooled input-copy buffers reused across async submissions.
     spare: Mutex<Vec<Vec<f32>>>,
     status: Box<Status>,
@@ -255,17 +294,18 @@ fn run(job: Job) {
     let s = unsafe { &*stream };
     let mut result = S_OK;
     if !output.is_null() {
-        let mut conv = s.convolver.lock().unwrap_or_else(|e| e.into_inner());
+        let mut proc = s.processor.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_input = !matches!(*proc, StreamProcessor::Silence);
         let given = match input.as_deref() {
             Some(copied) => Some(copied),
             // SAFETY: synchronous path on title's thread; input block is live.
-            None if !title_input.is_null() && conv.is_some() => {
+            None if !title_input.is_null() && needs_input => {
                 Some(unsafe { std::slice::from_raw_parts(title_input, convolve::B) })
             }
             None => None,
         };
-        match (conv.as_mut(), given) {
-            (Some(c), Some(in_slice)) => {
+        match (&mut *proc, given) {
+            (StreamProcessor::Convolve(c), Some(in_slice)) => {
                 // SAFETY: `output` holds one mono `convolve::B`-sample block.
                 let out_slice = unsafe { std::slice::from_raw_parts_mut(output, convolve::B) };
                 let dsp_gain = gain();
@@ -277,9 +317,14 @@ fn run(job: Job) {
                         "audio DSP: convolution panicked; outputting silence and disabling stream reverb"
                     );
                     out_slice.fill(0.0);
-                    *conv = None;
+                    *proc = StreamProcessor::Silence;
                     result = E_FAIL;
                 }
+            }
+            (StreamProcessor::DryBypass, Some(in_slice)) => {
+                // SAFETY: `output` holds one mono `convolve::B`-sample block.
+                let out_slice = unsafe { std::slice::from_raw_parts_mut(output, convolve::B) };
+                dry_passthrough(in_slice, out_slice, gains);
             }
             _ => {
                 let samples = (s.frames * s.channels) as usize;
@@ -374,6 +419,7 @@ fn activate_stream(
     status: *mut *const Status,
     stream: *mut *mut Stream,
     use_async: bool,
+    reverb: bool,
 ) -> HRESULT {
     if status.is_null() || stream.is_null() {
         return E_POINTER;
@@ -388,24 +434,31 @@ fn activate_stream(
     }
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
     let (ir, ir_floats) = (desc.ir, desc.ir_floats);
-    let convolver = if convolve_on()
+    let processor = if convolve_on()
         && kind == CONVOLUTION
         && channels == 1
         && frames == convolve::B as u32
         && !ir.is_null()
     {
         // SAFETY: the title's description says the impulse response holds this many floats.
-        convolve::Convolver::new(unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) })
+        let ir_slice = unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) };
+        match convolve::Convolver::new(ir_slice) {
+            Some(c) if reverb => StreamProcessor::Convolve(c),
+            Some(_) => StreamProcessor::DryBypass,
+            None => StreamProcessor::Silence,
+        }
     } else {
-        None
+        StreamProcessor::Silence
     };
+    let computed = matches!(processor, StreamProcessor::Convolve(_));
     tracing::debug!(
         kind,
         options,
         frames,
         channels,
         ir_floats,
-        computed = convolver.is_some(),
+        computed,
+        dry_bypass = matches!(processor, StreamProcessor::DryBypass),
         "audio DSP stream activated"
     );
     {
@@ -418,7 +471,7 @@ fn activate_stream(
         *active += 1;
     }
     static IDS: AtomicU32 = AtomicU32::new(0);
-    let async_mode = convolver.is_some() && use_async;
+    let async_mode = computed && use_async;
     let new = Box::new(Stream {
         dsp,
         frames: desc.frames,
@@ -427,7 +480,7 @@ fn activate_stream(
         asynchronous: async_mode,
         in_flight: AtomicU32::new(0),
         submit: Mutex::new(SubmitTicket { last: 0 }),
-        convolver: Mutex::new(convolver),
+        processor: Mutex::new(processor),
         spare: Mutex::new(Vec::new()),
         status: Box::new(Status {
             submitted: AtomicU32::new(0),
@@ -453,7 +506,7 @@ pub extern "system" fn XDspActivate(
     status: *mut *const Status,
     stream: *mut *mut Stream,
 ) -> HRESULT {
-    activate_stream(dsp, desc, status, stream, asynchronous())
+    activate_stream(dsp, desc, status, stream, asynchronous(), reverb_enabled())
 }
 
 pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
@@ -729,7 +782,7 @@ mod tests {
         };
         let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
         assert_eq!(
-            activate_stream(dsp, &desc, &mut status, &mut stream, true),
+            activate_stream(dsp, &desc, &mut status, &mut stream, true, true),
             S_OK
         );
         let input: Vec<f32> = (0..0x400).map(|i| (i % 7) as f32 / 7.0).collect();
@@ -1039,6 +1092,64 @@ mod tests {
             assert_eq!(status.submitted.load(Ordering::Acquire), expected);
             assert_eq!(status.completed.load(Ordering::Acquire), expected);
             assert_eq!(status.result.load(Ordering::Acquire), S_OK);
+        }
+        assert_eq!(XDspDeactivate(stream), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn reverb_disabled_passes_dry_input_with_gain_ramp() {
+        assert!(reverb_enabled_value(None));
+        assert!(reverb_enabled_value(Some("1")));
+        assert!(reverb_enabled_value(Some("true")));
+        assert!(!reverb_enabled_value(Some("0")));
+        assert!(!reverb_enabled_value(Some(" off ")));
+        assert!(!reverb_enabled_value(Some("false")));
+        assert!(!reverb_enabled_value(Some("no")));
+
+        let mut base = vec![0u8; 0x10_0000];
+        let mut dsp = std::ptr::null_mut();
+        assert_eq!(
+            XDspConnectWithMaximumStreamLimit(
+                base.as_mut_ptr().cast(),
+                0x10_0000,
+                24,
+                0x80,
+                1,
+                &mut dsp
+            ),
+            S_OK
+        );
+        let ir = convolve::layout(&[0.0, 0.0, 0.5]);
+        let desc = StreamDesc {
+            kind: CONVOLUTION,
+            options: 0,
+            frames: 0x400,
+            channels: 1,
+            ir_floats: ir.len() as u32,
+            ir: ir.as_ptr(),
+        };
+        let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
+        assert_eq!(
+            activate_stream(dsp, &desc, &mut status, &mut stream, false, false),
+            S_OK
+        );
+        let input: Vec<f32> = (0..0x400).map(|i| (i % 11) as f32 / 11.0).collect();
+        let mut output = vec![0.0f32; 0x400];
+        let command = Command {
+            gains: [0.25, 0.75],
+            input: input.as_ptr(),
+            output: output.as_mut_ptr(),
+            reserved: 0,
+        };
+        let mut ticket = 0;
+        assert_eq!(XDspSubmitCommand(stream, &command, &mut ticket), S_OK);
+        for (i, &sample) in output.iter().enumerate() {
+            let expected = input[i] * (0.25 + 0.5 * (i as f32 / 0x400 as f32));
+            assert!(
+                (sample - expected).abs() < 1e-6,
+                "dry sample {i}: {sample} vs {expected}"
+            );
         }
         assert_eq!(XDspDeactivate(stream), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);

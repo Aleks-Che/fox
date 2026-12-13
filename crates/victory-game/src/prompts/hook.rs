@@ -131,6 +131,7 @@ fn choice_code(style: Option<Style>) -> u8 {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::Nintendo) => 3,
     }
 }
 
@@ -146,6 +147,9 @@ fn log_choice(style: Option<Style>) {
         }
         Some(Style::PlayStation) => {
             tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
+        }
+        Some(Style::Nintendo) => {
+            tracing::info!("prompts: the title loads the icon movie with Nintendo labels");
         }
     }
 }
@@ -332,13 +336,17 @@ struct InMemory<'a> {
 
 impl<'a> InMemory<'a> {
     /// `None` when the text names no movie, or one shorter than a movie's
-    /// header or larger than this module copies.
+    /// header or larger than this module copies, or one whose span starts
+    /// near the top of the address space and would wrap past its end.
     fn parse(text: &'a str) -> Option<Self> {
         let (fields, tag) = text.strip_prefix("memory:$")?.split_once(':')?;
         let mut fields = fields.split(',');
         let address = usize::from_str_radix(fields.next()?, 16).ok()?;
         let len: usize = fields.next()?.parse().ok()?;
-        (address != 0 && (gfx::HEADER_BYTES..=LARGEST_MOVIE_BYTES).contains(&len)).then_some(Self {
+        // The span is read as `address..address + len`, so one that wraps
+        // names bytes past the end of the address space.
+        let span_fits = address != 0 && address.checked_add(len).is_some();
+        (span_fits && (gfx::HEADER_BYTES..=LARGEST_MOVIE_BYTES).contains(&len)).then_some(Self {
             address,
             len,
             tag,
@@ -487,6 +495,10 @@ fn redrawn(
                     bytes = redrawn.len(),
                     "prompts: PlayStation symbols drawn into the icon movie"
                 ),
+                Style::Nintendo => tracing::info!(
+                    bytes = redrawn.len(),
+                    "prompts: Nintendo labels drawn into the icon movie"
+                ),
             }
             return Ok(Some(redrawn));
         }
@@ -512,6 +524,8 @@ fn combined(
     base: Option<Style>,
     base_movie: &'static [u8],
     looks: &[(Option<Style>, &[u8])],
+    driving: &OnceCell<Option<Vec<u8>>>,
+    fonts: &OnceCell<Fonts>,
 ) -> &'static [u8] {
     let made_before = |kept: &Kept| {
         kept.combined
@@ -524,11 +538,21 @@ fn combined(
         if let Some(movie) = made_before(&kept) {
             return movie;
         }
-        if kept.combined.len() >= MOST_DRAWN * 3 {
+        if kept.combined.len() >= MOST_DRAWN * super::LOOKS.len() {
             return base_movie;
         }
     }
-    let (movie, exported) = match with_alternates(base_movie, looks) {
+    // Prepare the driving caps once, shared by the combined movies.
+    // On a cache hit no font is opened and no movie is redrawn.
+    let driving = driving.get_or_init(|| {
+        let bound = super::DRIVING_KEYS.get()?;
+        if !looks.iter().any(|(style, _)| *style == Some(Style::KeyCaps)) {
+            return None;
+        }
+        let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
+        super::key_caps_with_bound(original, Some(bound), &glyph).ok()
+    });
+    let (movie, exported) = match with_alternates(base_movie, looks, driving.as_deref()) {
         Ok(made) => made,
         Err(_) => {
             warn_once(Warning::NoAlternates);
@@ -580,8 +604,12 @@ unsafe fn keep(memory: &InMemory) {
             let own: &'static [u8] = own_movie(original);
             let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
             looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
+            let driving = OnceCell::new();
             for &(base, base_movie) in &looks {
-                served.push((base, combined(original, base, base_movie, &looks)));
+                served.push((
+                    base,
+                    combined(original, base, base_movie, &looks, &driving, &fonts),
+                ));
             }
         }
     }
@@ -693,13 +721,15 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 
 /// Which icon numbers each look ([`look_index`]) is exported under in every
 /// icon movie served, as bits; none until one is made.
-static EXPORTED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static EXPORTED: [AtomicU64; super::LOOKS.len()] =
+    [const { AtomicU64::new(0) }; super::LOOKS.len()];
 
 fn look_index(style: Option<Style>) -> usize {
     match style {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::Nintendo) => 3,
     }
 }
 
@@ -726,6 +756,15 @@ fn live_names() -> &'static [Box<[u8]>] {
 fn redirected(name: &[u8]) -> Option<&'static [u8]> {
     if name == LOOK_PROBE {
         return Some(LOOK_MARKERS[look_index(pick())]);
+    }
+    if let Some(number) = super::cap_number(name) {
+        let marker = match pick() {
+            Some(Style::KeyCaps) => {
+                super::KeyCapLayout(super::KEY_CAPS.load(Ordering::Relaxed)).marker(number)
+            }
+            controller => look_index(controller),
+        };
+        return Some(LOOK_MARKERS[marker]);
     }
     name.strip_prefix(ICON_CLASS)?;
     let number = icon_number(name).filter(|&number| number < u64::BITS)?;
@@ -858,6 +897,8 @@ mod tests {
         }
         let too_large = format!("memory:$00000000DEADBEEF,{},0:tag", LARGEST_MOVIE_BYTES + 1);
         assert_eq!(InMemory::parse(&too_large), None);
+        let wraps = format!("memory:${:X},16,0:tag", usize::MAX - 7);
+        assert_eq!(InMemory::parse(&wraps), None);
         assert!(InMemory::parse("memory:$00000000DEADBEEF,8,0:tag").is_some());
     }
 
@@ -968,7 +1009,7 @@ mod tests {
     }
 
     /// What the test's pick gives: 0 the title's own, 1 key caps, 2
-    /// PlayStation symbols.
+    /// PlayStation symbols, 3 Nintendo labels.
     static WANTED: AtomicU8 = AtomicU8::new(1);
 
     fn want(style: Option<Style>) {
@@ -976,6 +1017,7 @@ mod tests {
             None => 0,
             Some(Style::KeyCaps) => 1,
             Some(Style::PlayStation) => 2,
+            Some(Style::Nintendo) => 3,
         };
         WANTED.store(code, Ordering::Relaxed);
     }
@@ -993,10 +1035,11 @@ mod tests {
         assert!(
             CHOICE
                 .set(Choice {
-                    styles: vec![Style::KeyCaps, Style::PlayStation],
+                    styles: vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo],
                     pick: Box::new(|| match WANTED.load(Ordering::Relaxed) {
                         1 => Some(Style::KeyCaps),
                         2 => Some(Style::PlayStation),
+                        3 => Some(Style::Nintendo),
                         _ => None,
                     }),
                 })
@@ -1066,6 +1109,8 @@ mod tests {
         let class = [ICON_CLASS, number.to_string().as_bytes()].concat();
         let live = icon_class(LIVE_PLATFORM, number);
         assert_eq!(redirected(&class).map(<[u8]>::to_vec), Some(live));
+        want(Some(Style::Nintendo));
+        assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[3]));
         want(Some(Style::PlayStation));
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[2]));
         want(Some(Style::KeyCaps));

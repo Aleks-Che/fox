@@ -277,6 +277,16 @@ fn pool_px(o: &Options) -> Option<u64> {
     (render > 3840 * 2160 || ui > 6450 * 2700).then_some(render.max(ui))
 }
 
+/// Whether the host's own capacities (write-combined heap committed on demand,
+/// page pool, and back-buffer block sized from the output) cover what this run
+/// would grow, so the ultrawide toggle can run `hosted`. The render-target heap
+/// grows with `pool_px` from the stock 2199 MB (fits 3840 MB up to ~14.4 M
+/// pixels); a native render (`disable_upscaling`) sizes the page pool past the
+/// host's, so it stays with these patches.
+pub fn host_covers(o: &Options) -> bool {
+    o.disable_upscaling == DisableUpscaling::Off && pool_px(o).is_none_or(|px| px <= 14_400_000)
+}
+
 /// Resolution and aspect: preset table, pool assert, UI composite projection, default viewport, in-game screen
 /// rectangle, camera aspect (3D and cutscenes), FOV aspect factor.
 fn resolution(
@@ -306,9 +316,6 @@ fn resolution(
     if let Some(patch) = resolve_output(rx, ry, cur) {
         p.push(patch);
     }
-    // The back buffers' pool (+0x247ad45: 82 MB Series S, else 64 MB) fits two 4K buffers; bigger outputs got
-    // E_INVALIDARG and an int3 in its allocator (+0x56a2afd, seen at 7680x4320). Two buffers of 4 bytes a pixel + 2 MB.
-    let pool = ((rx as u64 * ry as u64 * 8 + 0x200000 + 0xffff) & !0xffff) as u32;
     // Render-target heap (index 2 of the per-console heap sizes at +0x6186250, Series X row +0x50: 2199 MB) is sized for
     // 4K output at 2/3; past that grow it with the pixel count (7680x4320: a 59 MB target failed in it, int3 at
     // +0x2219650; 3440x1440 rendered natively failed there too).
@@ -363,8 +370,18 @@ fn resolution(
             + 0xffff)
             & !0xffff)
             .max(0x5200000) as u32;
-        let mut pool_x = if pool > 0x4000000 {
-            pool.max(0x5200000)
+        // Stock Series X has 64 MiB for its output pair. Padding on both axes
+        // can exceed the old 2 MiB allowance (5440x1440 takes 64.5 MiB, #940).
+        // When growing the block, cover the UI pair too, using the same 128x128
+        // tile and 2 MiB block boundaries as hosted backbuffer_budget_for.
+        let pair = |w: u32, h: u32| {
+            u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 2 * 0x10000
+        };
+        let output = pair(rx, ry);
+        let old = (u64::from(rx) * u64::from(ry) * 8 + 0x200000).next_multiple_of(0x10000);
+        let mut pool_x = if old.max(output) > 0x4000000 {
+            let combined = (output + pair(uw, uh)).next_multiple_of(0x200000);
+            u32::try_from(combined.max(old).max(0x5200000)).ok()?
         } else {
             0x4000000
         };
@@ -2203,6 +2220,32 @@ mod pool_tests {
             pool_after("b800002005b900000004").unwrap()[6..],
             0x4000000u32.to_le_bytes()
         );
+    }
+
+    #[test]
+    fn series_x_pool_covers_padded_ultrawide_output_when_the_mod_owns_it() {
+        let o = super::Options {
+            res: Some((5440, 1440)),
+            ..Default::default()
+        };
+        assert!(!super::host_covers(&o));
+        let ui = super::ui_size(&o).unwrap();
+        assert_eq!(ui, (8160, 2160));
+        let read = |at: usize, n: usize| {
+            Some(if at == 0x247ad45 {
+                super::hex("b800002005b900000004")
+            } else {
+                vec![0; n]
+            })
+        };
+        let patches =
+            super::resolution(o.res.unwrap(), ui, super::pool_px(&o), false, &read).unwrap();
+        let pool = &patches.iter().find(|p| p.0 == 0x247ad45).unwrap().2;
+        let x = u32::from_le_bytes(pool[6..10].try_into().unwrap());
+        // Two 5440x1440 surfaces occupy 43 by 12 tiles apiece (#940).
+        // A grown block can also hold both 8160x2160 UI buffers (64 by 17).
+        assert_eq!(x, 202 * 1024 * 1024);
+        assert!(x >= 2 * (43 * 12 + 64 * 17) * 65536);
     }
 
     #[test]

@@ -371,16 +371,23 @@ extern "system" fn get_stats(_: Factory, out: *mut [u8; 0x100]) {
     }
 }
 
+/// The staging floor in MiB parsed via `u128` and clamped to `16..=512` before
+/// shifting to bytes (preserving VIctory's 256 MiB default floor when unset or
+/// invalid so multi-MB RPF chunks never starve worker threads).
+fn staging_floor_mb(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u128>().ok())
+        .map_or(256, |mb| mb.clamp(16, 512) as u64)
+}
+
 /// The title asks for 32 MiB and stops if this fails. Give PC worker threads
 /// enough staging headroom (default 256 MiB) so multi-MB RPF chunks don't
 /// starve the remaining cores.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     static FLOOR_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let floor = *FLOOR_MB.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_STAGING_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(256)
+        let value = std::env::var("VICTORY_DSTORAGE_STAGING_MB").ok();
+        staging_floor_mb(value.as_deref())
     }) << 20;
     tracing::info!(size, floor, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
@@ -1665,7 +1672,7 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         trace_batch(id, &lane.unsubmitted, early);
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
@@ -2473,12 +2480,8 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     };
     // 16-sharded CLOCK RAM zlib cache (serves both memory and PAGE_DESTINATION).
     if let Some(result) = inflate_cache::serve(request, &mut notify_landed) {
-        let data = result?;
-        into_destination(request, size, |out| {
-            let n = data.len().min(out.len());
-            out[..n].copy_from_slice(&data[..n]);
-            Ok(n)
-        })?;
+        let entry = result?;
+        into_destination(request, size, |out| entry.fill(request, out))?;
         return Ok(());
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
@@ -2536,7 +2539,7 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
             Some(tables) => bcpack::decode(bc, &source, out, tables)
                 .map(|()| out.len())
                 .map_err(|e| fail(INVALID_DATA, &e.to_string()))?,
-            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib"))?,
+            None => unpack_zlib(request, &source, out)?,
         };
         if kept.is_none()
             && let Some(wanted) = &wanted
@@ -2558,10 +2561,24 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     Ok(())
 }
 
+/// Inflates a pure-zlib request into `out`; on failure, runs cold archive retry
+/// / verified `.rpf` short-Adler-32 recovery (`#820`/`#827`) without replacing
+/// the original decoder HRESULT on unrecoverable failure.
+fn unpack_zlib(request: &Request, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    inflate(source, out).or_else(|hr| {
+        inflate_cache::recover(request, source, out)
+            .map_err(|why| fail_request(request, hr, &format!("zlib ({why})")))
+    })
+}
+
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    inflate_zlib(source, out).map_err(|_| INVALID_DATA)
+}
+
+fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -2599,10 +2616,35 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
             Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
             other => {
                 tracing::debug!(?other, "dstorage: zlib stream");
-                Err(INVALID_DATA)
+                Err(state.error_message().unwrap_or(match other {
+                    Ok(zlib_rs::Status::BufError) => {
+                        "incomplete stream or insufficient output space"
+                    }
+                    Ok(zlib_rs::Status::StreamEnd) => "output exceeds destination",
+                    Err(error) => error.as_str(),
+                    _ => "zlib stream did not end",
+                }))
             }
         }
     })
+}
+
+/// Cold-path exact read directly through a single `std::fs::File` handle
+/// (used by archive retry `#820`/`#827` to bypass the reopened-handle pool).
+fn read_exact_at(
+    file: &std::fs::File,
+    out: &mut [u8],
+    offset: u64,
+) -> Result<(), (usize, HRESULT)> {
+    let mut done = 0;
+    while done < out.len() {
+        match file.seek_read(&mut out[done..], offset + done as u64) {
+            Ok(0) => return Err((done, END_OF_FILE)),
+            Ok(n) => done += n,
+            Err(error) => return Err((done, from_win32(&error))),
+        }
+    }
+    Ok(())
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
@@ -2912,6 +2954,8 @@ fn into_destination(
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
+        #[cfg(test)]
+        inflate_cache::tests::NOTIFIED.set(Some((request.destination as usize, len)));
         if super::xmem::stream_notice() {
             victory_gpu::stream_memory_written(request.destination as usize, len, false);
         } else {
@@ -4427,5 +4471,63 @@ mod tests {
         })
         .join()
         .expect("the worker");
+    }
+
+    #[test]
+    fn submit_keeps_command_capacity_and_global_read_order_across_batches() {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(1, Lane::new(0, 8));
+        l.lanes.insert(2, Lane::new(0, 8));
+        let mut capacity = None;
+        let mut address = None;
+        for (batch, id) in [1u64, 2, 1].into_iter().enumerate() {
+            let lane = l.lanes.get_mut(&id).unwrap();
+            for item in 0..4usize {
+                let mut req = request(0, std::ptr::null_mut(), 16, std::ptr::null(), 0, 16);
+                req.tag = (batch * 4 + item) as u64;
+                lane.unsubmitted
+                    .push(Command::Read(Read::new(req, Note::default())));
+            }
+            if id == 1 {
+                let held = *capacity.get_or_insert(lane.unsubmitted.capacity());
+                let at = *address.get_or_insert(lane.unsubmitted.as_ptr());
+                assert_eq!(lane.unsubmitted.capacity(), held);
+                assert_eq!(lane.unsubmitted.as_ptr(), at);
+            }
+            l.submit(id, false);
+            let lane = &l.lanes[&id];
+            assert!(lane.unsubmitted.is_empty());
+            if id == 1 {
+                assert_eq!(lane.unsubmitted.capacity(), capacity.unwrap());
+                assert_eq!(lane.unsubmitted.as_ptr(), address.unwrap());
+            }
+        }
+        assert_eq!(l.next_seq, 12);
+        let mut reads: Vec<_> = l
+            .lanes
+            .values()
+            .flat_map(|lane| lane.reads.iter().map(|(seq, read)| (*seq, read.request.tag)))
+            .collect();
+        reads.sort_unstable();
+        assert_eq!(reads, (0..12).map(|n| (n, n)).collect::<Vec<_>>());
+        l.submit(1, false);
+        assert_eq!(l.next_seq, 12);
+        assert_eq!(l.lanes[&1].unsubmitted.capacity(), capacity.unwrap());
+    }
+
+    #[test]
+    fn staging_floor_mb_clamps_u128_and_preserves_256_mib_default() {
+        assert_eq!(staging_floor_mb(None), 256);
+        assert_eq!(staging_floor_mb(Some("")), 256);
+        assert_eq!(staging_floor_mb(Some("bad")), 256);
+        assert_eq!(staging_floor_mb(Some("0")), 16);
+        assert_eq!(staging_floor_mb(Some("16")), 16);
+        assert_eq!(staging_floor_mb(Some(" 384 ")), 384);
+        assert_eq!(staging_floor_mb(Some("512")), 512);
+        assert_eq!(staging_floor_mb(Some("1024")), 512);
+        assert_eq!(
+            staging_floor_mb(Some("999999999999999999999999999999")),
+            512
+        );
     }
 }

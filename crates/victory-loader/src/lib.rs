@@ -25,11 +25,16 @@
 pub mod callhook;
 #[cfg(windows)]
 mod console_insn;
+#[cfg(windows)]
 mod crash;
+#[cfg(windows)]
+mod crash_dump;
 #[cfg(windows)]
 pub mod detour;
 #[cfg(windows)]
 pub mod frame_rate;
+#[cfg(windows)]
+pub mod parachute_guard;
 pub mod prepare;
 pub mod ps5_rumble;
 pub(crate) mod publish;
@@ -57,6 +62,8 @@ pub use crash::{
 };
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
+#[cfg(windows)]
+pub use parachute_guard::enable_parachute_guard;
 #[cfg(windows)]
 pub use detour::{
     DetourError, call_site, call_stub, decode_displaced, detour, detour_found, near_data, patch,

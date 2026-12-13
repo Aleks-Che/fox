@@ -186,6 +186,37 @@ fn is_game_module(module_lower: &str) -> bool {
         || module_lower == "game_scarlett_master.exe"
 }
 
+fn extract_archive_offset(line: &str) -> Option<u64> {
+    let (_, rest) = line.split_once("offset=")?;
+    let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    digits.parse::<u64>().ok()
+}
+
+/// Detects unrecovered `#927` `packs.rpf` zlib decompression failures in a
+/// lowercased run log (`>= 2` `dstorage: request failed: zlib` lines mentioning
+/// `packs.rpf` and `0x8007000d`, clearing recovered offsets if `zlib-rs` retry
+/// later succeeded).
+pub fn has_packs_rpf_read_failure(lower: &str) -> bool {
+    let mut failures: Vec<Option<u64>> = Vec::new();
+    for line in lower.lines() {
+        if line.contains("dstorage: request failed: zlib")
+            && line.contains("packs.rpf")
+            && line.contains("0x8007000d")
+        {
+            failures.push(extract_archive_offset(line));
+        } else if line.contains("dstorage: retried archive read with zlib-rs")
+            && line.contains("packs.rpf")
+            && line.contains("recovered=true")
+        {
+            match extract_archive_offset(line) {
+                Some(off) => failures.retain(|entry| *entry != Some(off)),
+                None => failures.clear(),
+            }
+        }
+    }
+    failures.len() >= 2
+}
+
 /// Matches only the last unhandled exception header, never a stack caller or a
 /// first-chance exception. Accepts optional `VIctory:` / `victory:` / `larp:`
 /// prefixes (note: `lower` is already ASCII-lowercased).
@@ -369,6 +400,10 @@ pub fn diagnose_run(
                  Первичная компиляция шейдеров/пайплайнов заняла больше 30 секунд. Просто нажмите «ЗАПУСТИТЬ ИГРУ» ещё раз — \
                  готовые шейдеры уже сохранены в кэше!"
                     .to_owned()
+            } else if game_offset == Some(0x4da_6315) || has_packs_rpf_read_failure(&lower) {
+                "Игра не смогла прочитать архив packs.rpf (0x80000003).\n\n\
+                 Проверьте целостность файлов игры и перекопируйте packs.rpf из исходного дампа, затем повторите запуск."
+                    .to_owned()
             } else {
                 "Ассерт / точка останова игры (0x80000003).\n\n\
                  Откройте 7952987A\\crashes.log, чтобы увидеть точное смещение +0x..., и проверьте файлы игры кнопкой «Проверить ПК»."
@@ -380,6 +415,10 @@ pub fn diagnose_run(
                Видеокарта не поддерживает аппаратную трассировку лучей DirectX 12 (DXR), \
                которая требуется для GTA VI (нужна NVIDIA RTX 20-й серии / AMD RX 6000 или новее)."
             .to_owned(),
+        _ if kind == RunKind::Play && has_packs_rpf_read_failure(&lower) => format!(
+            "Игра не смогла прочитать архив packs.rpf (код {raw}, {hex:#010x}).\n\n\
+             Проверьте целостность файлов игры и перекопируйте packs.rpf из исходного дампа, затем повторите запуск."
+        ),
         _ => format!(
             "{} с кодом {raw} ({hex:#010x}).\n\n\
              Проверьте 7952987A\\crashes.log или соберите архив логов (zip).",
@@ -644,5 +683,41 @@ mod tests {
         assert!(text.contains("(0x00000065)"), "{text}");
         assert!(text.contains("opt.rs:4211"), "{text}");
         assert!(!text.contains("VRAM"), "{text}");
+    }
+
+    #[test]
+    fn packs_rpf_failure_hint_triggers_on_breakpoint_or_repeated_zlib_errors() {
+        let bp = Some(0x8000_0003_u32 as i32);
+        let site = "VIctory: unhandled exception 0x80000003 at victory-image-0123456789abcdef.dll+0x4da6315";
+        let msg = diagnose_run(RunKind::Play, bp, None, site);
+        assert!(
+            msg.contains("packs.rpf") && msg.contains("перекопируйте"),
+            "{msg}"
+        );
+
+        // Two unrecovered dstorage zlib failures on packs.rpf with 0x8007000d trigger the hint.
+        let zlib_log = "\
+            2026-12-13T07:00:01Z WARN victory_hle::modules::dstorage: dstorage: request failed: zlib (invalid block type) options=0x1 archive=\"packs.rpf\" offset=1048576 hr=0x8007000d\n\
+            2026-12-13T07:00:02Z WARN victory_hle::modules::dstorage: dstorage: request failed: zlib (invalid block type) options=0x1 archive=\"packs.rpf\" offset=2097152 hr=0x8007000d\n";
+        let from_log = diagnose_run(RunKind::Play, bp, None, zlib_log);
+        assert!(from_log.contains("packs.rpf"), "{from_log}");
+
+        // A single failure or failures recovered via zlib-rs must not trigger the packs.rpf hint.
+        let single_log = "WARN victory_hle::modules::dstorage: dstorage: request failed: zlib (bad) options=0x1 archive=\"packs.rpf\" offset=1048576 hr=0x8007000d\n";
+        assert!(!diagnose_run(RunKind::Play, bp, None, single_log).contains("packs.rpf"));
+
+        let recovered_log = format!(
+            "{zlib_log}WARN victory_hle::modules::dstorage::inflate_cache: dstorage: retried archive read with zlib-rs archive=\"packs.rpf\" offset=1048576 recovered=true\n"
+        );
+        assert!(!diagnose_run(RunKind::Play, bp, None, &recovered_log).contains("packs.rpf"));
+
+        // Windows commit-limit / OOM always takes precedence over the packs.rpf hint.
+        let commit_and_bp = format!("VIctory: windows commit limit reached\n{site}");
+        let commit_msg = diagnose_run(RunKind::Play, bp, None, &commit_and_bp);
+        assert!(commit_msg.contains("1455") && !commit_msg.contains("packs.rpf"), "{commit_msg}");
+
+        let oom_and_bp = format!("LLVM ERROR: out of memory\n{site}");
+        let oom_msg = diagnose_run(RunKind::Play, bp, None, &oom_and_bp);
+        assert!(oom_msg.contains("LLVM") && !oom_msg.contains("packs.rpf"), "{oom_msg}");
     }
 }

@@ -34,6 +34,10 @@ use crate::native::{HwStage, NativeProgram, StageIo};
 // them (`tests/sources.rs`).
 pub(crate) mod face_programs;
 pub(crate) mod last_resort;
+pub(crate) mod lds_bytes;
+pub(crate) mod loops_open;
+pub(crate) mod rounded_point_samples;
+pub(crate) mod stripped_gone;
 pub(crate) mod unfolded;
 pub(crate) mod water_tile;
 pub(crate) mod wide_groups;
@@ -48,6 +52,97 @@ pub const NO_RULES: [u8; 32] = [0; 32];
 pub(super) fn hash(c: &Container) -> u64 {
     let h = blake3::hash(c.raw);
     u64::from_be_bytes(h.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
+/// FNV-1a 64-bit fingerprint of raw GFX10 code bytes, matching `by_hash::lds_bytes`
+/// and `emit::reflection_fullres`.
+pub(super) fn code_key(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Per-program LDS byte allocation override from `by_hash::lds_bytes`, keyed by
+/// original code length and FNV-1a 64-bit fingerprint.
+pub(super) fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
+    lds_bytes::LDS_BYTES
+        .iter()
+        .find(|&&(l, h, _)| l == len && h == fnv)
+        .map(|&(_, _, bytes)| bytes)
+}
+
+/// Effective LDS byte allocation for compute stage `cs` and raw code bytes:
+/// uses `by_hash::lds_bytes` when matched, otherwise `cs.lds_bytes()`.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    lds_rule(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
+}
+
+thread_local! {
+    /// Whether the current translation nudges non-truncating immediate point
+    /// samples (`ROUNDED_POINT_SAMPLES`).
+    static ROUNDED_POINTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the sun-shadow point-sample rounding nudge on or off on this
+/// thread, restoring the previous setting even on unwind.
+pub(super) fn with_rounded_points<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    crate::scope::with_cell(&ROUNDED_POINTS, on, f)
+}
+
+/// Whether the current translation applies the point-sample rounding nudge.
+pub(super) fn rounded_points_on() -> bool {
+    ROUNDED_POINTS.get()
+}
+
+/// Whether `h` is listed in `by_hash::rounded_point_samples`.
+pub(super) fn rounded_point_samples_of(h: u64) -> bool {
+    rounded_point_samples::ROUNDED_POINT_SAMPLES.contains(&h)
+}
+
+/// Whether `c` is listed in `by_hash::rounded_point_samples`.
+pub(super) fn rounded_point_samples(c: &Container) -> bool {
+    rounded_point_samples_of(hash(c))
+}
+
+/// Whether `h` keeps stripped `s_cbranch_execz` branches as `ir::Left` marks
+/// (`by_hash::stripped_gone`).
+pub(super) fn stripped_gone_of(h: u64) -> bool {
+    stripped_gone::STRIPPED_GONE.contains(&h)
+}
+
+/// Whether `c` keeps stripped `s_cbranch_execz` branches as `ir::Left` marks.
+pub(super) fn stripped_gone(c: &Container) -> bool {
+    stripped_gone_of(hash(c))
+}
+
+/// Whether `h` opens the cautious half of the skip stall guard (`by_hash::loops_open`).
+pub(super) fn loops_open_of(h: u64) -> bool {
+    loops_open::LOOPS_OPEN.contains(&h)
+}
+
+/// Whether `c` opens the cautious half of the skip stall guard.
+pub(super) fn loops_open(c: &Container) -> bool {
+    loops_open_of(hash(c))
+}
+
+/// `CS_ShadowRenderTiledCascadesAlphaCB`: chooses a filter for the whole
+/// console wave; on NVIDIA wave32, route through exact wave-pair lowering
+/// before approximate local-waves fallback so both 32-lane halves stay aligned.
+pub(crate) const NVIDIA_PAIR_FIRST: u64 = 0x922e_1d0e_e1e1_9a85;
+
+/// Whether `h` should try exact wave-pair lowering before approximate
+/// local-waves fallback on host `nvidia`.
+pub(super) fn nvidia_pair_first_of(h: u64, nvidia: bool) -> bool {
+    nvidia && h == NVIDIA_PAIR_FIRST
+}
+
+/// Whether `c` should try exact wave-pair lowering before approximate
+/// local-waves fallback on the current host.
+pub(super) fn nvidia_pair_first(c: &Container) -> bool {
+    nvidia_pair_first_of(hash(c), super::lower::host_is_nvidia())
 }
 
 /// B12: the title's `CS_ShadowRenderTiledCascades` compute program, by the
@@ -228,6 +323,16 @@ fn scoped_meshcounts() -> &'static [u8; 32] {
     scoped_digest(&DIGEST, crate::SCOPED_MESHCOUNTS)
 }
 
+fn scoped_perm() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_PERM)
+}
+
+fn scoped_reflection_fullres() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_REFLECTION_FULLRES)
+}
+
 fn scoped_postfx() -> &'static [u8; 32] {
     static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
     scoped_digest(&DIGEST, crate::SCOPED_POSTFX)
@@ -344,14 +449,20 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // digest the container's own header carries (the wide/write-only tables).
     let hash = blake3::hash(container).to_hex();
     let hex16 = &hash[..16];
+    let h = self::hash(&c);
     let program = translated_program(&c);
     let host32 = super::lower::host_max_wave() == 32;
     let threads = cs_threads(program.as_ref());
     let wave64_cs = program.as_ref().is_some_and(|p| p.wave64 && p.stage == HwStage::Cs);
-    let features = program
-        .as_ref()
-        .map(|p| scan_features(&p.patched_code()))
+    let code_bytes = program.as_ref().map(|p| p.patched_code());
+    let features = code_bytes
+        .as_deref()
+        .map(scan_features)
         .unwrap_or(Features::ALL);
+    let code_features = code_bytes
+        .as_deref()
+        .map(crate::gfx10::scan_features)
+        .unwrap_or(crate::gfx10::CodeFeatures::ALL);
 
     let mut f = Feed(blake3::Hasher::new());
     let mut any = false;
@@ -481,7 +592,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // scoped lowering/planning (`emit/rayquery.rs` and `emit/sites/plan.rs`,
     // tag 21), keyed ONLY when `VICTORY_HW_RT=1` and the program is listed in
     // `sites::TABLE`. Toggling `VICTORY_HW_RT` preserves every non-RT entry.
-    if feed_hw_rt(&mut f, self::hash(&c), super::sites::hw_rt(), scoped_rayquery(), scoped_sites_plan()) {
+    if feed_hw_rt(&mut f, h, super::sites::hw_rt(), scoped_rayquery(), scoped_sites_plan()) {
         any = true;
     }
     // B1-scoped exact mesh output counts (`emit/meshexact.rs` + `emit/meshcounts.rs`,
@@ -494,6 +605,47 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         scoped_meshcounts(),
     ) {
         any = true;
+    }
+    // Sun shadow pyramid point-sample rounding nudge (`by_hash/rounded_point_samples.rs`).
+    if rounded_point_samples_of(h) {
+        tag!(9);
+        f.u64(h);
+    }
+    // Stripped-form gone marks (`by_hash/stripped_gone.rs`) and open-loop stall
+    // guard relaxation (`by_hash/loops_open.rs`).
+    if stripped_gone_of(h) {
+        tag!(23);
+        f.u64(h);
+    }
+    if loops_open_of(h) {
+        tag!(24);
+        f.u64(h);
+    }
+    // NVIDIA wave-pair-first routing for `CS_ShadowRenderTiledCascadesAlphaCB`.
+    if nvidia_pair_first_of(h, super::lower::host_is_nvidia()) {
+        tag!(25);
+        f.u64(h);
+    }
+    // `perm`: `v_perm_b32` and `v_movrel*` indexed VGPR lowering (`emit/lower/perm.rs`).
+    if code_features.perm_or_indexed_vgpr {
+        tag!(26);
+        f.bytes(scoped_perm());
+    }
+    // Ultra GI full-res reflection in-place rewrites (`emit/reflection_fullres.rs`)
+    // and LDS byte overrides (`by_hash/lds_bytes.rs`).
+    if let Some(p) = program.as_ref().filter(|p| p.stage == HwStage::Cs) {
+        let len = p.code.len();
+        let fnv = code_key(&p.code);
+        let lds = lds_rule(len, fnv);
+        if super::reflection_fullres::matches_code(len, fnv) || lds.is_some() {
+            tag!(27);
+            f.usize(len);
+            f.u64(fnv);
+            if let Some(bytes) = lds {
+                f.u32(bytes);
+            }
+            f.bytes(scoped_reflection_fullres());
+        }
     }
 
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
@@ -773,5 +925,37 @@ mod tests {
         assert_ne!(vig, dof);
         assert_ne!(both, vig);
         assert_ne!(both, dof);
+    }
+
+    #[test]
+    fn wave1_scoped_tables_and_routes_are_consistent() {
+        // Sun shadow pyramid point-sample rounding.
+        assert!(rounded_point_samples_of(0x52a8_6f2c_41d1_882b));
+        assert!(!rounded_point_samples_of(0x1111_2222_3333_4444));
+        assert!(!rounded_points_on());
+        with_rounded_points(true, || assert!(rounded_points_on()));
+        assert!(!rounded_points_on());
+
+        // Every `LOOPS_OPEN` entry is also in `STRIPPED_GONE`, while
+        // `CS_TV_Tiled` (`0x5dc3b25986622949`) stays cautiously guarded.
+        assert!(!loops_open::LOOPS_OPEN.is_empty());
+        for &h in loops_open::LOOPS_OPEN {
+            assert!(
+                stripped_gone_of(h),
+                "LOOPS_OPEN hash {h:016x} must also be listed in STRIPPED_GONE"
+            );
+        }
+        assert!(stripped_gone_of(0x5dc3_b259_8662_2949));
+        assert!(!loops_open_of(0x5dc3_b259_8662_2949));
+
+        // NVIDIA wave-pair-first route only activates for `922e1d0ee1e19a85` on NVIDIA.
+        assert!(nvidia_pair_first_of(NVIDIA_PAIR_FIRST, true));
+        assert!(!nvidia_pair_first_of(NVIDIA_PAIR_FIRST, false));
+        assert!(!nvidia_pair_first_of(0x191e_caed_66ee_a3b1, true));
+
+        // Ultra GI full-res reflection LDS overrides.
+        assert_eq!(lds_rule(8512, 0x425f_4f8e_ab8c_7578), Some(4608));
+        assert_eq!(lds_rule(9728, 0x4a91_3b36_d8c4_f41d), Some(4608));
+        assert_eq!(lds_rule(8512, 0), None);
     }
 }

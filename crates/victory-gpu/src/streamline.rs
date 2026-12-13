@@ -342,6 +342,40 @@ static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
 static DLSS_READY: AtomicBool = AtomicBool::new(false);
 static DLSS_RR_READY: AtomicBool = AtomicBool::new(false);
 static FG_READY: AtomicBool = AtomicBool::new(false);
+/// Single-atomic fast-path flag checked in `draw.rs` compute dispatch hooks to
+/// capture the title camera (`71883e40620a567a`) for Streamline DLSS-G (#3838).
+static FG_CAMERA_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// `VICTORY_SLFG_NO_CAMERA=1`: escape hatch giving Streamline DLSS-G identity
+/// clip-to-clip transforms and origin camera axes instead of the title's camera (#3838).
+fn slfg_no_camera() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let on = std::env::var("VICTORY_SLFG_NO_CAMERA").ok().is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        });
+        if on {
+            tracing::info!(
+                "Streamline: the title's camera is not given to frame generation (VICTORY_SLFG_NO_CAMERA)"
+            );
+        }
+        on
+    })
+}
+
+fn refresh_fg_camera_wanted() {
+    FG_CAMERA_WANTED.store(FG_READY.load(Acquire) && !slfg_no_camera(), Release);
+}
+
+/// Fast single-atomic check for `draw.rs`: whether Streamline DLSS-G wants the
+/// title camera captured from `TemporalResolve2_Opaque_FrameStatistics` (#3838).
+#[inline]
+pub(crate) fn fg_camera_wanted() -> bool {
+    FG_CAMERA_WANTED.load(Relaxed)
+}
 /// Last upscaler render & output sizes packed as `[rw<<32|rh, ow<<32|oh]` for the F9 overlay.
 static DISPATCH_SIZES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -1252,6 +1286,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             queue = proxied_queue(sl, device);
         }
         FG_READY.store(have && queue.is_some(), Release);
+        refresh_fg_camera_wanted();
         if !(have && queue.is_some()) {
             tracing::warn!("DLSS Frame Generation stays off: the device hand-over to Streamline did not complete");
         }
@@ -1326,6 +1361,7 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
     if code != 0 || raw.is_null() || raw == factory.as_raw() {
         tracing::warn!("Streamline: the DXGI factory was not upgraded: {} ({code})", abi::result_name(code));
         FG_READY.store(false, Release);
+        refresh_fg_camera_wanted();
         return None;
     }
     // SAFETY: the proxy's reference, now ours.
@@ -1342,6 +1378,7 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
         tracing::info!("Streamline: our swap chain is Streamline's proxy; DLSS Frame Generation can run on its presents");
     } else {
         FG_READY.store(false, Release);
+        refresh_fg_camera_wanted();
         tracing::warn!(
             error = error.map(|e| e.to_string()).unwrap_or_default(),
             "Streamline: the swap chain could not be made through the proxy; made as before, frame generation off"
@@ -1423,6 +1460,9 @@ pub fn upscale(up: &Upscale) -> Taken {
     let asked = crate::list::external(
         up.list,
         Box::new(move |host| {
+            if up.camera.reset {
+                crate::rr::reset_guides(Some(crate::frame::current() + 1));
+            }
             if framegen && !snapshot {
                 note(host, &up, id, false);
             }
@@ -1492,9 +1532,10 @@ fn note(host: &crate::host::HostList, up: &Upscale, id: u64, snapshot: bool) {
     } else {
         (Source::Host(depth), Source::Host(motion))
     };
+    let view = (!slfg_no_camera()).then(crate::rr::latest_view).flatten();
     let mut pending = pending();
     pending.retain(|n| id.saturating_sub(n.id) < 16);
-    pending.push(Noted { id, depth, motion, camera: up.camera, frame_ms: up.frame_ms });
+    pending.push(Noted { id, depth, motion, camera: up.camera, view, frame_ms: up.frame_ms });
     drop(pending);
     host.mark_upscale(id);
 }
@@ -1630,6 +1671,7 @@ struct Noted {
     depth: Source,
     motion: Source,
     camera: plan::Camera,
+    view: Option<crate::rr::View>,
     frame_ms: f32,
 }
 
@@ -1770,6 +1812,9 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
     } else {
         None
     };
+    if camera.reset {
+        crate::rr::reset_guides(Some(crate::frame::current() + 1));
+    }
     let rr_recorded = if crate::rr::ready() {
         if let Some(guides) = crate::rr::capture_frame(
             host,
@@ -1862,7 +1907,9 @@ fn fsr_evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         tracing::warn!(id, "FSR upscaling: the upscaling was not recorded: {why} (the output keeps what it had)");
         false
     };
-    let used = |i: usize| !up.resources[i].0.is_null() && (i != EXPOSURE || camera.flags & plan::FFX_AUTO_EXPOSURE == 0);
+    let auto_exposure =
+        camera.flags & plan::FFX_AUTO_EXPOSURE != 0 && !fsr_upscale::without_auto_exposure();
+    let used = |i: usize| !up.resources[i].0.is_null() && (i != EXPOSURE || !auto_exposure);
     let mut textures: Textures = Default::default();
     for i in [COLOUR, DEPTH, MOTION, EXPOSURE, REACTIVE, 5, OUTPUT] {
         if !used(i) {
@@ -2664,11 +2711,215 @@ pub(crate) struct Planes<'a> {
     pub size: [u32; 2],
 }
 
+/// Double-precision 4x4 row-vector matrix for DLSS-G clip-to-clip transforms (#3838).
+type M4 = [[f64; 4]; 4];
+
+fn mul_m4(a: &M4, b: &M4) -> M4 {
+    std::array::from_fn(|i| {
+        std::array::from_fn(|j| (0..4).map(|k| a[i][k] * b[k][j]).sum())
+    })
+}
+
+fn single_m4(m: &M4) -> abi::Float4x4 {
+    std::array::from_fn(|i| std::array::from_fn(|j| m[i][j] as f32))
+}
+
+/// A title camera in `f64` for Streamline DLSS-G (#3838). Row-vector
+/// convention: translation in row 3, camera looks down its negative z axis.
+#[derive(Clone, Copy)]
+struct FgView {
+    to_world: M4,
+    from_world: M4,
+    to_clip: M4,
+    from_clip: M4,
+    near: f32,
+    far: f32,
+    fov: f32,
+    aspect: f32,
+}
+
+impl FgView {
+    /// Builds an [`FgView`] from the title's captured [`crate::rr::View`] and
+    /// the upscaler's ordered [`plan::Camera`], validating finite unit
+    /// orthogonal axes and a valid perspective frustum.
+    fn of_rr_view(rr_view: &crate::rr::View, camera: &plan::Camera) -> Option<FgView> {
+        let m = rr_view.view_to_world;
+        let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
+        let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        if ![right, up, back, at].iter().flatten().all(|v| v.is_finite()) {
+            return None;
+        }
+        let unit = |a: [f64; 3]| (dot(a, a) - 1.0).abs() < 0.02;
+        let square = |a: [f64; 3], b: [f64; 3]| dot(a, b).abs() < 0.02;
+        if !(unit(right)
+            && unit(up)
+            && unit(back)
+            && square(right, up)
+            && square(up, back)
+            && square(back, right))
+        {
+            return None;
+        }
+        if camera.render[0] == 0 || camera.render[1] == 0 {
+            return None;
+        }
+        let (near, far) = (
+            f64::from(camera.near.min(camera.far)),
+            f64::from(camera.near.max(camera.far)),
+        );
+        let fov = f64::from(camera.fov_y);
+        let aspect = f64::from(camera.render[0]) / f64::from(camera.render[1]);
+        if !(near > 0.0
+            && far > near
+            && far.is_finite()
+            && fov > 0.01
+            && fov < 3.1
+            && aspect > 0.1
+            && aspect < 10.0)
+        {
+            return None;
+        }
+        let to_world = [
+            [right[0], right[1], right[2], 0.0],
+            [up[0], up[1], up[2], 0.0],
+            [back[0], back[1], back[2], 0.0],
+            [at[0], at[1], at[2], 1.0],
+        ];
+        let from_world = [
+            [right[0], up[0], back[0], 0.0],
+            [right[1], up[1], back[1], 0.0],
+            [right[2], up[2], back[2], 0.0],
+            [-dot(at, right), -dot(at, up), -dot(at, back), 1.0],
+        ];
+        let (sx, sy) = (1.0 / ((fov / 2.0).tan() * aspect), 1.0 / (fov / 2.0).tan());
+        let (a, b) = if camera.depth_inverted() {
+            (near / (far - near), near * far / (far - near))
+        } else {
+            (far / (near - far), near * far / (near - far))
+        };
+        let to_clip = [
+            [sx, 0.0, 0.0, 0.0],
+            [0.0, sy, 0.0, 0.0],
+            [0.0, 0.0, a, -1.0],
+            [0.0, 0.0, b, 0.0],
+        ];
+        let from_clip = [
+            [1.0 / sx, 0.0, 0.0, 0.0],
+            [0.0, 1.0 / sy, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0 / b],
+            [0.0, 0.0, -1.0, a / b],
+        ];
+        Some(FgView {
+            to_world,
+            from_world,
+            to_clip,
+            from_clip,
+            near: near as f32,
+            far: far as f32,
+            fov: fov as f32,
+            aspect: aspect as f32,
+        })
+    }
+
+    /// This camera's clip space to `other`'s (`from_clip * to_world * other.from_world * other.to_clip`).
+    fn clip_to_clip_of(&self, other: &FgView) -> M4 {
+        mul_m4(
+            &mul_m4(&mul_m4(&self.from_clip, &self.to_world), &other.from_world),
+            &other.to_clip,
+        )
+    }
+
+    /// World-space `[right, up, forward, position]`.
+    fn axes(&self) -> [[f32; 3]; 4] {
+        let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
+        [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FgCamera {
+    view: FgView,
+    earlier: Option<FgView>,
+}
+
+/// The camera of the last frame given to Streamline DLSS-G: `None` when the
+/// previous present had no usable frame or was reset, `Some(None)` when the
+/// previous frame had no captured camera (#3838).
+static SL_EARLIER: Mutex<Option<Option<FgView>>> = Mutex::new(None);
+
+/// Advances the Streamline DLSS-G camera history and reports whether history
+/// must start anew (`anew`: first frame, or transition between `Some` and `None`).
+fn fg_camera_step(
+    previous: Option<Option<FgView>>,
+    now: Option<FgView>,
+) -> (Option<FgCamera>, bool) {
+    let anew = previous.map(|earlier| earlier.is_some()) != Some(now.is_some());
+    (
+        now.map(|view| FgCamera {
+            view,
+            earlier: previous.flatten(),
+        }),
+        anew,
+    )
+}
+
+/// Applies real camera matrices and world axes to Streamline `constants` when
+/// finite (#3838), falling back cleanly to the dispatch projection + identity
+/// transforms otherwise. Returns whether real camera constants were populated.
+fn apply_fg_camera(
+    constants: &mut abi::Constants,
+    fg_camera: Option<&FgCamera>,
+    anew: bool,
+) -> bool {
+    if anew {
+        constants.reset = abi::TRUE;
+    }
+    let Some(fg_camera) = fg_camera else {
+        return false;
+    };
+    let view = &fg_camera.view;
+    let to_clip = single_m4(&view.to_clip);
+    let from_clip = single_m4(&view.from_clip);
+    let (clip_to_prev_clip, prev_clip_to_clip) = match fg_camera.earlier.as_ref() {
+        Some(earlier) => (
+            single_m4(&view.clip_to_clip_of(earlier)),
+            single_m4(&earlier.clip_to_clip_of(view)),
+        ),
+        None => (plan::IDENTITY, plan::IDENTITY),
+    };
+    let axes = view.axes();
+    let finite = [to_clip, from_clip, clip_to_prev_clip, prev_clip_to_clip]
+        .iter()
+        .flatten()
+        .flatten()
+        .chain(axes.iter().flatten())
+        .all(|v| v.is_finite());
+    if !finite {
+        return false;
+    }
+    let [right, up, forward, pos] = axes;
+    constants.camera_view_to_clip = to_clip;
+    constants.clip_to_camera_view = from_clip;
+    constants.clip_to_prev_clip = clip_to_prev_clip;
+    constants.prev_clip_to_clip = prev_clip_to_clip;
+    constants.camera_right = right;
+    constants.camera_up = up;
+    constants.camera_fwd = forward;
+    constants.camera_pos = pos;
+    constants.camera_near = view.near;
+    constants.camera_far = view.far;
+    constants.camera_fov = view.fov;
+    constants.camera_aspect_ratio = view.aspect;
+    true
+}
+
 /// What [`present_begins`] began, for [`present_ends`].
 pub(crate) struct Presenting {
     token: *mut abi::FrameToken,
     frame: u32,
     snapshot: Option<Arc<FgSnapshot>>,
+    continuous: bool,
 }
 
 /// Accepts `SL_RESULT_OK` (0) and `eWarnOutOfVRAM` (39) for DLSS-G calls: under
@@ -2695,18 +2946,45 @@ pub(crate) fn dlssg_vsync_supported() -> Option<bool> {
 /// Requests a clean 2-frame `DLSSG_OFF` (frame N) -> `DLSSG_ON` (frame N+1)
 /// rearm cycle without calling `slDLSSGSetOptions` twice in one frame (#227).
 static REARM_PENDING: AtomicBool = AtomicBool::new(false);
+/// Brief post-rearm grace window (5 presents) so Alt-Tab recovery does not
+/// flicker the F9 overlay to 1x while Streamline restarts generation (#157).
+static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
+/// Sliding window of the last 8 valid Streamline `num_frames_actually_presented`
+/// counts, one per byte, so status readouts need no extra SDK call or lock.
+static SL_PRESENTS: AtomicU64 = AtomicU64::new(0);
+/// Tracks whether the previous present had a reset/transition so [`SL_PRESENTS`]
+/// discards the transitional interval.
+static SL_SKIP_PREVIOUS: AtomicBool = AtomicBool::new(true);
 /// Consecutive active FG frames where `num_frames_actually_presented == 1`.
 static STUCK_1X_RUN: AtomicU32 = AtomicU32::new(0);
 /// Number of consecutive active stuck-1x frames before scheduling a rearm.
 const STUCK_1X_THRESHOLD: u32 = 120;
 
+/// Streamline reports the preceding present. Clear the old history on a reset
+/// and discard the reset present itself when its count arrives.
+fn continuous_interval(skip_previous: &AtomicBool, reset: bool) -> bool {
+    !skip_previous.swap(reset, Relaxed) && !reset
+}
+
+fn recent_presents(previous: u64, continuous: bool, state: Option<(u32, u32)>) -> u64 {
+    match state {
+        Some((0, n @ 1..=255)) if continuous => (previous << 8) | u64::from(n),
+        _ => 0,
+    }
+}
+
+/// Recent Streamline `num_frames_actually_presented` average across up to the
+/// last 8 continuous frames (`None` while waiting for samples).
+#[allow(dead_code)] // Exposed for diagnostics/settings readouts
+pub(crate) fn dlssg_recent_presents() -> u64 {
+    SL_PRESENTS.load(Relaxed)
+}
+
 /// Notifies Streamline DLSS-G that the game window regained focus (`WM_ACTIVATE`
 /// active), scheduling a clean 2-frame off -> on rearm on the next present if
 /// DLSS-G is active.
 pub fn notify_focus_gained() {
-    if fg_ready() {
-        REARM_PENDING.store(true, Release);
-    }
+    dlssg_rearm();
 }
 
 /// Records `is_vsync_support_available` from `slDLSSGGetState` and logs changes.
@@ -2741,6 +3019,8 @@ fn track_stuck_1x(presented: u32, status: u32) -> bool {
 pub(crate) fn dlssg_rearm() {
     if fg_ready() {
         REARM_PENDING.store(true, Release);
+        REARM_GRACE.store(5, Relaxed);
+        *PACE_LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -2809,11 +3089,12 @@ pub(crate) fn present_begins_with(
         latest
             .as_ref()
             .filter(|n| n.id > PRESENTED_ID.load(Relaxed))
-            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
+            .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera, n.view))
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let mut snapshot = None;
-    let on = if let Some((id, depth, motion, camera)) = fresh {
+    let mut constants_reset = false;
+    let on = if let Some((id, depth, motion, camera, rr_view)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
         if let Source::Snapshot(copy, _) = &depth {
             snapshot = Some(copy.clone());
@@ -2822,7 +3103,21 @@ pub(crate) fn present_begins_with(
         // (Frame generation reads the camera's planes and matrices: the
         // nearer plane is the near one, whichever way the title names them.)
         let camera = camera.planes_in_order();
-        let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+        let fg_view = if slfg_no_camera() {
+            None
+        } else {
+            rr_view.as_ref().and_then(|v| FgView::of_rr_view(v, &camera))
+        };
+        let previous = {
+            let mut earlier = SL_EARLIER.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = if camera.reset { None } else { *earlier };
+            *earlier = Some(fg_view);
+            prev
+        };
+        let (fg_camera, anew) = fg_camera_step(previous, fg_view);
+        let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+        let has_camera = apply_fg_camera(&mut constants, fg_camera.as_ref(), anew);
+        constants_reset = constants.reset != abi::FALSE;
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         if code != 0 {
@@ -2896,6 +3191,7 @@ pub(crate) fn present_begins_with(
             back_buffer = ?planes.size,
             interface_plane = planes.overlay.is_some(),
             interface_free_copy = hudless.is_some(),
+            camera = has_camera,
             depth_state = format_args!("{:#x}", resources[0].0.state),
             motion_state = format_args!("{:#x}", resources[1].0.state),
             near = constants.camera_near,
@@ -2908,6 +3204,7 @@ pub(crate) fn present_begins_with(
         );
         code == 0
     } else {
+        *SL_EARLIER.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if calls.framegen_on {
             // No upscaling this frame (a menu, a load): what was tagged may
             // no longer hold what it did.
@@ -2937,6 +3234,9 @@ pub(crate) fn present_begins_with(
         on = false;
         tracing::info!(frame, "DLSS Frame Generation: 2-frame rearm (turning off for this frame)");
     }
+    if !on {
+        *SL_EARLIER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     // (Switched on again with more generated frames: [`FG_RAISE`].)
     let raise = on && calls.framegen_on && FG_RAISE.swap(false, Relaxed);
     // (And when the back buffer's size changed since frame generation was
@@ -2946,7 +3246,8 @@ pub(crate) fn present_begins_with(
     if resized {
         tracing::info!(size = ?planes.size, "DLSS Frame Generation: the back buffer's size changed; told again");
     }
-    if on != calls.framegen_on || raise || resized {
+    let switched = on != calls.framegen_on || raise || resized;
+    if switched {
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         if on {
             // How many it can make (1 without Multi Frame Generation).
@@ -2992,9 +3293,15 @@ pub(crate) fn present_begins_with(
             FG_COLOR.store(color, Relaxed);
             if !on {
                 STUCK_1X_RUN.store(0, Relaxed);
+                SL_PRESENTS.store(0, Relaxed);
+                SL_SKIP_PREVIOUS.store(true, Relaxed);
             }
         }
     }
+    let continuous = continuous_interval(
+        &SL_SKIP_PREVIOUS,
+        !calls.framegen_on || switched || constants_reset,
+    );
     if calls.framegen_on {
         FG_ON.fetch_add(1, Relaxed);
         // What it takes of the card's memory: before its first present and
@@ -3017,7 +3324,12 @@ pub(crate) fn present_begins_with(
     drop(calls);
     mark(abi::PRESENT_START);
     spent(T_BEFORE, began);
-    Some(Presenting { token, frame, snapshot })
+    Some(Presenting {
+        token,
+        frame,
+        snapshot,
+        continuous,
+    })
 }
 
 // Since the last frame-rate line, microseconds: on the presenting thread
@@ -3086,6 +3398,41 @@ fn pace_signal() {
     }
 }
 
+/// Persistent Win32 auto-reset event handle for event-driven [`FG_PACE_FENCE`] waits.
+struct PaceEvent(windows::Win32::Foundation::HANDLE);
+
+// SAFETY: Win32 event HANDLE is free-threaded and kept for process lifetime in OnceLock.
+unsafe impl Send for PaceEvent {}
+// SAFETY: as above.
+unsafe impl Sync for PaceEvent {}
+
+static FG_PACE_EVENT: OnceLock<Option<PaceEvent>> = OnceLock::new();
+
+fn pace_event() -> Option<windows::Win32::Foundation::HANDLE> {
+    FG_PACE_EVENT
+        .get_or_init(|| {
+            // SAFETY: unnamed auto-reset event initially non-signaled.
+            unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }
+                .ok()
+                .filter(|h| !h.is_invalid())
+                .map(PaceEvent)
+        })
+        .as_ref()
+        .map(|e| e.0)
+}
+
+/// Whole-millisecond timeout for the event-driven pacer wait, capped at 250 ms.
+/// Returns `None` for sub-millisecond remainders (< 1 ms) so we never force a
+/// >= 1 ms blocking kernel wait that overshoots the deadline.
+fn pacer_wait_ms(remaining: std::time::Duration) -> Option<u32> {
+    let ms = remaining.as_millis();
+    if ms == 0 {
+        None
+    } else {
+        Some(ms.min(250) as u32)
+    }
+}
+
 /// Waits for the card to have made the previous present's generated work
 /// before this present's steps start (N23), bounded by [`plan::anchor_wait_cap`]
 /// so the title's own picture stays strictly ahead of its next present at 2x,
@@ -3113,13 +3460,41 @@ fn pace_present() {
     let each = FG_FRAMES_ASKED.load(Relaxed).max(1);
     let cap = plan::anchor_wait_cap(interval, each);
     let since = std::time::Instant::now();
+    let event = pace_event();
+    let mut armed = false;
     loop {
         // SAFETY: the fence is live.
-        let made = unsafe { fence.GetCompletedValue() } >= value;
-        if made || since.elapsed() >= cap {
+        if unsafe { fence.GetCompletedValue() } >= value {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_micros(500));
+        let Some(remaining) = cap.checked_sub(since.elapsed()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        if let Some(ms) = pacer_wait_ms(remaining) {
+            if let Some(ev) = event {
+                if !armed {
+                    // Clear any stale signal left by an earlier timed-out wait before arming.
+                    // SAFETY: valid Win32 auto-reset event handle and live fence.
+                    let _ = unsafe { windows::Win32::System::Threading::ResetEvent(ev) };
+                    armed = unsafe { fence.SetEventOnCompletion(value, ev) }.is_ok();
+                }
+                if armed {
+                    // SAFETY: live fence.
+                    if unsafe { fence.GetCompletedValue() } >= value {
+                        break;
+                    }
+                    // SAFETY: valid Win32 event handle.
+                    unsafe { windows::Win32::System::Threading::WaitForSingleObject(ev, ms) };
+                    continue;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_micros(500));
+        } else {
+            std::hint::spin_loop();
+        }
     }
 }
 
@@ -3150,7 +3525,7 @@ unsafe extern "C" fn present_error(error: *const i32) {
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
-    let Some(Presenting { token, frame, snapshot }) = presenting else { return };
+    let Some(Presenting { token, frame, snapshot, continuous }) = presenting else { return };
     snapshot_presented(snapshot.as_deref());
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
@@ -3175,6 +3550,12 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         // SAFETY: a structure to fill, no options (no estimate asked).
         let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
         spent(T_STATE, asked);
+        let state_sample =
+            dlssg_result_ok(code).then_some((state.status, state.num_frames_actually_presented));
+        SL_PRESENTS.store(
+            recent_presents(SL_PRESENTS.load(Relaxed), continuous, state_sample),
+            Relaxed,
+        );
         if dlssg_result_ok(code) {
             if code == abi::RESULT_OUT_OF_VRAM {
                 once!(
@@ -3189,10 +3570,21 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             record_vsync_support(state.is_vsync_support_available);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
-            if state.num_frames_actually_presented > 1 {
-                crate::overlay::perf::presented_more(u64::from(
-                    state.num_frames_actually_presented - 1,
-                ));
+            // Count only frames Streamline actually generated, with a brief 5-present
+            // post-rearm grace window so Alt-Tab recovery does not flicker to 1x (#157).
+            let grace = REARM_GRACE
+                .fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)))
+                .unwrap_or(0);
+            let extra = if state.num_frames_actually_presented >= 2 {
+                REARM_GRACE.store(0, Relaxed);
+                state.num_frames_actually_presented - 1
+            } else if state.status == 0 && grace > 0 {
+                FG_FRAMES_ASKED.load(Relaxed)
+            } else {
+                0
+            };
+            if extra > 0 {
+                crate::overlay::perf::presented_more(u64::from(extra));
             }
             if track_stuck_1x(state.num_frames_actually_presented, state.status) {
                 tracing::warn!(
@@ -3228,6 +3620,10 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
 /// Our swap chain's buffers are about to be made again: frame generation is
 /// off until the next present with an upscaling (Streamline asks so).
 pub(crate) fn resizing() {
+    *SL_EARLIER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *PACE_LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    SL_PRESENTS.store(0, Relaxed);
+    SL_SKIP_PREVIOUS.store(true, Relaxed);
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return;
     }
@@ -3279,6 +3675,8 @@ fn shut_down() -> Option<String> {
     for ready in [&FG_READY, &DLSS_READY, &DLSS_RR_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
         ready.store(false, Release);
     }
+    refresh_fg_camera_wanted();
+    *SL_EARLIER.lock().unwrap_or_else(|e| e.into_inner()) = None;
     crate::rr::refresh_enabled();
     crate::rr::release_guides();
     *lock(&SUBMITTED) = None;
@@ -3436,6 +3834,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                 depth: Source::Fixed(depth.clone(), SHADER_READ),
                 motion: Source::Fixed(motion.clone(), SHADER_READ),
                 camera,
+                view: None,
                 frame_ms: 16.7,
             });
             if let Some(copy) = &copy {
@@ -3666,6 +4065,7 @@ mod tests {
                 reset: false,
                 flags: 0,
             },
+            view: None,
             frame_ms: 16.0,
         });
         let under_recording = fg_snapshot(&device, [&depth, &motion]).unwrap();
@@ -3744,5 +4144,127 @@ mod tests {
         assert_eq!(sanitize_pre_exposure(2.5), 2.5);
         note_dispatch_sizes([1707, 960], [2560, 1440]);
         assert_eq!(dispatch_sizes(), Some([1707, 960, 2560, 1440]));
+    }
+
+    #[test]
+    fn pacer_wait_ms_sub_ms_remainder_does_not_round_up_to_one_ms() {
+        use std::time::Duration;
+        assert_eq!(pacer_wait_ms(Duration::ZERO), None);
+        assert_eq!(pacer_wait_ms(Duration::from_micros(1)), None);
+        assert_eq!(pacer_wait_ms(Duration::from_micros(999)), None);
+        assert_eq!(pacer_wait_ms(Duration::from_millis(1)), Some(1));
+        assert_eq!(pacer_wait_ms(Duration::from_micros(15_900)), Some(15));
+        assert_eq!(pacer_wait_ms(Duration::from_millis(500)), Some(250));
+    }
+
+    #[test]
+    fn continuous_interval_and_recent_presents_window() {
+        let skip = AtomicBool::new(true);
+        // First frame after reset is skipped even if reset == false.
+        assert!(!continuous_interval(&skip, false));
+        // Subsequent steady frames are continuous.
+        assert!(continuous_interval(&skip, false));
+        let h1 = recent_presents(0, true, Some((0, 2)));
+        assert_eq!(h1, 2);
+        let h2 = recent_presents(h1, true, Some((0, 4)));
+        assert_eq!(h2, (2 << 8) | 4);
+        // A reset frame clears both the current interval and the next interval.
+        assert!(!continuous_interval(&skip, true));
+        assert_eq!(recent_presents(h2, false, Some((0, 2))), 0);
+        assert!(!continuous_interval(&skip, false));
+        assert!(continuous_interval(&skip, false));
+        // Non-zero status clears history.
+        assert_eq!(recent_presents(h2, true, Some((2, 2))), 0);
+    }
+
+    #[test]
+    fn fg_camera_moving_point_maps_and_round_trips_clip_to_clip() {
+        const NEAR: f32 = 0.2;
+        const FAR: f32 = 900.0;
+        const FOV_RAD: f32 = std::f32::consts::FRAC_PI_3;
+        let base_camera = plan::Camera {
+            jitter: [0.0, 0.0],
+            motion_scale: [1280.0, 720.0],
+            render: [1280, 720],
+            output: [1920, 1080],
+            near: NEAR,
+            far: FAR,
+            fov_y: FOV_RAD,
+            reset: false,
+            flags: plan::FFX_DEPTH_INVERTED | plan::FFX_HIGH_DYNAMIC_RANGE,
+        };
+        let make_view = |at: [f32; 3], yaw: f32| -> FgView {
+            let (s, c) = yaw.sin_cos();
+            let v2w = [
+                [c, 0.0, -s, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [s, 0.0, c, 0.0],
+                [at[0], at[1], at[2], 1.0],
+            ];
+            let rr_view = crate::rr::View {
+                world_to_view: plan::IDENTITY,
+                view_to_world: v2w,
+                position: at,
+                scale: [1.0, 1.0],
+            };
+            FgView::of_rr_view(&rr_view, &base_camera).expect("valid camera")
+        };
+        let seen = |view: &FgView, pt: [f64; 3]| -> [f64; 3] {
+            let p = [pt[0], pt[1], pt[2], 1.0];
+            let mul_v = |m: &M4, v: [f64; 4]| {
+                [0, 1, 2, 3].map(|j| (0..4).map(|k| v[k] * m[k][j]).sum::<f64>())
+            };
+            let clip = mul_v(&view.to_clip, mul_v(&view.from_world, p));
+            [clip[0] / clip[3], clip[1] / clip[3], clip[2] / clip[3]]
+        };
+        let through = |m: &abi::Float4x4, v: [f64; 3]| -> [f64; 3] {
+            let p = [v[0], v[1], v[2], 1.0];
+            let out = [0, 1, 2, 3].map(|j| (0..4).map(|k| p[k] * f64::from(m[k][j])).sum::<f64>());
+            [out[0] / out[3], out[1] / out[3], out[2] / out[3]]
+        };
+
+        let earlier = make_view([10.0, 2.0, 5.0], 0.10);
+        let now = make_view([10.6, 2.0, 4.1], 0.14);
+        let (fg_cam, anew) = fg_camera_step(Some(Some(earlier)), Some(now));
+        assert!(!anew);
+        let mut constants = base_camera.constants([1.0, 1.0], [1.0, 1.0]);
+        assert!(apply_fg_camera(&mut constants, fg_cam.as_ref(), anew));
+        assert_ne!(constants.clip_to_prev_clip, plan::IDENTITY);
+        assert_eq!(constants.reset, abi::FALSE);
+
+        let point = [12.0, 3.0, -20.0];
+        let (was, is) = (seen(&earlier, point), seen(&now, point));
+        assert!(is[0].abs() < 1.0 && is[1].abs() < 1.0 && (0.0..1.0).contains(&is[2]));
+        assert!((was[0] - is[0]).abs() > 0.01);
+        for (got, want) in through(&constants.clip_to_prev_clip, is).into_iter().zip(was) {
+            assert!((got - want).abs() < 1e-3, "clip_to_prev_clip: {got} vs {want}");
+        }
+        for (got, want) in through(&constants.prev_clip_to_clip, was).into_iter().zip(is) {
+            assert!((got - want).abs() < 1e-3, "prev_clip_to_clip: {got} vs {want}");
+        }
+        assert_eq!(constants.camera_pos, [10.6, 2.0, 4.1]);
+        assert_eq!(constants.camera_up, [0.0, 1.0, 0.0]);
+        assert!((constants.camera_right[0] - 0.14f32.cos()).abs() < 1e-6);
+        assert!((constants.camera_fwd[2] + 0.14f32.cos()).abs() < 1e-6);
+        assert_eq!(constants.camera_view_to_clip[2][3], -1.0);
+
+        // First frame & Some <-> None transitions mark anew (reset = TRUE) with identity transforms.
+        let (first_cam, first_anew) = fg_camera_step(None, Some(now));
+        assert!(first_anew && first_cam.is_some_and(|c| c.earlier.is_none()));
+        let mut c_first = base_camera.constants([1.0, 1.0], [1.0, 1.0]);
+        assert!(apply_fg_camera(&mut c_first, first_cam.as_ref(), first_anew));
+        assert_eq!(c_first.reset, abi::TRUE);
+        assert_eq!(c_first.clip_to_prev_clip, plan::IDENTITY);
+        assert_eq!(c_first.prev_clip_to_clip, plan::IDENTITY);
+
+        let (gone_cam, gone_anew) = fg_camera_step(Some(Some(now)), None);
+        assert!(gone_anew && gone_cam.is_none());
+        let mut c_gone = base_camera.constants([1.0, 1.0], [1.0, 1.0]);
+        assert!(!apply_fg_camera(&mut c_gone, gone_cam.as_ref(), gone_anew));
+        assert_eq!(c_gone.reset, abi::TRUE);
+        assert_eq!(c_gone.clip_to_prev_clip, plan::IDENTITY);
+
+        let (steady_none, none_anew) = fg_camera_step(Some(None), None);
+        assert!(!none_anew && steady_none.is_none());
     }
 }

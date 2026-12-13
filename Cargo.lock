@@ -749,6 +749,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+ "tracing",
  "tracing-subscriber",
 ]
 
@@ -799,6 +800,7 @@ dependencies = [
  "tracing",
  "victory-core",
  "victory-formats",
+ "victory-game",
  "victory-gpu",
  "victory-loader",
  "victory-pe",

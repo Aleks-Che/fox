@@ -37,6 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindow
 
 use crate::modules::gameinput;
 use crate::modules::gameinput::menumouse::{self, UiMode};
+use crate::vehicle::Seat;
 
 /// The build these RVAs belong to (preferred base `0x140000000`).
 pub const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
@@ -53,6 +54,9 @@ pub struct NativeActionSettings {
     pub switch_shoulder: u8,
     pub dive: u8,
     pub vehicle_aim: u8,
+    /// Reserved by pilot flight bindings (suppresses native wheel up/down while flying).
+    pub reserve_wheel_up: bool,
+    pub reserve_wheel_down: bool,
 }
 
 impl Default for NativeActionSettings {
@@ -65,6 +69,8 @@ impl Default for NativeActionSettings {
             switch_shoulder: b'X',
             dive: 0x11,        // VK_CONTROL
             vehicle_aim: 0x02, // VK_RBUTTON
+            reserve_wheel_up: false,
+            reserve_wheel_down: false,
         }
     }
 }
@@ -147,11 +153,15 @@ const CLASS_THRESHOLD: u64 = 0x065b_4f20;
 /// Sentinel for "no second source" in a 12-byte mapping source entry.
 const NO_SOURCE: u32 = 0xf000;
 
-/// Pad stick sources (`0x3010..=0x3013`).
+/// Pad stick & trigger sources (`0x3009`, `0x300c`, `0x3010..=0x3013`).
 const LEFT_X: u32 = 0x3010;
 const LEFT_Y: u32 = 0x3011;
 const RIGHT_X: u32 = 0x3012;
 const RIGHT_Y: u32 = 0x3013;
+const LEFT_TRIGGER: u32 = 0x3009;
+const RIGHT_TRIGGER: u32 = 0x300c;
+const HASH_SCRIPT_LT: u32 = joaat("INPUT_SCRIPT_LT");
+const HASH_SCRIPT_RT: u32 = joaat("INPUT_SCRIPT_RT");
 
 /// Button copy sources (`0x1020..=0x1028`) and analog combo sources (`0x2200..=0x2208`).
 /// Never overlaps `0x1040`/`0x1041` (cursor buttons).
@@ -181,6 +191,61 @@ const HASH_VEH_BOAT_AIM: u32 = 0x92f5_f01e;
 
 // The radio station list also suppresses normal camera look.
 const RADIO_STICK_HASH: u32 = 0x69cf_4b1f;
+
+// Offsets into the title's `0x3000..0x300f` pad sources (VODKA `#920`,
+// GPL-3.0-or-later). Follow the title's active controller layout so keyboard
+// controls and dynamic keycaps stay accurate under FPS/Alternate presets.
+const FOOT: &[(u32, u8)] = &[
+    (joaat("INPUT_SPRINT"), 6),       // A
+    (joaat("INPUT_RELOAD"), 5),       // B
+    (joaat("INPUT_JUMP"), 7),         // X
+    (joaat("INPUT_DUCK"), 10),        // L3
+    (joaat("INPUT_COVER"), 11),       // RB
+    (joaat("INPUT_AIM"), 9),          // LT
+    (joaat("INPUT_ATTACK"), 12),      // RT
+    (joaat("INPUT_ENTER"), 4),        // Y
+    (joaat("INPUT_LOOK_BEHIND"), 13), // R3
+];
+const DRIVING: &[(u32, u8)] = &[
+    (joaat("INPUT_VEH_HORN"), 10),
+    (joaat("INPUT_VEH_HANDBRAKE"), 6),
+    (joaat("INPUT_VEH_EXIT"), 4),
+    (joaat("INPUT_VEH_ACCELERATE"), 12),
+    (joaat("INPUT_VEH_BRAKE"), 9),
+    (joaat("INPUT_VEH_ATTACK"), 11),
+];
+const CAR: &[(u32, u8)] = &[
+    (joaat("INPUT_VEH_CAR_ACCELERATE"), 12),
+    (joaat("INPUT_VEH_CAR_BRAKE"), 9),
+    (joaat("INPUT_VEH_CAR_ATTACK"), 11),
+];
+const BOAT: &[(u32, u8)] = &[
+    (joaat("INPUT_VEH_BOAT_ACCELERATE"), 12),
+    (joaat("INPUT_VEH_BOAT_BRAKE"), 9),
+    (joaat("INPUT_VEH_BOAT_ATTACK"), 11),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LayoutTarget {
+    source: u8,
+    specific: bool,
+}
+
+fn layout_target(seat: Option<Seat>, hash: u32) -> Option<LayoutTarget> {
+    let (common, specific) = match seat? {
+        Seat::None => (FOOT, &[][..]),
+        Seat::Driver => (DRIVING, CAR),
+        Seat::BoatDriver => (DRIVING, BOAT),
+        _ => return None,
+    };
+    let find = |table: &[(u32, u8)], specific| {
+        table
+            .iter()
+            .find(|&&(h, _)| h == hash)
+            .map(|&(_, source)| LayoutTarget { source, specific })
+    };
+    find(specific, true).or_else(|| find(common, false))
+}
 
 /// Minigame right-stick actions that require a steady positional 360-degree stick
 /// (dual-stick and single-stick lockpicking, car slimjim/hotwire, safe cracking,
@@ -443,6 +508,25 @@ impl WheelPulse {
         self.free_at = 0;
     }
 
+    fn poll_for(&mut self, now_ms: u64, cfg: NativeActionSettings) -> Option<WheelDir> {
+        // Forget claimed notches so leaving the pilot seat cannot replay them.
+        if cfg.reserve_wheel_up || cfg.reserve_wheel_down {
+            let reserved = |dir| match dir {
+                WheelDir::Up => cfg.reserve_wheel_up,
+                WheelDir::Down => cfg.reserve_wheel_down,
+            };
+            if (self.rest > 0 && cfg.reserve_wheel_up) || (self.rest < 0 && cfg.reserve_wheel_down)
+            {
+                self.rest = 0;
+            }
+            if self.active.is_some_and(|(dir, _)| reserved(dir)) {
+                self.active = None;
+            }
+            self.queue.retain(|&dir| !reserved(dir));
+        }
+        self.poll(now_ms)
+    }
+
     fn poll(&mut self, now_ms: u64) -> Option<WheelDir> {
         if let Some((dir, until)) = self.active {
             if now_ms < until {
@@ -503,6 +587,8 @@ pub(crate) fn clear_wheel() {
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static KBM_SUBSCRIBED: AtomicBool = AtomicBool::new(false);
 static STICK_CONTEXT: AtomicU8 = AtomicU8::new(StickContext::Idle as u8);
+static SCRIPT_TRIGGERS: AtomicBool = AtomicBool::new(false);
+static LAYOUT: AtomicU64 = AtomicU64::new(0);
 static FRAME_COUNT: AtomicU64 = AtomicU64::new(0);
 static FORCE_RESCAN: AtomicBool = AtomicBool::new(false);
 static SLOT_USES_BUTTON: [AtomicBool; SLOT_COUNT] = [const { AtomicBool::new(false) }; SLOT_COUNT];
@@ -521,7 +607,12 @@ struct CreatedMap {
 /// Mutable state owned exclusively by the `input_update` thread.
 #[derive(Default)]
 struct EngineState {
-    controls_len: usize,
+    controls_ptr: u64,
+    layout_seat: Option<Seat>,
+    layout_targets: Vec<Option<LayoutTarget>>,
+    wanted: Vec<bool>,
+    target_indices: Vec<usize>,
+    logged_layouts: [Option<PadLayout>; 3],
     minigame_ctls: Vec<u16>,
     camera_look_ctls: Vec<u16>,
     jump_ctl: Option<u16>,
@@ -547,6 +638,7 @@ pub(crate) enum StickContext {
     Idle,
     Minigame,
     Radio,
+    Inferred,
 }
 
 impl StickContext {
@@ -555,6 +647,7 @@ impl StickContext {
     fn resolve(code: u8, seat: impl FnOnce() -> crate::vehicle::Seat) -> Self {
         match code {
             c if c == Self::Minigame as u8 => Self::Minigame,
+            c if c == Self::Inferred as u8 => Self::Inferred,
             c if c == Self::Radio as u8 => {
                 if seat() == crate::vehicle::Seat::None {
                     Self::Minigame
@@ -569,6 +662,62 @@ impl StickContext {
 
 pub(crate) fn right_stick_context(seat: impl FnOnce() -> crate::vehicle::Seat) -> StickContext {
     StickContext::resolve(STICK_CONTEXT.load(Ordering::Acquire), seat)
+}
+
+/// True when both `INPUT_SCRIPT_LT` (`0x3009`) and `INPUT_SCRIPT_RT` (`0x300c`)
+/// are active on foot (e.g. safe drilling / partial-pressure minigames, `#667`).
+pub(crate) fn minigame_triggers_active() -> bool {
+    SCRIPT_TRIGGERS.load(Ordering::Acquire)
+}
+
+/// One coherent snapshot of the title's active controller button layout (`#920`).
+/// Each nibble stores `from ^ to` for source `0..14` so `0` is identity. Sources
+/// 14 and 15 (View and Menu) are never remapped. Tagged in the high byte by seat
+/// so a foot layout is never applied during a vehicle transition or vice versa.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PadLayout(u64);
+
+impl PadLayout {
+    fn tag(seat: Seat) -> u64 {
+        (seat as u64 + 1) << 56
+    }
+
+    fn for_seat(packed: u64, seat: Seat) -> Self {
+        if packed >> 56 == Self::tag(seat) >> 56 {
+            Self(packed ^ Self::tag(seat))
+        } else {
+            Self::default()
+        }
+    }
+
+    pub(crate) fn source(self, from: u8) -> u8 {
+        from ^ ((self.0 >> (4 * from)) & 15) as u8
+    }
+
+    fn set(&mut self, from: u8, to: u8) {
+        debug_assert!(from < 14 && to < 16);
+        let shift = 4 * from;
+        self.0 = (self.0 & !(15 << shift)) | (u64::from(from ^ to) << shift);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_routes(routes: &[(u8, u8)]) -> Self {
+        let mut result = Self::default();
+        for &(from, to) in routes {
+            result.set(from, to);
+        }
+        result
+    }
+}
+
+pub(crate) fn pad_layout(seat: Seat) -> PadLayout {
+    PadLayout::for_seat(LAYOUT.load(Ordering::Acquire), seat)
+}
+
+pub(crate) fn shoulder_bound() -> bool {
+    KBM_SUBSCRIBED.load(Ordering::Acquire)
+        && (SLOT_USES_BUTTON[SLOT_SWITCH_SHOULDER].load(Ordering::Acquire)
+            || SLOT_USES_COMBO[SLOT_SWITCH_SHOULDER].load(Ordering::Acquire))
 }
 
 /// Installs the active-context reader (Layer 1, always active when MnK / direct
@@ -644,6 +793,21 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
     let _ = std::panic::catch_unwind(|| {
         let cfg = gameinput::native_action_settings().unwrap_or_default();
         let frame = FRAME_COUNT.fetch_add(1, Ordering::Relaxed);
+        let in_world = crate::vehicle::in_world() && menumouse::ui_mode() == UiMode::None;
+        let seat = if in_world {
+            crate::vehicle::seat()
+        } else {
+            Seat::None
+        };
+        let on_foot = in_world && seat == Seat::None;
+        let layout_seat = (on_foot
+            || (crate::vehicle::keyboard_driving()
+                && matches!(seat, Seat::Driver | Seat::BoatDriver)))
+        .then_some(seat);
+        let vehicle_aim_seat = (cfg.enabled
+            && crate::vehicle::keyboard_driving()
+            && matches!(seat, Seat::Driver | Seat::BoatDriver | Seat::Passenger))
+        .then_some(seat);
 
         if cfg.enabled {
             // SAFETY: verified RVAs for this build on the title's input-update thread.
@@ -659,9 +823,16 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
             let unlock: extern "win64" fn(usize) = std::mem::transmute(base + UNLOCK_FN);
             lock(base + SYSTEM_LOCK);
             let mut st = engine_state();
-            update_control_indices(base as u64, &mut st);
-            let (context, matched_ctl) =
-                scan_minigame_active(base as u64, &st.minigame_ctls, &st.camera_look_ctls);
+            let changed = update_control_indices(base as u64, &mut st, layout_seat);
+            let scan = scan_minigame_active(base as u64, &st.minigame_ctls, &st.camera_look_ctls);
+            let (context, matched_ctl) = scan.stick;
+            let triggers = on_foot && scan.trigger_pair;
+            if SCRIPT_TRIGGERS.swap(triggers, Ordering::Release) != triggers {
+                tracing::info!(
+                    active = triggers,
+                    "native actions: trigger minigame context switched"
+                );
+            }
             if due_scan {
                 log_new_right_stick_controls(base as u64, &mut st.seen_right_stick_hashes);
             }
@@ -678,10 +849,42 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
                     "native actions: right-stick minigame context switched"
                 );
             }
-            if cfg.enabled && subscribed {
-                if due_scan {
-                    bind_actions(base, &mut st);
+            let patch_native = cfg.enabled && subscribed;
+            if changed {
+                LAYOUT.store(0, Ordering::Release);
+            }
+            if (due_scan || changed) && (layout_seat.is_some() || patch_native) {
+                if let Some((count, cptr)) = controls_header(base as u64) {
+                    let candidates = collect_target_mappings(base as u64, count, cptr, &st);
+                    if let Some(seat) = layout_seat {
+                        let layout = read_layout(base as u64, count, cptr, &st, &candidates);
+                        let packed = PadLayout::tag(seat) | layout.0;
+                        LAYOUT.store(packed, Ordering::Release);
+                        let slot = match seat {
+                            Seat::Driver => 1,
+                            Seat::BoatDriver => 2,
+                            _ => 0,
+                        };
+                        if st.logged_layouts[slot] != Some(layout) {
+                            st.logged_layouts[slot] = Some(layout);
+                            tracing::info!(
+                                ?seat,
+                                sprint_or_handbrake = layout.source(6),
+                                jump = layout.source(7),
+                                crouch_or_horn = layout.source(10),
+                                reload = layout.source(5),
+                                "keyboard controls: active pad sources"
+                            );
+                        }
+                    }
+                    if patch_native {
+                        bind_actions(base, &mut st, count, cptr, &candidates);
+                    }
+                } else {
+                    LAYOUT.store(0, Ordering::Release);
                 }
+            }
+            if patch_native {
                 sync_created_mappings(base, &st);
             }
             drop(st);
@@ -689,8 +892,13 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
         }
 
         if subscribed {
+            let cfg = if seat == Seat::AircraftPilot {
+                gameinput::pilot_native_actions(cfg, vk_down)
+            } else {
+                cfg
+            };
             // SAFETY: verified `KBM_SET_SOURCE` & `KBM_DEVICE` on input-update thread.
-            unsafe { feed_slots(base, cfg) };
+            unsafe { feed_slots(base, cfg, in_world, vehicle_aim_seat.is_some()) };
         }
     });
 }
@@ -698,8 +906,8 @@ unsafe extern "C" fn input_update(_regs: *mut Regs) {
 /// Subscribes GTA VI's control system to KBM device index `0` once a pad (`1..0x20`)
 /// is present in one of the 8 subscription slots.
 unsafe fn subscribe_keyboard(base: usize) {
-    let slots: [u8; 8] = std::array::from_fn(|n| unsafe {
-        ((base + SUB_SLOTS + n * 0x30 + 0x28) as *const u8).read_volatile()
+    let slots: [u8; 8] = std::array::from_fn(|n| {
+        unsafe { crate::memcheck::read::<u8>(base + SUB_SLOTS + n * 0x30 + 0x28) }.unwrap_or(0xff)
     });
     let pad = slots.iter().any(|s| (1..0x20).contains(s));
     if pad && slots.contains(&0) {
@@ -738,9 +946,9 @@ fn reset_slot_states() {
 // ---------------------------------------------------------------------------
 
 unsafe fn controls_header(base: u64) -> Option<(usize, u64)> {
-    let hdr = (base as usize + CONTROLS_COUNT) as *const u8;
-    let count = unsafe { hdr.cast::<u32>().read_unaligned() } as usize;
-    let cptr = unsafe { hdr.add(4).cast::<u64>().read_unaligned() };
+    let hdr = (base.wrapping_add(CONTROLS_COUNT as u64)) as usize;
+    let count = unsafe { crate::memcheck::read::<u32>(hdr) }? as usize;
+    let cptr = unsafe { crate::memcheck::read::<u64>(hdr + 4) }?;
     if count == 0 || count >= 100_000 || !ptr_ok(cptr) {
         return None;
     }
@@ -748,28 +956,36 @@ unsafe fn controls_header(base: u64) -> Option<(usize, u64)> {
 }
 
 unsafe fn control_hash(cptr: u64, idx: usize) -> u32 {
-    unsafe { ((cptr + (idx * CONTROL_SIZE) as u64 + 0x128) as *const u32).read_unaligned() }
+    unsafe { crate::memcheck::read::<u32>((cptr + (idx * CONTROL_SIZE) as u64 + 0x128) as usize) }
+        .unwrap_or(0)
 }
 
 unsafe fn control_enabled(cptr: u64, count: usize, ctl: u16) -> bool {
     if cptr == 0 || usize::from(ctl) >= count {
         return true;
     }
-    let flags = unsafe {
-        ((cptr + (usize::from(ctl) * CONTROL_SIZE) as u64 + CONTROL_FLAGS_OFFSET) as *const u8)
-            .read()
+    let Some(flags) = (unsafe {
+        crate::memcheck::read::<u8>(
+            (cptr + (usize::from(ctl) * CONTROL_SIZE) as u64 + CONTROL_FLAGS_OFFSET) as usize,
+        )
+    }) else {
+        return false;
     };
     (flags & CONTROL_ENABLED_BIT) != 0
 }
 
-unsafe fn update_control_indices(base: u64, st: &mut EngineState) {
-    let Some((count, cptr)) = (unsafe { controls_header(base) }) else {
-        return;
-    };
-    if st.controls_len == count {
-        return;
+/// Slot and layout membership is constant while the control table and context
+/// stay the same. Only mapping activation needs to be polled after that.
+unsafe fn update_control_indices(base: u64, st: &mut EngineState, seat: Option<Seat>) -> bool {
+    let (count, cptr) = unsafe { controls_header(base) }.unwrap_or_default();
+    if st.controls_ptr == cptr && st.wanted.len() == count && st.layout_seat == seat {
+        return false;
     }
-    st.controls_len = count;
+    st.controls_ptr = cptr;
+    st.layout_seat = seat;
+    st.layout_targets.clear();
+    st.wanted.clear();
+    st.target_indices.clear();
     st.minigame_ctls.clear();
     st.camera_look_ctls.clear();
     st.jump_ctl = None;
@@ -777,6 +993,13 @@ unsafe fn update_control_indices(base: u64, st: &mut EngineState) {
         let h = unsafe { control_hash(cptr, i) };
         if h == HASH_JUMP {
             st.jump_ctl = u16::try_from(i).ok();
+        }
+        let target = layout_target(seat, h);
+        let wanted = target.is_some() || slot_for_hash(h).is_some();
+        st.layout_targets.push(target);
+        st.wanted.push(wanted);
+        if wanted {
+            st.target_indices.push(i);
         }
         if MINIGAME_RIGHT_STICK_HASHES.contains(&h)
             && let Ok(idx) = u16::try_from(i)
@@ -789,20 +1012,146 @@ unsafe fn update_control_indices(base: u64, st: &mut EngineState) {
             st.camera_look_ctls.push(idx);
         }
     }
+    true
+}
+
+/// Reads the currently active single-button alternatives for a mapping. A source
+/// paired with another source or a stick direction cannot stand in for a key.
+unsafe fn active_pad_sources(base: u64, m: u64) -> u16 {
+    if unsafe { crate::memcheck::read::<u8>((m + 0x41) as usize) } != Some(1) {
+        return 0;
+    }
+    let Some(vt_abs) = (unsafe { crate::memcheck::read::<u64>(m as usize) }) else {
+        return 0;
+    };
+    let class = vt_abs.wrapping_sub(base);
+    if !matches!(class, CLASS_PLAIN | CLASS_STEPS | CLASS_THRESHOLD) {
+        return 0;
+    }
+    let Some(set) = (unsafe { crate::memcheck::read::<u64>((m + 0x10) as usize) }) else {
+        return 0;
+    };
+    if !ptr_ok(set) {
+        return 0;
+    }
+    let Some(capacity) = (unsafe { crate::memcheck::read::<u32>(set as usize) }).map(|v| v as usize)
+    else {
+        return 0;
+    };
+    let Some(count) =
+        (unsafe { crate::memcheck::read::<u32>((set + 4) as usize) }).map(|v| v as usize)
+    else {
+        return 0;
+    };
+    let Some(entries) = (unsafe { crate::memcheck::read::<u64>((set + 8) as usize) }) else {
+        return 0;
+    };
+    if count == 0 || count > 32 || count > capacity || !ptr_ok(entries) {
+        return 0;
+    }
+
+    let mut sources = 0;
+    for entry in 0..count {
+        let addr = entries + (entry * 12) as u64;
+        let Some(source) = (unsafe { crate::memcheck::read::<u32>(addr as usize) }) else {
+            continue;
+        };
+        let Some(second) = (unsafe { crate::memcheck::read::<u32>((addr + 4) as usize) }) else {
+            continue;
+        };
+        if (0x3000..0x3010).contains(&source) && second == NO_SOURCE {
+            sources |= 1 << (source - 0x3000);
+        }
+    }
+    sources
+}
+
+fn choose_pad_source(sources: u16, preferred: u8) -> Option<u8> {
+    if sources & (1 << preferred) != 0 {
+        Some(preferred)
+    } else if sources.is_power_of_two() {
+        Some(sources.trailing_zeros() as u8)
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+struct LayoutMasks {
+    common: [u16; 14],
+    specific: [u16; 14],
+}
+
+impl LayoutMasks {
+    fn include(&mut self, target: LayoutTarget, mask: u16) {
+        let masks = if target.specific {
+            &mut self.specific
+        } else {
+            &mut self.common
+        };
+        masks[usize::from(target.source)] |= mask;
+    }
+
+    fn resolve(&self) -> PadLayout {
+        let mut layout = PadLayout::default();
+        for (from, (&common, &specific)) in self.common.iter().zip(&self.specific).enumerate() {
+            let mask = if specific != 0 { specific } else { common };
+            if let Some(to) = choose_pad_source(mask, from as u8) {
+                layout.set(from as u8, to);
+            }
+        }
+        layout
+    }
+}
+
+/// Read only. The game's save and physical controller mappings stay intact.
+unsafe fn read_layout(
+    base: u64,
+    count: usize,
+    cptr: u64,
+    st: &EngineState,
+    candidates: &[u64],
+) -> PadLayout {
+    let mut masks = LayoutMasks::default();
+    for &mapping in candidates {
+        let Some(ctl) = (unsafe { crate::memcheck::read::<u16>((mapping + 0x18) as usize) }) else {
+            continue;
+        };
+        if let Some(&Some(target)) = st.layout_targets.get(usize::from(ctl))
+            && unsafe { control_enabled(cptr, count, ctl) }
+        {
+            masks.include(target, unsafe { active_pad_sources(base, mapping) });
+        }
+    }
+    masks.resolve()
+}
+
+struct MinigameScan {
+    stick: (StickContext, Option<u16>),
+    trigger_pair: bool,
+}
+
+impl MinigameScan {
+    const IDLE: Self = Self {
+        stick: (StickContext::Idle, None),
+        trigger_pair: false,
+    };
 }
 
 unsafe fn scan_minigame_active(
     base: u64,
     minigame_ctls: &[u16],
     camera_look_ctls: &[u16],
-) -> (StickContext, Option<u16>) {
-    if minigame_ctls.is_empty() && camera_look_ctls.is_empty() {
-        return (StickContext::Idle, None);
-    }
+) -> MinigameScan {
     let (controls_count, controls_ptr) = unsafe { controls_header(base) }.unwrap_or((0, 0));
-    let hdr = (base as usize + SOURCES_CAP) as *const u8;
-    let groups = (unsafe { hdr.cast::<u32>().read_unaligned() } & 0x0fff_ffff) as usize;
-    let gptr = unsafe { hdr.add(8).cast::<u64>().read_unaligned() };
+    let hdr = (base.wrapping_add(SOURCES_CAP as u64)) as usize;
+    let Some(raw_groups) = (unsafe { crate::memcheck::read::<u32>(hdr) }) else {
+        return MinigameScan::IDLE;
+    };
+    let Some(gptr) = (unsafe { crate::memcheck::read::<u64>(hdr + 8) }) else {
+        return MinigameScan::IDLE;
+    };
+    let groups = (raw_groups & 0x0fff_ffff) as usize;
     unsafe {
         scan_minigame_active_in_map(
             groups,
@@ -822,50 +1171,91 @@ unsafe fn scan_minigame_active_in_map(
     controls_ptr: u64,
     minigame_ctls: &[u16],
     camera_look_ctls: &[u16],
-) -> (StickContext, Option<u16>) {
-    if groups == 0
-        || groups >= 4096
-        || !ptr_ok(gptr)
-        || (minigame_ctls.is_empty() && camera_look_ctls.is_empty())
-    {
-        return (StickContext::Idle, None);
+) -> MinigameScan {
+    if groups == 0 || groups >= 4096 || !ptr_ok(gptr) {
+        return MinigameScan::IDLE;
     }
+    let scan_sticks = !minigame_ctls.is_empty() || !camera_look_ctls.is_empty();
+    if !scan_sticks && (controls_count == 0 || !ptr_ok(controls_ptr)) {
+        return MinigameScan::IDLE;
+    }
+    let mut script_lt = false;
+    let mut script_rt = false;
+    let mut known = None;
     let mut any_camera_look = false;
     let mut radio = None;
     let mut first_active_non_camera: Option<u16> = None;
-    for g in 0..groups {
+    'groups: for g in 0..groups {
         let blk = gptr + (g * 0x790) as u64;
         for j in 0..16u64 {
-            let ctrl = unsafe { ((blk + j) as *const u8).read() };
+            let Some(ctrl) = (unsafe { crate::memcheck::read::<u8>((blk + j) as usize) }) else {
+                continue;
+            };
             if ctrl >= 0x80 {
                 continue;
             }
             let rec = blk + 0x10 + j * 0x78;
-            let key = unsafe { (rec as *const u32).read_unaligned() };
-            if key != RIGHT_X && key != RIGHT_Y {
+            let Some(key) = (unsafe { crate::memcheck::read::<u32>(rec as usize) }) else {
                 continue;
+            };
+            match key {
+                LEFT_TRIGGER | RIGHT_TRIGGER => {}
+                RIGHT_X | RIGHT_Y if scan_sticks => {}
+                _ => continue,
             }
             for (cnt_off, ptr_off) in [(0x0cu64, 0x10u64), (0x1cu64, 0x20u64)] {
-                let n = unsafe { ((rec + cnt_off) as *const u32).read_unaligned() } as usize;
-                let p = unsafe { ((rec + ptr_off) as *const u64).read_unaligned() };
+                let Some(n) = (unsafe { crate::memcheck::read::<u32>((rec + cnt_off) as usize) })
+                    .map(|v| v as usize)
+                else {
+                    continue;
+                };
+                let Some(p) = (unsafe { crate::memcheck::read::<u64>((rec + ptr_off) as usize) })
+                else {
+                    continue;
+                };
                 if n == 0 || n > 256 || !ptr_ok(p) {
                     continue;
                 }
                 for q in 0..n {
-                    let m = unsafe { ((p + (q * 8) as u64) as *const u64).read_unaligned() };
+                    let Some(m) =
+                        (unsafe { crate::memcheck::read::<u64>((p + (q * 8) as u64) as usize) })
+                    else {
+                        continue;
+                    };
                     if !ptr_ok(m) {
                         continue;
                     }
-                    let ctl = unsafe { ((m + 0x18) as *const u16).read_unaligned() };
-                    let active = unsafe { ((m + 0x41) as *const u8).read() };
+                    let Some(ctl) = (unsafe { crate::memcheck::read::<u16>((m + 0x18) as usize) })
+                    else {
+                        continue;
+                    };
+                    let Some(active) =
+                        (unsafe { crate::memcheck::read::<u8>((m + 0x41) as usize) })
+                    else {
+                        continue;
+                    };
                     if active != 1 {
                         continue;
                     }
                     if !unsafe { control_enabled(controls_ptr, controls_count, ctl) } {
                         continue;
                     }
+                    // The drill exposes both scripted triggers. A single scripted
+                    // prompt must still respond immediately to a digital press.
+                    if matches!(key, LEFT_TRIGGER | RIGHT_TRIGGER) {
+                        if controls_ptr != 0 && usize::from(ctl) < controls_count {
+                            let hash = unsafe { control_hash(controls_ptr, usize::from(ctl)) };
+                            script_lt |= key == LEFT_TRIGGER && hash == HASH_SCRIPT_LT;
+                            script_rt |= key == RIGHT_TRIGGER && hash == HASH_SCRIPT_RT;
+                            if !scan_sticks && script_lt && script_rt {
+                                break 'groups;
+                            }
+                        }
+                        continue;
+                    }
                     if minigame_ctls.contains(&ctl) {
-                        return (StickContext::Minigame, Some(ctl));
+                        known.get_or_insert(ctl);
+                        continue;
                     }
                     if camera_look_ctls.contains(&ctl) {
                         any_camera_look = true;
@@ -883,15 +1273,21 @@ unsafe fn scan_minigame_active_in_map(
             }
         }
     }
-    if !camera_look_ctls.is_empty() && !any_camera_look {
-        if radio.is_some() {
-            return (StickContext::Radio, radio);
-        }
-        if first_active_non_camera.is_some() {
-            return (StickContext::Minigame, first_active_non_camera);
-        }
+    let stick = if known.is_some() {
+        (StickContext::Minigame, known)
+    } else if any_camera_look || camera_look_ctls.is_empty() {
+        (StickContext::Idle, None)
+    } else if radio.is_some() {
+        (StickContext::Radio, radio)
+    } else if first_active_non_camera.is_some() {
+        (StickContext::Inferred, first_active_non_camera)
+    } else {
+        (StickContext::Idle, None)
+    };
+    MinigameScan {
+        stick,
+        trigger_pair: script_lt && script_rt,
     }
-    (StickContext::Idle, None)
 }
 
 unsafe fn log_new_right_stick_controls(base: u64, seen: &mut Vec<u32>) {
@@ -901,40 +1297,64 @@ unsafe fn log_new_right_stick_controls(base: u64, seen: &mut Vec<u32>) {
     let Some((count, cptr)) = (unsafe { controls_header(base) }) else {
         return;
     };
-    let hdr = (base as usize + SOURCES_CAP) as *const u8;
-    let groups = (unsafe { hdr.cast::<u32>().read_unaligned() } & 0x0fff_ffff) as usize;
-    let gptr = unsafe { hdr.add(8).cast::<u64>().read_unaligned() };
+    let hdr = (base.wrapping_add(SOURCES_CAP as u64)) as usize;
+    let Some(raw_groups) = (unsafe { crate::memcheck::read::<u32>(hdr) }) else {
+        return;
+    };
+    let Some(gptr) = (unsafe { crate::memcheck::read::<u64>(hdr + 8) }) else {
+        return;
+    };
+    let groups = (raw_groups & 0x0fff_ffff) as usize;
     if groups == 0 || groups >= 4096 || !ptr_ok(gptr) {
         return;
     }
     for g in 0..groups {
         let blk = gptr + (g * 0x790) as u64;
         for j in 0..16u64 {
-            let ctrl = unsafe { ((blk + j) as *const u8).read() };
+            let Some(ctrl) = (unsafe { crate::memcheck::read::<u8>((blk + j) as usize) }) else {
+                continue;
+            };
             if ctrl >= 0x80 {
                 continue;
             }
             let rec = blk + 0x10 + j * 0x78;
-            let key = unsafe { (rec as *const u32).read_unaligned() };
+            let Some(key) = (unsafe { crate::memcheck::read::<u32>(rec as usize) }) else {
+                continue;
+            };
             if key != RIGHT_X && key != RIGHT_Y {
                 continue;
             }
             for (cnt_off, ptr_off) in [(0x0cu64, 0x10u64), (0x1cu64, 0x20u64)] {
-                let n = unsafe { ((rec + cnt_off) as *const u32).read_unaligned() } as usize;
-                let p = unsafe { ((rec + ptr_off) as *const u64).read_unaligned() };
+                let Some(n) = (unsafe { crate::memcheck::read::<u32>((rec + cnt_off) as usize) })
+                    .map(|v| v as usize)
+                else {
+                    continue;
+                };
+                let Some(p) = (unsafe { crate::memcheck::read::<u64>((rec + ptr_off) as usize) })
+                else {
+                    continue;
+                };
                 if n == 0 || n > 256 || !ptr_ok(p) {
                     continue;
                 }
                 for q in 0..n {
-                    let m = unsafe { ((p + (q * 8) as u64) as *const u64).read_unaligned() };
+                    let Some(m) =
+                        (unsafe { crate::memcheck::read::<u64>((p + (q * 8) as u64) as usize) })
+                    else {
+                        continue;
+                    };
                     if !ptr_ok(m) {
                         continue;
                     }
-                    let active = unsafe { ((m + 0x41) as *const u8).read() };
-                    if active != 1 {
+                    if unsafe { crate::memcheck::read::<u8>((m + 0x41) as usize) } != Some(1) {
                         continue;
                     }
-                    let ctl = usize::from(unsafe { ((m + 0x18) as *const u16).read_unaligned() });
+                    let Some(ctl_u16) =
+                        (unsafe { crate::memcheck::read::<u16>((m + 0x18) as usize) })
+                    else {
+                        continue;
+                    };
+                    let ctl = usize::from(ctl_u16);
                     if ctl >= count {
                         continue;
                     }
@@ -977,7 +1397,7 @@ unsafe fn record_value(
     if !ptr_ok(val - 8) {
         return None;
     }
-    let stored = unsafe { ((val - 8) as *const u32).read_unaligned() };
+    let stored = unsafe { crate::memcheck::read::<u32>((val - 8) as usize) }?;
     (stored == key).then_some(val)
 }
 
@@ -985,8 +1405,13 @@ unsafe fn list_has(list: u64, m: u64) -> bool {
     if !ptr_ok(list) {
         return true;
     }
-    let n = unsafe { ((list + 4) as *const u32).read_unaligned() } as usize;
-    let p = unsafe { ((list + 8) as *const u64).read_unaligned() };
+    let Some(n) = (unsafe { crate::memcheck::read::<u32>((list + 4) as usize) }).map(|v| v as usize)
+    else {
+        return true;
+    };
+    let Some(p) = (unsafe { crate::memcheck::read::<u64>((list + 8) as usize) }) else {
+        return true;
+    };
     if n == 0 {
         return false;
     }
@@ -994,18 +1419,20 @@ unsafe fn list_has(list: u64, m: u64) -> bool {
         return true;
     }
     for q in 0..n {
-        if unsafe { ((p + (q * 8) as u64) as *const u64).read_unaligned() } == m {
+        if unsafe { crate::memcheck::read::<u64>((p + (q * 8) as u64) as usize) } == Some(m) {
             return true;
         }
     }
     false
 }
 
+/// Collects candidate mapping pointers from target controls' own lists AND from
+/// pad-source records (`0x3000..=0x3013`), including the current gameplay layout.
 unsafe fn collect_target_mappings(
     base: u64,
     count: usize,
     cptr: u64,
-    jump_ctl: Option<u16>,
+    st: &EngineState,
 ) -> Vec<u64> {
     let mut out: Vec<u64> = Vec::with_capacity(64);
     let mut push_unique = |m: u64| {
@@ -1014,57 +1441,87 @@ unsafe fn collect_target_mappings(
         }
     };
 
-    for i in 0..count {
-        let h = unsafe { control_hash(cptr, i) };
-        if slot_for_hash(h).is_none() && h != HASH_JUMP {
+    for &i in &st.target_indices {
+        if i >= count {
             continue;
         }
         let obj = cptr + (i * CONTROL_SIZE) as u64;
-        let n = unsafe { ((obj + 4) as *const u32).read_unaligned() } as usize;
-        let mptr = unsafe { ((obj + 8) as *const u64).read_unaligned() };
+        let Some(n) =
+            (unsafe { crate::memcheck::read::<u32>((obj + 4) as usize) }).map(|v| v as usize)
+        else {
+            continue;
+        };
+        let Some(mptr) = (unsafe { crate::memcheck::read::<u64>((obj + 8) as usize) }) else {
+            continue;
+        };
         if n == 0 || n > 16 || !ptr_ok(mptr) {
             continue;
         }
         for k in 0..n {
-            push_unique(unsafe { ((mptr + (k * 8) as u64) as *const u64).read_unaligned() });
+            if let Some(m) =
+                unsafe { crate::memcheck::read::<u64>((mptr + (k * 8) as u64) as usize) }
+            {
+                push_unique(m);
+            }
         }
     }
 
-    let hdr = (base as usize + SOURCES_CAP) as *const u8;
-    let groups = (unsafe { hdr.cast::<u32>().read_unaligned() } & 0x0fff_ffff) as usize;
-    let gptr = unsafe { hdr.add(8).cast::<u64>().read_unaligned() };
+    let hdr = (base.wrapping_add(SOURCES_CAP as u64)) as usize;
+    let groups = unsafe { crate::memcheck::read::<u32>(hdr) }
+        .map_or(0, |v| (v & 0x0fff_ffff) as usize);
+    let gptr = unsafe { crate::memcheck::read::<u64>(hdr + 8) }.unwrap_or(0);
     if groups > 0 && groups < 4096 && ptr_ok(gptr) {
         for g in 0..groups {
             let blk = gptr + (g * 0x790) as u64;
             for j in 0..16u64 {
-                let ctrl = unsafe { ((blk + j) as *const u8).read() };
+                let Some(ctrl) = (unsafe { crate::memcheck::read::<u8>((blk + j) as usize) })
+                else {
+                    continue;
+                };
                 if ctrl >= 0x80 {
                     continue;
                 }
                 let rec = blk + 0x10 + j * 0x78;
-                let key = unsafe { (rec as *const u32).read_unaligned() };
+                let Some(key) = (unsafe { crate::memcheck::read::<u32>(rec as usize) }) else {
+                    continue;
+                };
                 if !(0x3000..=0x3013).contains(&key) {
                     continue;
                 }
                 for (cnt_off, ptr_off) in [(0x0cu64, 0x10u64), (0x1cu64, 0x20u64)] {
-                    let n = unsafe { ((rec + cnt_off) as *const u32).read_unaligned() } as usize;
-                    let p = unsafe { ((rec + ptr_off) as *const u64).read_unaligned() };
+                    let Some(n) =
+                        (unsafe { crate::memcheck::read::<u32>((rec + cnt_off) as usize) })
+                            .map(|v| v as usize)
+                    else {
+                        continue;
+                    };
+                    let Some(p) =
+                        (unsafe { crate::memcheck::read::<u64>((rec + ptr_off) as usize) })
+                    else {
+                        continue;
+                    };
                     if n == 0 || n > 256 || !ptr_ok(p) {
                         continue;
                     }
                     for q in 0..n {
-                        let m = unsafe { ((p + (q * 8) as u64) as *const u64).read_unaligned() };
+                        let Some(m) =
+                            (unsafe { crate::memcheck::read::<u64>((p + (q * 8) as u64) as usize) })
+                        else {
+                            continue;
+                        };
                         if !ptr_ok(m) {
                             continue;
                         }
-                        let ctl = unsafe { ((m + 0x18) as *const u16).read_unaligned() };
+                        let Some(ctl) =
+                            (unsafe { crate::memcheck::read::<u16>((m + 0x18) as usize) })
+                        else {
+                            continue;
+                        };
                         let idx = usize::from(ctl);
                         if idx >= count {
                             continue;
                         }
-                        if jump_ctl == Some(ctl)
-                            || slot_for_hash(unsafe { control_hash(cptr, idx) }).is_some()
-                        {
+                        if st.wanted.get(idx) == Some(&true) {
                             push_unique(m);
                         }
                     }
@@ -1103,7 +1560,13 @@ unsafe fn mirror_active_listing(
     }
 }
 
-unsafe fn bind_actions(base: usize, st: &mut EngineState) {
+unsafe fn bind_actions(
+    base: usize,
+    st: &mut EngineState,
+    count: usize,
+    cptr: u64,
+    cands: &[u64],
+) {
     let alloc: extern "win64" fn(usize, usize) -> usize =
         unsafe { std::mem::transmute(base + GAME_ALLOC) };
     let find_insert: extern "win64" fn(usize, *mut u8, *const u32) -> usize =
@@ -1121,14 +1584,12 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState) {
         st.sources_registered = true;
     }
 
-    let Some((count, cptr)) = (unsafe { controls_header(base as u64) }) else {
-        return;
-    };
-    let cands = unsafe { collect_target_mappings(base as u64, count, cptr, st.jump_ctl) };
-
     let mut newly_patched = 0u32;
-    for &m in &cands {
-        let ctl = usize::from(unsafe { ((m + 0x18) as *const u16).read_unaligned() });
+    for &m in cands {
+        let Some(ctl_u16) = (unsafe { crate::memcheck::read::<u16>((m + 0x18) as usize) }) else {
+            continue;
+        };
+        let ctl = usize::from(ctl_u16);
         if ctl >= count {
             continue;
         }
@@ -1136,7 +1597,9 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState) {
         let Some(slot) = slot_for_hash(hash) else {
             continue;
         };
-        let cur_set = unsafe { ((m + 0x10) as *const u64).read_unaligned() };
+        let Some(cur_set) = (unsafe { crate::memcheck::read::<u64>((m + 0x10) as usize) }) else {
+            continue;
+        };
         if !ptr_ok(cur_set) {
             continue;
         }
@@ -1144,23 +1607,45 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState) {
             continue;
         }
 
-        let cap = unsafe { (cur_set as *const u32).read_unaligned() } as usize;
-        let cnt = unsafe { ((cur_set + 4) as *const u32).read_unaligned() } as usize;
-        let eptr = unsafe { ((cur_set + 8) as *const u64).read_unaligned() };
+        let Some(cap) =
+            (unsafe { crate::memcheck::read::<u32>(cur_set as usize) }).map(|v| v as usize)
+        else {
+            continue;
+        };
+        let Some(cnt) =
+            (unsafe { crate::memcheck::read::<u32>((cur_set + 4) as usize) }).map(|v| v as usize)
+        else {
+            continue;
+        };
+        let Some(eptr) = (unsafe { crate::memcheck::read::<u64>((cur_set + 8) as usize) }) else {
+            continue;
+        };
         if cnt == 0 || cnt > 32 || cap < cnt || !ptr_ok(eptr) {
             continue;
         }
         let mut entries: Vec<(u32, u32, u32)> = Vec::with_capacity(cnt);
+        let mut read_ok = true;
         for j in 0..cnt {
             let at = eptr + (j * 12) as u64;
-            let a = unsafe { (at as *const u32).read_unaligned() };
-            let b = unsafe { ((at + 4) as *const u32).read_unaligned() };
-            let c = unsafe { ((at + 8) as *const u32).read_unaligned() };
+            let (Some(a), Some(b), Some(c)) = (
+                unsafe { crate::memcheck::read::<u32>(at as usize) },
+                unsafe { crate::memcheck::read::<u32>((at + 4) as usize) },
+                unsafe { crate::memcheck::read::<u32>((at + 8) as usize) },
+            ) else {
+                read_ok = false;
+                break;
+            };
             entries.push((a, b, c));
         }
+        if !read_ok {
+            continue;
+        }
 
-        let vt = unsafe { (m as *const u64).read_unaligned() }.wrapping_sub(base as u64);
-        let active = unsafe { ((m + 0x41) as *const u8).read() } == 1;
+        let Some(vt_abs) = (unsafe { crate::memcheck::read::<u64>(m as usize) }) else {
+            continue;
+        };
+        let vt = vt_abs.wrapping_sub(base as u64);
+        let active = unsafe { crate::memcheck::read::<u8>((m + 0x41) as usize) } == Some(1);
 
         match vt {
             CLASS_PLAIN => {
@@ -1170,10 +1655,26 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState) {
                     SLOT_USES_BUTTON[slot].store(true, Ordering::Release);
                     continue;
                 }
-                let st_cnt = unsafe { ((m + 0x4c) as *const u32).read_unaligned() } as usize;
-                let st_ptr = unsafe { ((m + 0x50) as *const u64).read_unaligned() };
-                let rs_cnt = unsafe { ((m + 0x2c) as *const u32).read_unaligned() } as usize;
-                let owner = unsafe { ((m + 0x08) as *const u64).read_unaligned() };
+                let Some(st_cnt) =
+                    (unsafe { crate::memcheck::read::<u32>((m + 0x4c) as usize) })
+                        .map(|v| v as usize)
+                else {
+                    continue;
+                };
+                let Some(st_ptr) = (unsafe { crate::memcheck::read::<u64>((m + 0x50) as usize) })
+                else {
+                    continue;
+                };
+                let Some(rs_cnt) =
+                    (unsafe { crate::memcheck::read::<u32>((m + 0x2c) as usize) })
+                        .map(|v| v as usize)
+                else {
+                    continue;
+                };
+                let Some(owner) = (unsafe { crate::memcheck::read::<u64>((m + 0x08) as usize) })
+                else {
+                    continue;
+                };
                 if st_cnt != cnt
                     || st_cnt > 32
                     || rs_cnt != cnt
@@ -1182,7 +1683,12 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState) {
                 {
                     continue;
                 }
-                let fresh = u64::from(unsafe { ((owner + 0x10) as *const u32).read_unaligned() });
+                let Some(fresh_u32) =
+                    (unsafe { crate::memcheck::read::<u32>((owner + 0x10) as usize) })
+                else {
+                    continue;
+                };
+                let fresh = u64::from(fresh_u32);
                 let total = cnt + 1;
                 let pad_mode = entries
                     .iter()
@@ -1192,6 +1698,9 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState) {
                 let states = alloc(8, total * 8);
                 let new_set = alloc(8, 0x10 + total * 12);
                 if states == 0 || new_set == 0 {
+                    continue;
+                }
+                if !unsafe { crate::memcheck::writable(m as usize, 0x58) } {
                     continue;
                 }
                 unsafe {
@@ -1259,6 +1768,9 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState) {
                 if new_set == 0 {
                     continue;
                 }
+                if !unsafe { crate::memcheck::writable((m + 0x10) as usize, 8) } {
+                    continue;
+                }
                 unsafe {
                     let hdr = new_set as *mut u32;
                     hdr.write_unaligned(cnt as u32);
@@ -1284,7 +1796,11 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState) {
                     tracing::info!(
                         action = label_for_hash(hash),
                         source = format_args!("{csrc:#x}"),
-                        kind = if vt == CLASS_STEPS { "steps" } else { "threshold" },
+                        kind = if vt == CLASS_STEPS {
+                            "steps"
+                        } else {
+                            "threshold"
+                        },
                         active,
                         "native actions: bound action"
                     );
@@ -1300,14 +1816,20 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState) {
         && let Some(jump_ctl) = st.jump_ctl
     {
         let mut anchor: Option<(u64, u8)> = None;
-        for &m in &cands {
-            let ctl = unsafe { ((m + 0x18) as *const u16).read_unaligned() };
+        for &m in cands {
+            let Some(ctl) = (unsafe { crate::memcheck::read::<u16>((m + 0x18) as usize) }) else {
+                continue;
+            };
             if ctl != jump_ctl {
                 continue;
             }
-            let owner = unsafe { ((m + 0x08) as *const u64).read_unaligned() };
-            let stamp = unsafe { ((m + 0x1a) as *const u8).read() };
-            let active = unsafe { ((m + 0x41) as *const u8).read() } == 1;
+            let Some(owner) = (unsafe { crate::memcheck::read::<u64>((m + 0x08) as usize) }) else {
+                continue;
+            };
+            let Some(stamp) = (unsafe { crate::memcheck::read::<u8>((m + 0x1a) as usize) }) else {
+                continue;
+            };
+            let active = unsafe { crate::memcheck::read::<u8>((m + 0x41) as usize) } == Some(1);
             if ptr_ok(owner) && (anchor.is_none() || active) {
                 anchor = Some((owner, stamp));
                 if active {
@@ -1326,8 +1848,10 @@ unsafe fn bind_actions(base: usize, st: &mut EngineState) {
                 else {
                     continue;
                 };
-                let existing =
-                    unsafe { ((cptr + (ctl * CONTROL_SIZE) as u64 + 4) as *const u32).read_unaligned() };
+                let existing = unsafe {
+                    crate::memcheck::read::<u32>((cptr + (ctl * CONTROL_SIZE) as u64 + 4) as usize)
+                }
+                .unwrap_or(1);
                 if existing != 0 {
                     continue;
                 }
@@ -1394,47 +1918,68 @@ unsafe fn sync_created_mappings(base: usize, st: &EngineState) {
 
     let mut jump_active = false;
     let obj = cptr + (jump_idx * CONTROL_SIZE) as u64;
-    let n = unsafe { ((obj + 4) as *const u32).read_unaligned() } as usize;
-    let mptr = unsafe { ((obj + 8) as *const u64).read_unaligned() };
+    let n = unsafe { crate::memcheck::read::<u32>((obj + 4) as usize) }.unwrap_or(0) as usize;
+    let mptr = unsafe { crate::memcheck::read::<u64>((obj + 8) as usize) }.unwrap_or(0);
     if n > 0 && n <= 16 && ptr_ok(mptr) {
         for k in 0..n {
-            let m = unsafe { ((mptr + (k * 8) as u64) as *const u64).read_unaligned() };
-            if ptr_ok(m) && unsafe { ((m + 0x41) as *const u8).read() } == 1 {
+            let Some(m) =
+                (unsafe { crate::memcheck::read::<u64>((mptr + (k * 8) as u64) as usize) })
+            else {
+                continue;
+            };
+            if ptr_ok(m) && unsafe { crate::memcheck::read::<u8>((m + 0x41) as usize) } == Some(1) {
                 jump_active = true;
                 break;
             }
         }
     }
     if !jump_active {
-        let hdr = (base + SOURCES_CAP) as *const u8;
-        let groups = (unsafe { hdr.cast::<u32>().read_unaligned() } & 0x0fff_ffff) as usize;
-        let gptr = unsafe { hdr.add(8).cast::<u64>().read_unaligned() };
+        let hdr = base + SOURCES_CAP;
+        let groups = unsafe { crate::memcheck::read::<u32>(hdr) }
+            .map_or(0, |v| (v & 0x0fff_ffff) as usize);
+        let gptr = unsafe { crate::memcheck::read::<u64>(hdr + 8) }.unwrap_or(0);
         if groups > 0 && groups < 4096 && ptr_ok(gptr) {
             'outer: for g in 0..groups {
                 let blk = gptr + (g * 0x790) as u64;
                 for j in 0..16u64 {
-                    if unsafe { ((blk + j) as *const u8).read() } >= 0x80 {
+                    if unsafe { crate::memcheck::read::<u8>((blk + j) as usize) }
+                        .is_none_or(|b| b >= 0x80)
+                    {
                         continue;
                     }
                     let rec = blk + 0x10 + j * 0x78;
-                    let key = unsafe { (rec as *const u32).read_unaligned() };
+                    let Some(key) = (unsafe { crate::memcheck::read::<u32>(rec as usize) }) else {
+                        continue;
+                    };
                     if !(0x3000..=0x3013).contains(&key) {
                         continue;
                     }
                     for (cnt_off, ptr_off) in [(0x0cu64, 0x10u64), (0x1cu64, 0x20u64)] {
-                        let ln =
-                            unsafe { ((rec + cnt_off) as *const u32).read_unaligned() } as usize;
-                        let lp = unsafe { ((rec + ptr_off) as *const u64).read_unaligned() };
+                        let Some(ln) =
+                            (unsafe { crate::memcheck::read::<u32>((rec + cnt_off) as usize) })
+                                .map(|v| v as usize)
+                        else {
+                            continue;
+                        };
+                        let Some(lp) =
+                            (unsafe { crate::memcheck::read::<u64>((rec + ptr_off) as usize) })
+                        else {
+                            continue;
+                        };
                         if ln == 0 || ln > 256 || !ptr_ok(lp) {
                             continue;
                         }
                         for q in 0..ln {
-                            let m =
-                                unsafe { ((lp + (q * 8) as u64) as *const u64).read_unaligned() };
+                            let Some(m) = (unsafe {
+                                crate::memcheck::read::<u64>((lp + (q * 8) as u64) as usize)
+                            }) else {
+                                continue;
+                            };
                             if ptr_ok(m)
-                                && unsafe { ((m + 0x18) as *const u16).read_unaligned() }
-                                    == jump_ctl
-                                && unsafe { ((m + 0x41) as *const u8).read() } == 1
+                                && unsafe { crate::memcheck::read::<u16>((m + 0x18) as usize) }
+                                    == Some(jump_ctl)
+                                && unsafe { crate::memcheck::read::<u8>((m + 0x41) as usize) }
+                                    == Some(1)
                             {
                                 jump_active = true;
                                 break 'outer;
@@ -1457,7 +2002,12 @@ unsafe fn sync_created_mappings(base: usize, st: &EngineState) {
         if !ptr_ok(cm.mapping) {
             continue;
         }
-        let active = unsafe { ((cm.mapping + 0x41) as *const u8).read() } == 1;
+        let Some(active_byte) =
+            (unsafe { crate::memcheck::read::<u8>((cm.mapping + 0x41) as usize) })
+        else {
+            continue;
+        };
+        let active = active_byte == 1;
         if active != jump_active {
             set_active(cm.mapping as usize, u8::from(jump_active));
             tracing::trace!(
@@ -1497,7 +2047,7 @@ fn our_window_in_front() -> bool {
 fn vk_down(vk: u8) -> bool {
     match vk {
         0 => false,
-        1..=6 => gameinput::mouse_button_held(vk),
+        _ if gameinput::is_mouse_button(vk) => gameinput::mouse_button_held(vk, 0),
         // Generic Shift / Ctrl / Alt match either left or right side.
         0x10 => unsafe { GetAsyncKeyState(0xA0) < 0 || GetAsyncKeyState(0xA1) < 0 },
         0x11 => unsafe { GetAsyncKeyState(0xA2) < 0 || GetAsyncKeyState(0xA3) < 0 },
@@ -1506,8 +2056,14 @@ fn vk_down(vk: u8) -> bool {
     }
 }
 
-unsafe fn feed_slots(base: usize, cfg: NativeActionSettings) {
-    let in_world = cfg.enabled
+unsafe fn feed_slots(
+    base: usize,
+    cfg: NativeActionSettings,
+    in_world: bool,
+    vehicle_seated: bool,
+) {
+    let in_world = in_world
+        && cfg.enabled
         && our_window_in_front()
         && !crate::mapmouse::is_map_active()
         && menumouse::ui_mode() == UiMode::None;
@@ -1516,18 +2072,27 @@ unsafe fn feed_slots(base: usize, cfg: NativeActionSettings) {
     let cinematic = in_world && crate::vehicle::is_cinematic_camera_active();
 
     let wheel_dir = if in_world && cfg.wheel_weapon_switch && !unlocked {
-        wheel_pulse().poll(now_ms())
+        wheel_pulse().poll_for(now_ms(), cfg)
     } else {
         wheel_pulse().clear();
         None
     };
 
     let vehicle_aim_allowed = in_world
+        && vehicle_seated
         && !unlocked
         && !radial
         && !cinematic
         && !gameinput::force_on_foot_mode()
-        && crate::vehicle::keyboard_driving();
+        && right_stick_context(crate::vehicle::seat) != StickContext::Minigame;
+
+    let aim_presses = gameinput::take_aim_presses();
+    let vehicle_aim = vehicle_aim_allowed
+        && if gameinput::is_mouse_button(cfg.vehicle_aim) {
+            gameinput::mouse_button_held(cfg.vehicle_aim, aim_presses)
+        } else {
+            vk_down(cfg.vehicle_aim)
+        };
 
     let desired: [bool; SLOT_COUNT] = [
         wheel_dir == Some(WheelDir::Down) && !radial, // SLOT_WHEEL_NEXT_FOOT
@@ -1538,7 +2103,7 @@ unsafe fn feed_slots(base: usize, cfg: NativeActionSettings) {
         in_world && vk_down(cfg.quick_throw),         // SLOT_QUICK_THROW
         in_world && vk_down(cfg.switch_shoulder),     // SLOT_SWITCH_SHOULDER
         in_world && vk_down(cfg.dive),                // SLOT_DIVE
-        vehicle_aim_allowed && vk_down(cfg.vehicle_aim), // SLOT_VEHICLE_AIM
+        vehicle_aim,                                  // SLOT_VEHICLE_AIM
     ];
 
     // SAFETY: verified `KBM_SET_SOURCE` prologue and `KBM_DEVICE` address.
@@ -1572,6 +2137,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn layout_scan_uses_active_single_pad_inputs_and_prefers_the_original_button() {
+        #[repr(C)]
+        struct Sources {
+            capacity: u32,
+            count: u32,
+            entries: u64,
+        }
+
+        let entries: [[u32; 3]; 4] = [
+            [0x3007, NO_SOURCE, 0], // Xbox X
+            [0x3006, 0x300a, 0],    // A + L3 chord
+            [RIGHT_X, NO_SOURCE, 0],
+            [0x1020, NO_SOURCE, 0], // native KBM source
+        ];
+        let sources = Sources {
+            capacity: 4,
+            count: 4,
+            entries: entries.as_ptr() as u64,
+        };
+        let base = 0x1_4000_0000;
+        let mut mapping = [0u64; 9];
+        mapping[0] = base + CLASS_PLAIN;
+        mapping[2] = std::ptr::addr_of!(sources) as u64;
+        let address = mapping.as_ptr() as u64;
+        assert_eq!(unsafe { active_pad_sources(base, address) }, 0);
+        mapping[8] = 1 << 8; // active flag at +0x41
+        let mask = unsafe { active_pad_sources(base, mapping.as_ptr() as u64) };
+        assert_eq!(mask, 1 << 7);
+        assert_eq!(choose_pad_source(mask, 5), Some(7));
+        assert_eq!(choose_pad_source(mask | (1 << 5), 5), Some(5));
+        assert_eq!(choose_pad_source(mask | (1 << 6), 5), None);
+    }
+
+    #[test]
+    fn vehicle_layout_prefers_its_own_controls_and_never_leaks_into_foot_input() {
+        let car = Some(Seat::Driver);
+        let boat = Some(Seat::BoatDriver);
+        let common = layout_target(car, joaat("INPUT_VEH_ACCELERATE")).unwrap();
+        let specific = layout_target(car, joaat("INPUT_VEH_CAR_ACCELERATE")).unwrap();
+        assert_eq!(layout_target(boat, joaat("INPUT_VEH_CAR_ACCELERATE")), None);
+        assert_eq!(layout_target(car, joaat("INPUT_SPRINT")), None);
+        assert_eq!(layout_target(None, joaat("INPUT_VEH_HORN")), None);
+        let mut masks = LayoutMasks::default();
+        masks.include(common, 1 << 5);
+        assert_eq!(masks.resolve().source(12), 5);
+        masks.include(specific, 1 << 7);
+        masks.include(layout_target(car, joaat("INPUT_VEH_HORN")).unwrap(), 1 << 6);
+        let active = masks.resolve();
+        assert_eq!((active.source(12), active.source(10)), (7, 6));
+        let packed = PadLayout::tag(Seat::Driver) | active.0;
+        assert_eq!(PadLayout::for_seat(packed, Seat::Driver), active);
+        assert_eq!(PadLayout::for_seat(packed, Seat::None), PadLayout::default());
+        assert_eq!(
+            PadLayout::for_seat(packed, Seat::BoatDriver),
+            PadLayout::default()
+        );
+        masks.include(specific, 1 << 8);
+        assert_eq!(
+            masks.resolve().source(12),
+            12,
+            "ambiguous assignments stay literal"
+        );
+    }
+
+    #[test]
     fn joaat_matches_known_gtavi_controls() {
         assert_eq!(joaat("INPUT_NEXT_WEAPON"), HASH_NEXT_WEAPON);
         assert_eq!(joaat("INPUT_PREV_WEAPON"), HASH_PREV_WEAPON);
@@ -1601,6 +2231,25 @@ mod tests {
         assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0x8ca2_e22a)); // van slim jim break-in, X
         assert!(MINIGAME_RIGHT_STICK_HASHES.contains(&0xbba2_a415)); // van slim jim break-in, Y
         assert_eq!(joaat("input_next_weapon"), joaat("INPUT_NEXT_WEAPON"));
+    }
+
+    #[test]
+    fn reserved_scroll_does_not_leak_or_block_the_other_direction() {
+        for (delta, expected) in [(120, WheelDir::Down), (-120, WheelDir::Up)] {
+            let cfg = NativeActionSettings {
+                reserve_wheel_up: delta > 0,
+                reserve_wheel_down: delta < 0,
+                ..Default::default()
+            };
+            let mut p = WheelPulse::default();
+            p.scroll(2 * delta + delta / 2);
+            assert!(p.poll(1000).is_some());
+            assert_eq!(p.poll_for(1001, cfg), None);
+            assert_eq!(p.rest, 0);
+            assert_eq!(p.poll(1002), None);
+            p.scroll(-delta);
+            assert_eq!(p.poll_for(1003, cfg), Some(expected));
+        }
     }
 
     #[test]
@@ -1654,28 +2303,28 @@ mod tests {
         let camera_ctls = [0x0007u16];
 
         assert_eq!(
-            unsafe { scan_minigame_active_in_map(1, gptr, 0, 0, &minigame_ctls, &camera_ctls) },
+            unsafe { scan_minigame_active_in_map(1, gptr, 0, 0, &minigame_ctls, &camera_ctls).stick },
             (StickContext::Idle, None)
         );
 
         mapping.bytes[0x41] = 1;
         assert_eq!(
-            unsafe { scan_minigame_active_in_map(1, gptr, 0, 0, &minigame_ctls, &camera_ctls) },
+            unsafe { scan_minigame_active_in_map(1, gptr, 0, 0, &minigame_ctls, &camera_ctls).stick },
             (StickContext::Minigame, Some(lockpick_ctl))
         );
 
         let camera_ctl: u16 = 0x0007;
         mapping.bytes[0x18..0x1a].copy_from_slice(&camera_ctl.to_le_bytes());
         assert_eq!(
-            unsafe { scan_minigame_active_in_map(1, gptr, 0, 0, &minigame_ctls, &camera_ctls) },
+            unsafe { scan_minigame_active_in_map(1, gptr, 0, 0, &minigame_ctls, &camera_ctls).stick },
             (StickContext::Idle, None)
         );
 
         let single_stick_ctl: u16 = 0x02bb;
         mapping.bytes[0x18..0x1a].copy_from_slice(&single_stick_ctl.to_le_bytes());
         assert_eq!(
-            unsafe { scan_minigame_active_in_map(1, gptr, 0, 0, &minigame_ctls, &camera_ctls) },
-            (StickContext::Minigame, Some(single_stick_ctl))
+            unsafe { scan_minigame_active_in_map(1, gptr, 0, 0, &minigame_ctls, &camera_ctls).stick },
+            (StickContext::Inferred, Some(single_stick_ctl))
         );
 
         #[derive(Clone)]
@@ -1716,6 +2365,7 @@ mod tests {
                     &minigame_ctls,
                     &[cam_ctl],
                 )
+                .stick
             },
             (StickContext::Idle, None)
         );
@@ -1730,14 +2380,15 @@ mod tests {
                     &minigame_ctls,
                     &[cam_ctl],
                 )
+                .stick
             },
-            (StickContext::Minigame, Some(script_rs_ctl))
+            (StickContext::Inferred, Some(script_rs_ctl))
         );
 
         controls[usize::from(script_rs_ctl)].bytes[0x128..0x12c]
             .copy_from_slice(&0x69cf_4b1fu32.to_le_bytes());
         let scan = |known: &[u16]| unsafe {
-            scan_minigame_active_in_map(1, gptr, controls.len(), cptr, known, &[cam_ctl])
+            scan_minigame_active_in_map(1, gptr, controls.len(), cptr, known, &[cam_ctl]).stick
         };
         assert_eq!(
             scan(&minigame_ctls),
@@ -1750,7 +2401,7 @@ mod tests {
 
         controls[usize::from(cam_ctl)].bytes[CONTROL_FLAGS_OFFSET as usize] = CONTROL_ENABLED_BIT;
         let scan_both = |known: &[u16], camera: &[u16]| unsafe {
-            scan_minigame_active_in_map(1, gptr, controls.len(), cptr, known, camera)
+            scan_minigame_active_in_map(1, gptr, controls.len(), cptr, known, camera).stick
         };
         assert_eq!(
             scan_both(&[], &[7]),
@@ -1761,12 +2412,108 @@ mod tests {
             (StickContext::Minigame, Some(cam_ctl))
         );
         assert_eq!(scan_both(&[], &[cam_ctl]), (StickContext::Idle, None));
+        assert_eq!(scan_both(&[], &[]), (StickContext::Idle, None));
+    }
+
+    #[test]
+    fn drill_triggers_without_stick_caches() {
+        #[repr(align(8))]
+        struct Aligned<T>(T);
+        const MAP: usize = SOURCES_CAP - CONTROLS_COUNT;
+        let scan = |count: u32, lt_enabled: bool, rt_active: bool, keys: [u32; 2]| {
+            let mut headers = [0u8; MAP + 16];
+            let mut controls = Aligned([[0u8; CONTROL_SIZE]; 2]);
+            let mut mappings = Aligned([[0u8; 0x60]; 2]);
+            let mut entries = [0u64; 2];
+            let mut group = Aligned([0xffu8; 0x790]);
+            for (i, hash) in [HASH_SCRIPT_LT, HASH_SCRIPT_RT].into_iter().enumerate() {
+                controls.0[i][0x128..0x12c].copy_from_slice(&hash.to_le_bytes());
+                if i != 0 || lt_enabled {
+                    controls.0[i][CONTROL_FLAGS_OFFSET as usize] = CONTROL_ENABLED_BIT;
+                }
+                mappings.0[i][0x18..0x1a].copy_from_slice(&(i as u16).to_le_bytes());
+                mappings.0[i][0x41] = u8::from(i != 1 || rt_active);
+                entries[i] = mappings.0[i].as_ptr() as u64;
+                group.0[i] = 1;
+                let rec = 0x10 + i * 0x78;
+                group.0[rec..rec + 4].copy_from_slice(&keys[i].to_le_bytes());
+                let list = rec + 0x0c + i * 0x10;
+                group.0[list..list + 4].copy_from_slice(&1u32.to_le_bytes());
+                let entry = std::ptr::addr_of!(entries[i]) as u64;
+                group.0[list + 4..list + 12].copy_from_slice(&entry.to_le_bytes());
+            }
+            headers[..4].copy_from_slice(&count.to_le_bytes());
+            headers[4..12].copy_from_slice(&(controls.0.as_ptr() as u64).to_le_bytes());
+            headers[MAP..MAP + 4].copy_from_slice(&1u32.to_le_bytes());
+            headers[MAP + 8..MAP + 16].copy_from_slice(&(group.0.as_ptr() as u64).to_le_bytes());
+            let base = (headers.as_ptr() as u64).wrapping_sub(CONTROLS_COUNT as u64);
+            let result = unsafe { scan_minigame_active(base, &[], &[]) };
+            assert_eq!(result.stick, (StickContext::Idle, None));
+            result.trigger_pair
+        };
+        let triggers = [0x3009, 0x300c];
+        assert!(scan(2, true, true, triggers));
+        assert!(!scan(2, false, true, triggers));
+        assert!(!scan(2, true, false, triggers));
+        assert!(!scan(2, true, true, [0x300c, 0x3009]));
+        assert!(!scan(1, true, true, triggers));
+        assert!(!scan(0, true, true, triggers));
+    }
+
+    #[test]
+    fn trigger_minigame_requires_both_enabled_matching_sources() {
+        assert_eq!(HASH_SCRIPT_LT, 0x2b31_4a1e);
+        assert_eq!(HASH_SCRIPT_RT, 0x26e9_cd17);
+        #[repr(align(8))]
+        struct Aligned<T>(T);
+        let scan = |lt_enabled: bool, rt_active: bool, rt_hash: u32| {
+            let mut controls = [[0u8; CONTROL_SIZE]; 3];
+            let mut mappings = Aligned([[0u8; 0x60]; 3]);
+            let mut entries = [0u64; 3];
+            let mut group = Aligned([0xffu8; 0x790]);
+            let sources = [
+                (RIGHT_X, 0u32),
+                (LEFT_TRIGGER, HASH_SCRIPT_LT),
+                (RIGHT_TRIGGER, rt_hash),
+            ];
+            for (i, (key, hash)) in sources.into_iter().enumerate() {
+                if i != 1 || lt_enabled {
+                    controls[i][CONTROL_FLAGS_OFFSET as usize] = CONTROL_ENABLED_BIT;
+                }
+                controls[i][0x128..0x12c].copy_from_slice(&hash.to_le_bytes());
+                mappings.0[i][0x18..0x1a].copy_from_slice(&(i as u16).to_le_bytes());
+                mappings.0[i][0x41] = u8::from(i != 2 || rt_active);
+                entries[i] = mappings.0[i].as_ptr() as u64;
+                group.0[i] = 1;
+                let rec = 0x10 + i * 0x78;
+                group.0[rec..rec + 4].copy_from_slice(&key.to_le_bytes());
+                group.0[rec + 0x0c..rec + 0x10].copy_from_slice(&1u32.to_le_bytes());
+                let list = std::ptr::addr_of!(entries[i]) as u64;
+                group.0[rec + 0x10..rec + 0x18].copy_from_slice(&list.to_le_bytes());
+            }
+            unsafe {
+                scan_minigame_active_in_map(
+                    1,
+                    group.0.as_ptr() as u64,
+                    3,
+                    controls.as_ptr() as u64,
+                    &[0],
+                    &[],
+                )
+            }
+        };
+        let both = scan(true, true, HASH_SCRIPT_RT);
+        assert_eq!(both.stick, (StickContext::Minigame, Some(0)));
+        assert!(both.trigger_pair);
+        assert!(!scan(false, true, HASH_SCRIPT_RT).trigger_pair);
+        assert!(!scan(true, false, HASH_SCRIPT_RT).trigger_pair);
+        assert!(!scan(true, true, HASH_SCRIPT_LT).trigger_pair);
     }
 
     #[test]
     fn radio_context_only_suppresses_stick_in_a_vehicle() {
-        use crate::vehicle::Seat;
         use StickContext::*;
+        use crate::vehicle::Seat;
         assert_eq!(StickContext::resolve(Radio as u8, || Seat::None), Minigame);
         for seat in [
             Seat::Driver,

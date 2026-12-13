@@ -11,6 +11,15 @@
 //! - `frame_rate`: `20|30|40|60` (or `1..=1000`) or `default`
 //! - `motion_blur`: `0|1`
 //! - `motion_blur_scale`: `0.25..=2.0` or `default`
+//! - `fov_third_on_foot`: `default` or `80..=120`
+//! - `fov_third_vehicle`: `default` or `80..=120`
+//! - `fov_first_on_foot`: `default` or `80..=120`
+//! - `fov_first_vehicle`: `default` or `80..=120`
+//! - `vignette`: `0|1`
+//! - `film_grain`: `0|1`
+//! - `lens_flares`: `0|1`
+//! - `panel_scale`: `75..=200`
+//! - `smooth_steering_ms`: `0` or `30..=500`
 
 use std::path::Path;
 
@@ -24,6 +33,15 @@ pub struct LiveSettings {
     pub frame_rate: u32,
     pub motion_blur: bool,
     pub motion_blur_scale_pct: u32,
+    pub fov_third_on_foot: u32,
+    pub fov_third_vehicle: u32,
+    pub fov_first_on_foot: u32,
+    pub fov_first_vehicle: u32,
+    pub vignette: bool,
+    pub film_grain: bool,
+    pub lens_flares: bool,
+    pub panel_scale: u32,
+    pub smooth_steering_ms: u32,
 }
 
 impl Default for LiveSettings {
@@ -36,6 +54,15 @@ impl Default for LiveSettings {
             frame_rate: 0,
             motion_blur: true,
             motion_blur_scale_pct: 100,
+            fov_third_on_foot: 0,
+            fov_third_vehicle: 0,
+            fov_first_on_foot: 0,
+            fov_first_vehicle: 0,
+            vignette: true,
+            film_grain: true,
+            lens_flares: true,
+            panel_scale: 100,
+            smooth_steering_ms: 0,
         }
     }
 }
@@ -74,6 +101,7 @@ fn write_pairs_atomic(victory_dir: &Path, pairs: &[(String, String)]) -> Result<
 
 /// Writes the live file with `texture_detail` (0..=2 levels below the title's
 /// choice) and keeps any other key the file already carries.
+#[allow(dead_code)]
 pub fn write_texture_detail(victory_dir: &Path, levels: u32) -> Result<(), String> {
     let mut pairs = read(victory_dir);
     pairs.retain(|(key, _)| key != "texture_detail");
@@ -92,10 +120,28 @@ fn format_motion_blur_scale(pct: u32) -> String {
     }
 }
 
-/// Atomically writes all 7 live settings (`texture_detail`, `draw_scale`,
-/// `crowd_density`, `traffic_density`, `frame_rate`, `motion_blur`,
-/// `motion_blur_scale`) while preserving any unrecognized custom keys in
-/// `live.toml`.
+fn format_fov_deg(deg: u32) -> String {
+    if (80..=120).contains(&deg) {
+        deg.to_string()
+    } else {
+        "default".to_owned()
+    }
+}
+
+fn format_bool_01(v: bool) -> String {
+    if v { "1" } else { "0" }.to_owned()
+}
+
+fn format_smooth_steering(ms: u32) -> String {
+    if ms == 0 {
+        "0".to_owned()
+    } else {
+        ms.clamp(30, 500).to_string()
+    }
+}
+
+/// Atomically writes all 16 managed live settings while preserving any
+/// unrecognized custom keys in `live.toml`.
 pub fn write_all(victory_dir: &Path, s: &LiveSettings) -> Result<(), String> {
     const MANAGED: &[&str] = &[
         "texture_detail",
@@ -105,6 +151,15 @@ pub fn write_all(victory_dir: &Path, s: &LiveSettings) -> Result<(), String> {
         "frame_rate",
         "motion_blur",
         "motion_blur_scale",
+        "fov_third_on_foot",
+        "fov_third_vehicle",
+        "fov_first_on_foot",
+        "fov_first_vehicle",
+        "vignette",
+        "film_grain",
+        "lens_flares",
+        "panel_scale",
+        "smooth_steering_ms",
     ];
     let mut pairs = read(victory_dir);
     pairs.retain(|(key, _)| !MANAGED.contains(&key.as_str()));
@@ -122,16 +177,32 @@ pub fn write_all(victory_dir: &Path, s: &LiveSettings) -> Result<(), String> {
     } else {
         s.frame_rate.clamp(1, 1000).to_string()
     };
-    let blur_val = if s.motion_blur { "1" } else { "0" }.to_owned();
-    let blur_scale_val = format_motion_blur_scale(s.motion_blur_scale_pct);
 
     pairs.push(("texture_detail".to_owned(), s.texture_detail.min(2).to_string()));
     pairs.push(("draw_scale".to_owned(), draw_val));
     pairs.push(("crowd_density".to_owned(), crowd_val));
     pairs.push(("traffic_density".to_owned(), traffic_val));
     pairs.push(("frame_rate".to_owned(), fps_val));
-    pairs.push(("motion_blur".to_owned(), blur_val));
-    pairs.push(("motion_blur_scale".to_owned(), blur_scale_val));
+    pairs.push(("motion_blur".to_owned(), format_bool_01(s.motion_blur)));
+    pairs.push((
+        "motion_blur_scale".to_owned(),
+        format_motion_blur_scale(s.motion_blur_scale_pct),
+    ));
+    pairs.push(("fov_third_on_foot".to_owned(), format_fov_deg(s.fov_third_on_foot)));
+    pairs.push(("fov_third_vehicle".to_owned(), format_fov_deg(s.fov_third_vehicle)));
+    pairs.push(("fov_first_on_foot".to_owned(), format_fov_deg(s.fov_first_on_foot)));
+    pairs.push(("fov_first_vehicle".to_owned(), format_fov_deg(s.fov_first_vehicle)));
+    pairs.push(("vignette".to_owned(), format_bool_01(s.vignette)));
+    pairs.push(("film_grain".to_owned(), format_bool_01(s.film_grain)));
+    pairs.push(("lens_flares".to_owned(), format_bool_01(s.lens_flares)));
+    pairs.push((
+        "panel_scale".to_owned(),
+        s.panel_scale.clamp(75, 200).to_string(),
+    ));
+    pairs.push((
+        "smooth_steering_ms".to_owned(),
+        format_smooth_steering(s.smooth_steering_ms),
+    ));
 
     write_pairs_atomic(victory_dir, &pairs)
 }
@@ -178,11 +249,15 @@ mod tests {
     }
 
     #[test]
-    fn write_all_emits_all_seven_live_keys_and_preserves_custom_keys() {
+    fn write_all_emits_all_sixteen_live_keys_and_preserves_custom_keys() {
         let dir = std::env::temp_dir().join(format!("victory-live-all-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(live_file(&dir), "custom_key = keep_me\ndraw_scale = 50%\n").unwrap();
+        std::fs::write(
+            live_file(&dir),
+            "custom_key = keep_me\ndraw_scale = 50%\nfov_third_on_foot = 85\n",
+        )
+        .unwrap();
 
         let settings = LiveSettings {
             texture_detail: 1,
@@ -192,6 +267,15 @@ mod tests {
             frame_rate: 40,
             motion_blur: false,
             motion_blur_scale_pct: 50,
+            fov_third_on_foot: 100,
+            fov_third_vehicle: 110,
+            fov_first_on_foot: 95,
+            fov_first_vehicle: 90,
+            vignette: false,
+            film_grain: false,
+            lens_flares: false,
+            panel_scale: 150,
+            smooth_steering_ms: 160,
         };
         write_all(&dir, &settings).unwrap();
         let pairs = read(&dir);
@@ -206,16 +290,34 @@ mod tests {
                 ("frame_rate".to_owned(), "40".to_owned()),
                 ("motion_blur".to_owned(), "0".to_owned()),
                 ("motion_blur_scale".to_owned(), "0.5".to_owned()),
+                ("fov_third_on_foot".to_owned(), "100".to_owned()),
+                ("fov_third_vehicle".to_owned(), "110".to_owned()),
+                ("fov_first_on_foot".to_owned(), "95".to_owned()),
+                ("fov_first_vehicle".to_owned(), "90".to_owned()),
+                ("vignette".to_owned(), "0".to_owned()),
+                ("film_grain".to_owned(), "0".to_owned()),
+                ("lens_flares".to_owned(), "0".to_owned()),
+                ("panel_scale".to_owned(), "150".to_owned()),
+                ("smooth_steering_ms".to_owned(), "160".to_owned()),
             ]
         );
 
-        // Defaults write canonical values (`default` for draw_scale / frame_rate / motion_blur_scale).
+        // Defaults write canonical values.
         write_all(&dir, &LiveSettings::default()).unwrap();
         let pairs = read(&dir);
         assert!(pairs.contains(&("draw_scale".to_owned(), "default".to_owned())));
         assert!(pairs.contains(&("frame_rate".to_owned(), "default".to_owned())));
         assert!(pairs.contains(&("motion_blur".to_owned(), "1".to_owned())));
         assert!(pairs.contains(&("motion_blur_scale".to_owned(), "default".to_owned())));
+        assert!(pairs.contains(&("fov_third_on_foot".to_owned(), "default".to_owned())));
+        assert!(pairs.contains(&("fov_third_vehicle".to_owned(), "default".to_owned())));
+        assert!(pairs.contains(&("fov_first_on_foot".to_owned(), "default".to_owned())));
+        assert!(pairs.contains(&("fov_first_vehicle".to_owned(), "default".to_owned())));
+        assert!(pairs.contains(&("vignette".to_owned(), "1".to_owned())));
+        assert!(pairs.contains(&("film_grain".to_owned(), "1".to_owned())));
+        assert!(pairs.contains(&("lens_flares".to_owned(), "1".to_owned())));
+        assert!(pairs.contains(&("panel_scale".to_owned(), "100".to_owned())));
+        assert!(pairs.contains(&("smooth_steering_ms".to_owned(), "0".to_owned())));
         assert!(!target_temp(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

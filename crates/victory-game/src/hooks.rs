@@ -214,6 +214,64 @@ pub struct FirstPerson {
     pub view_mode_at: usize,
 }
 
+/// The title's audio mixer tick unlocks on its normal exit, not on its
+/// early return when there is no output device: the render thread then
+/// waits on that lock forever (#930 / #211).
+///
+/// Upstream attribution: LarpCity / Vodka (GPL-3.0-or-later).
+/// [`SpatialAudioInit`] diagnoses COM spatial-audio init failures and
+/// recovers via stereo retry or active physical endpoint fallback;
+/// `AudioMixUnlock` remains the last-resort deadlock guard if zero
+/// endpoints on the system support spatial audio.
+#[derive(Debug, Clone, Copy)]
+pub struct AudioMixUnlock {
+    /// Offset in the image of the early return's `je rel32` (after the
+    /// lock and `cmp dword [rdi+52Ch], 0`), with its bytes.
+    pub rva: usize,
+    pub bytes: [u8; 6],
+    /// Offset in the image of the function's unlocking exit (`mov rcx,
+    /// rdi`, the epilogue, `vzeroupper` and a jump to the unlock; `rdi`
+    /// holds the manager from before the lock on), with all its bytes. The
+    /// early return's epilogue is the same but for the unlock, so the frame
+    /// is as the exit expects it.
+    pub tail: usize,
+    pub tail_bytes: [u8; 30],
+    /// `aud_engine_set_no_output_q(engine, on)`: `on` (dl) 1 when the
+    /// title gives up on an output, 0 when it has one again; hooked to say
+    /// so, every register kept.
+    pub no_output: Function,
+}
+
+impl AudioMixUnlock {
+    /// The `je rel32` that goes to [`Self::tail`] in place of
+    /// [`Self::bytes`]; `None` if the distance does not fit.
+    pub fn patched(&self) -> Option<[u8; 6]> {
+        let rel = i32::try_from(self.tail as i64 - (self.rva as i64 + 6)).ok()?;
+        let mut code = [0x0F, 0x84, 0, 0, 0, 0];
+        code[2..].copy_from_slice(&rel.to_le_bytes());
+        Some(code)
+    }
+}
+
+/// The title's spatial audio endpoint initializer (`title+0x1E7_F580` on
+/// 1.0.2.1), called from `aud_engine_init_devices_q` (`title+0x43A_EA20`)
+/// with the selected `IMMDevice*` (#3179 / #3794).
+///
+/// Upstream attribution: LarpCity (GPL-3.0-or-later).
+/// When `*force_stereo` (`title+0x9AE_A534`, `u8`) is non-zero, the
+/// initializer forces stereo format selection. Detoured in HLE to diagnose
+/// COM failures and fall back to a working spatial endpoint while
+/// [`AudioMixUnlock`] remains the last-resort deadlock guard if no endpoint
+/// supports spatial audio.
+#[derive(Debug, Clone, Copy)]
+pub struct SpatialAudioInit {
+    /// `aud_spatial_init_q(this, device, headphones, device_changed, config) -> u32`
+    /// (`rcx`, `rdx`, `r8d`, `r9d`, `[rsp+0x28]`; returns 1 on success, 0 on failure).
+    pub init: Function,
+    /// Offset in the image of the title's `u8` force-stereo flag.
+    pub force_stereo_rva: usize,
+}
+
 /// The checked turn-rate clamp removal patch for Series master 1.0.2.1.
 /// Removes the ~330 deg/s inter-frame camera turn clamp (`ja +0x326` -> 6x NOP)
 /// so fast mouse turns produce accurate motion vectors for TAA/DLSS/FSR/FG.
@@ -237,6 +295,8 @@ pub struct Hooks {
     pub upscaler_pick_mode: Option<UpscalerPickMode>,
     pub turn_limit: Option<Load>,
     pub first_person: Option<FirstPerson>,
+    pub audio_mix_unlock: Option<AudioMixUnlock>,
+    pub spatial_audio_init: Option<SpatialAudioInit>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -495,6 +555,36 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    audio_mix_unlock: Some(AudioMixUnlock {
+        // je title+0x526_7CFB (the epilogue and ret that skip the unlock).
+        rva: 0x526_7747,
+        bytes: [0x0F, 0x84, 0xAE, 0x05, 0x00, 0x00],
+        // mov rcx, rdi; add rsp, 468h; pop rbx, rbp, rdi, rsi, r12, r13,
+        // r14, r15; vzeroupper; jmp title+0x4D9_DAB0 (the unlock).
+        tail: 0x526_7C7F,
+        tail_bytes: [
+            0x48, 0x89, 0xF9, 0x48, 0x81, 0xC4, 0x68, 0x04, 0x00, 0x00, 0x5B, 0x5D, 0x5F, 0x5E,
+            0x41, 0x5C, 0x41, 0x5D, 0x41, 0x5E, 0x41, 0x5F, 0xC5, 0xF8, 0x77, 0xE9, 0x13, 0x5E,
+            0xB3, 0xFF,
+        ],
+        // push rsi, rdi, rbx; sub rsp, 20h.
+        no_output: Function {
+            rva: 0x5A6_5430,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+    }),
+    spatial_audio_init: Some(SpatialAudioInit {
+        // push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx.
+        init: Function {
+            rva: 0x1E7_F580,
+            entry: &[
+                0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53,
+            ],
+            rip_relative: &[],
+        },
+        force_stereo_rva: 0x9AE_A534,
+    }),
 }];
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
@@ -640,6 +730,58 @@ mod tests {
         let guard_rva = (up.pick.rva + 11).wrapping_add_signed(disp);
         assert_eq!(guard_rva, 0x7B9_8468);
         assert_eq!(up.caps, 0x7B9_846C);
+    }
+
+    #[test]
+    fn the_audio_mix_early_return_goes_to_the_unlocking_exit() {
+        for h in HOOKS {
+            let Some(p) = h.audio_mix_unlock else {
+                continue;
+            };
+            let next = p.rva as i64 + 6;
+            let old = i32::from_le_bytes(p.bytes[2..].try_into().unwrap()) as i64;
+            assert_eq!(p.bytes[..2], [0x0F, 0x84], "a je rel32");
+            assert!(
+                next + old > p.tail as i64,
+                "the plain epilogue follows the unlocking exit"
+            );
+            let new = p.patched().expect("in reach");
+            assert_eq!(new[..2], [0x0F, 0x84]);
+            let rel = i32::from_le_bytes(new[2..].try_into().unwrap()) as i64;
+            assert_eq!(next + rel, p.tail as i64);
+        }
+        let p = retail()
+            .audio_mix_unlock
+            .expect("1.0.2.1 audio_mix_unlock entry");
+        assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn spatial_audio_init_prologue_meets_detour_invariants() {
+        for h in HOOKS {
+            let Some(s) = h.spatial_audio_init else {
+                continue;
+            };
+            assert!(
+                (5..=19).contains(&s.init.entry.len()),
+                "detour prologue length must be in 5..=19, got {}",
+                s.init.entry.len()
+            );
+            assert!(
+                s.init.rip_relative.is_empty(),
+                "spatial_audio_init prologue must have no RIP-relative operands"
+            );
+            assert_ne!(s.force_stereo_rva, 0, "force_stereo_rva must be non-zero");
+        }
+        let s = retail()
+            .spatial_audio_init
+            .expect("1.0.2.1 spatial_audio_init entry");
+        assert_eq!(s.init.rva, 0x1E7_F580);
+        assert_eq!(
+            s.init.entry,
+            &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]
+        );
+        assert_eq!(s.force_stereo_rva, 0x9AE_A534);
     }
 
     #[test]

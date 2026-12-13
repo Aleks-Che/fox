@@ -3525,6 +3525,11 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Total bytes of title memory currently tracked by live shadow copies.
+pub(crate) fn live_bytes() -> u64 {
+    LIVE[1].load(Ordering::Relaxed)
+}
+
 /// Title memory the title asked for with GPU-read-only page protection
 /// (`PAGE_GRAPHICS_READONLY`, `PAGE_GRAPHICS_EXECUTE`, `PAGE_GRAPHICS_EXECUTE_READ`
 /// without `PAGE_GRAPHICS_READWRITE` / `PAGE_GRAPHICS_EXECUTE_READWRITE`), as sorted

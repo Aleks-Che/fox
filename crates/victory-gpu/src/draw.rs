@@ -1945,7 +1945,7 @@ impl State {
         self.depth_handle = depth;
         self.targets_set = true;
         self.targets.clear();
-        let collect_rr = crate::rr::gbuffer_active();
+        let collect_rr = crate::rr::gbuffer::active(handles.len().min(8), depth != 0);
         let mut gb_slots = [(0usize, 0u32); 8];
         let mut gb_len = 0usize;
         let mut views: [(Option<&ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>); 8] =
@@ -2010,7 +2010,10 @@ impl State {
             Some((texture, record))
         });
         if collect_rr {
-            crate::rr::gbuffer::bound(&gb_slots[..gb_len], self.depth, gb_depth_fmt);
+            // Missing records and unrepresentable null views shift host slots.
+            // Still show the binding to a probe, but never use it as a mapped pass.
+            let complete = view_len == handles.len().min(8);
+            crate::rr::gbuffer::bound(&gb_slots[..gb_len], self.depth, gb_depth_fmt, complete);
         }
         let now = (
             keys,
@@ -4601,7 +4604,7 @@ impl State {
             }
         }
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
-        if crate::rr::enabled() {
+        if crate::rr::enabled() || crate::streamline::fg_camera_wanted() {
             self.observe_rr_dispatch(p);
         }
         #[cfg(feature = "diagnostics")]
@@ -5425,7 +5428,9 @@ impl State {
     }
 
     fn observe_rr_dispatch(&self, p: &HostPipeline) {
-        if !crate::rr::ready() {
+        let rr_on = crate::rr::enabled();
+        let fg_cam = crate::streamline::fg_camera_wanted();
+        if !rr_on && !fg_cam {
             return;
         }
         if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
@@ -5434,7 +5439,8 @@ impl State {
                 crate::rr::note_view(&words);
             }
         }
-        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+        if rr_on
+            && p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
             && let Some(resource) = self.resolve_table_resource(true, 1, 56)
         {
             crate::rr::note_hit_distance(resource);
@@ -6957,7 +6963,7 @@ impl State {
                     let bound = self.bind(list, p, true);
                     if bound {
                         note_defrag(p, None);
-                        if crate::rr::enabled() {
+                        if crate::rr::enabled() || crate::streamline::fg_camera_wanted() {
                             self.observe_rr_dispatch(p);
                         }
                     }

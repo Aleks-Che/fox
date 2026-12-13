@@ -8,12 +8,17 @@
 //! exception too), is reported from the unhandled-exception filter
 //! (`report_unhandled`, which the runtime calls ahead of the title's own)
 //! and appended to the crash log, with the title's last debug output, which
-//! often states the reason. Panics of ours go to the crash log too.
+//! often states the reason, and a memory dump is written beside the log
+//! (`crash_dump`). Panics of ours go to the crash log too.
+//!
+//! Kernel-validated diagnostic reads (`ReadProcessMemory`), broken-pipe
+//! stderr guards, and automatic minidump wiring incorporate upstream fixes
+//! from VODKA/LARP (`crates/larp-loader/src/crash.rs`, GPL-3.0-or-later).
 //!
 //! The title's watchdog ends the process with a write to address 0 when its
 //! frame loop has stood still for 30 s; `VICTORY_STACKS_AT_KILL=1` (off by
-//! default, a diagnostics build) dumps every other thread's stack on that
-//! kill, once, to name what the loop was stuck in.
+//! default) dumps every other thread's stack on that kill, once, to name
+//! what the loop was stuck in.
 
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
@@ -52,27 +57,52 @@ static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new()
 
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
+/// Also prepares the parked thread that writes a crash's memory dump next to
+/// it ([`crate::crash_dump::prepare`]).
 pub fn log_crashes_to(file: std::path::PathBuf) {
+    if let Some(folder) = file.parent() {
+        let folder = if folder.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            folder
+        };
+        crate::crash_dump::prepare(folder);
+    }
     if LOG.set(file).is_ok() {
-        let print = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            print(info);
-            append_to_log(&format!(
-                "VIctory: panic on thread {:?}: {info}\n{}",
-                std::thread::current().name().unwrap_or("?"),
+        std::panic::set_hook(Box::new(|info| {
+            let name = std::thread::current().name().unwrap_or("?").to_owned();
+            let backtrace = std::backtrace::Backtrace::capture();
+            let mut report = format!(
+                "VIctory: panic on thread {name:?}: {info}\n{}",
                 title_output()
-            ));
+            );
+            let mut stderr = format!("thread '{name}' {info}");
+            if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
+                report.push_str(&format!("\n{backtrace}"));
+                stderr.push_str(&format!("\n{backtrace}"));
+            }
+            // Preserve the crash report even when stderr is full or closed.
+            append_to_log(&report);
+            stderr.push('\n');
+            write_stderr_best_effort(&stderr);
         }));
     }
 }
 
+fn write_best_effort(writer: &mut impl std::io::Write, text: &str) {
+    let _ = std::io::Write::write_all(writer, text.as_bytes());
+}
+
+fn write_stderr_best_effort(text: &str) {
+    write_best_effort(&mut std::io::stderr().lock(), text);
+}
+
 /// Appends a failure that is not an exception (the host GPU's) to the crash
-/// log, with the title's last debug output, and prints it.
+/// log, with the title's last debug output, and best-effort prints it.
 pub fn log_crash(text: &str) {
-    let text = format!("{text}
-{}", title_output());
-    eprint!("{text}");
+    let text = format!("{text}\n{}", title_output());
     append_to_log(&text);
+    write_stderr_best_effort(&text);
 }
 
 fn append_to_log(text: &str) {
@@ -120,6 +150,7 @@ pub fn report_crashes() {
         unsafe { report_unhandled(info) };
         EXCEPTION_CONTINUE_SEARCH
     }
+    crate::console_insn::configure();
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
     // ours and calls `report_unhandled` first.
@@ -472,9 +503,16 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
 }
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
-    // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.
-    if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
+    let fault = unsafe { &*(*info).ExceptionRecord };
+    if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        // SAFETY: the faulting thread's context for this exception.
+        && crate::parachute_guard::recover(fault, unsafe { &mut *(*info).ContextRecord })
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // an instruction of the console's CPU this one lacks: emulated, the title goes on
+    if fault.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION {
         // SAFETY: the faulting thread's context, for the exception being dispatched.
         let r = unsafe { crate::console_insn::emulate(&mut *(*info).ContextRecord) };
         if r != 0 {
@@ -485,8 +523,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
-    // SAFETY: as above.
-    if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
+    if FATAL.contains(&fault.ExceptionCode) {
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, false) };
     }
@@ -522,103 +559,236 @@ fn first_kill(on: bool, done: &std::sync::atomic::AtomicBool) -> bool {
 }
 
 /// For an unhandled-exception filter: reports the exception that is about
-/// to end the process, and appends it to the crash log.
+/// to end the process, appends it to the crash log, and writes a memory dump
+/// beside it.
 ///
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+    // SAFETY: as above.
+    unsafe { dump_minidump(info) };
 }
 
-/// The bytes at `at` as hex, as many as the longest x86 instruction (15),
-/// but none past the end of `at`'s page: the next page may not be mapped.
-/// For an instruction the CPU refused, they name it (`0f 01 fd` is
-/// `rdpru`), which the address alone does not.
+/// Writes a memory dump next to the crash log (`VICTORY_CRASH_DUMP`, see
+/// [`crate::crash_dump`]) and logs where, to the log first and best-effort
+/// to stderr.
 ///
 /// # Safety
-/// `at`'s page is readable.
-unsafe fn instruction_bytes(at: usize) -> String {
-    let n = (0x1000 - (at & 0xfff)).min(15);
-    // SAFETY: `n` bytes from `at` stay inside its page, which the caller
-    // says is readable.
-    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, n) };
+/// See [`report_unhandled`].
+unsafe fn dump_minidump(info: *const EXCEPTION_POINTERS) {
+    // SAFETY: forwarded from the caller.
+    let line = match unsafe { crate::crash_dump::dump(info) } {
+        Ok((path, size)) => format!(
+            "VIctory: memory dump written: {} ({} MB)",
+            path.display(),
+            size >> 20
+        ),
+        Err(why) => format!("VIctory: no memory dump: {why}"),
+    };
+    append_to_log(&line);
+    write_stderr_best_effort(&format!("{line}\n"));
+}
+
+/// Diagnostic pointers may be stale. Let Windows check the source range and
+/// discard partial reads instead of faulting again inside the crash reporter.
+fn diagnostic_read(address: usize, bytes: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    if address == 0 || address.checked_add(bytes.len()).is_none() {
+        return false;
+    }
+    let mut copied = 0;
+    // SAFETY: the destination is a writable slice. Windows checks the source.
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            address as *const _,
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            &mut copied,
+        )
+    };
+    ok != 0 && copied == bytes.len()
+}
+
+fn diagnostic_bytes<const N: usize>(address: usize) -> Option<[u8; N]> {
+    let mut bytes = [0; N];
+    diagnostic_read(address, &mut bytes).then_some(bytes)
+}
+
+/// Up to one x86 instruction (15 bytes), without probing beyond the faulting page.
+fn instruction_bytes(at: usize) -> String {
+    let mut buffer = [0; 15];
+    let n = (0x1000 - (at & 0xfff)).min(buffer.len());
+    let bytes = &mut buffer[..n];
+    if !diagnostic_read(at, bytes) {
+        return "unreadable".into();
+    }
     let hex: Vec<_> = bytes.iter().map(|b| format!("{b:02x}")).collect();
     hex.join(" ")
+}
+
+/// Look for the NUL terminator in bounded chunks, never probing the next
+/// page until we know we need it.
+fn diagnostic_string(mut at: usize) -> Option<String> {
+    const LIMIT: usize = 1024;
+    let mut text = Vec::new();
+    let mut chunk = [0; 64];
+    while text.len() < LIMIT {
+        let n = chunk
+            .len()
+            .min(LIMIT - text.len())
+            .min(0x1000 - (at & 0xfff));
+        if !diagnostic_read(at, &mut chunk[..n]) {
+            return None;
+        }
+        if let Some(end) = chunk[..n].iter().position(|&b| b == 0) {
+            text.extend_from_slice(&chunk[..end]);
+            return Some(String::from_utf8_lossy(&text).into_owned());
+        }
+        text.extend_from_slice(&chunk[..n]);
+        at = at.checked_add(n)?;
+    }
+    None
 }
 
 /// MSVC's code for a C++ `throw`, and its magic first parameter.
 const CPP_EXCEPTION: i32 = 0xE06D_7363_u32 as i32;
 const CPP_MAGIC: usize = 0x1993_0520;
 
-/// What a C++ throw threw: the decorated name of its type, then its value
-/// where that names the cause (an integer, e.g. an HRESULT; a standard
-/// exception's message).
-///
-/// # Safety
-/// `p` are the parameters of a live MSVC throw (`p[0]` the magic).
-unsafe fn thrown(p: &[usize]) -> String {
-    // SAFETY: the throw's ThrowInfo, its RVAs relative to `p[3]`: catchable
-    // type array at +12 (count, then type RVAs), each type's descriptor at
-    // +4, whose decorated name starts at +16; the object is at `p[1]`.
-    unsafe {
-        let rva = |at: usize| (at as *const u32).read_unaligned() as usize;
-        let types = p[3] + rva(p[2] + 12);
-        let name = |i: usize| {
-            let descriptor = p[3] + rva(p[3] + rva(types + 4 + 4 * i) + 4);
-            std::ffi::CStr::from_ptr((descriptor + 16) as *const std::ffi::c_char)
-                .to_string_lossy()
-        };
-        let first = name(0);
-        let value = match &*first {
-            // int, unsigned, long (HRESULT), unsigned long
-            ".H" | ".I" | ".J" | ".K" if p[1] != 0 => {
-                format!(" = {:#010x}", (p[1] as *const u32).read_unaligned())
-            }
-            // std::exception keeps its message after the table pointer.
-            _ if (0..rva(types)).any(|i| name(i) == ".?AVexception@std@@") => {
-                let message = (p[1] as *const *const std::ffi::c_char).add(1).read();
-                if message.is_null() {
-                    String::new()
-                } else {
-                    format!(": {}", std::ffi::CStr::from_ptr(message).to_string_lossy())
-                }
-            }
-            _ => String::new(),
-        };
-        format!("{first}{value}")
+/// MSVC rethrows have no ThrowInfo. Otherwise use the first catchable
+/// type for the name, even when the object or an optional base is unreadable.
+fn thrown(p: &[usize]) -> String {
+    if p.len() >= 3 && p[0] == CPP_MAGIC && p[2] == 0 {
+        return "rethrow".into();
     }
+    let [CPP_MAGIC, object, info, image, ..] = *p else {
+        return "unknown type".into();
+    };
+    if image == 0 {
+        return "unknown type".into();
+    }
+    throw_detail(object, info, image).unwrap_or_else(|| "unknown type".into())
+}
+
+fn throw_detail(object: usize, info: usize, image: usize) -> Option<String> {
+    let word = |at| diagnostic_bytes(at).map(u32::from_le_bytes);
+    let rva = |at| {
+        let offset = word(at)?;
+        if offset == 0 {
+            return None;
+        }
+        image.checked_add(offset as usize)
+    };
+    // ThrowInfo +12 names the catchable type array (count, then RVAs).
+    let types = rva(info.checked_add(12)?)?;
+    let count = word(types)? as usize;
+    if count == 0 {
+        return None;
+    }
+    let catchable = |i: usize| {
+        let kind = rva(types.checked_add(4usize.checked_add(4usize.checked_mul(i)?)?)?)?;
+        let descriptor = rva(kind.checked_add(4)?)?;
+        let name = diagnostic_string(descriptor.checked_add(16)?)?;
+        Some((kind, name))
+    };
+    let (kind, mut first) = catchable(0)?;
+    if object == 0 {
+        return Some(first);
+    }
+    if matches!(first.as_str(), ".H" | ".I" | ".J" | ".K") {
+        if let Some(value) = word(object) {
+            first.push_str(&format!(" = {value:#010x}"));
+        }
+        return Some(first);
+    }
+
+    // Bound the search even if the array count was damaged. A derived type
+    // may have another base before std::exception. Its PMD gives the byte
+    // displacement (+8). Skip virtual bases (+12 != -1) and their tables.
+    const STD_EXCEPTION: &str = ".?AVexception@std@@";
+    let message = || {
+        let base = if first == STD_EXCEPTION {
+            kind
+        } else {
+            (1..count.min(64)).find_map(|i| {
+                let (base, name) = catchable(i)?;
+                (name == STD_EXCEPTION).then_some(base)
+            })?
+        };
+        if word(base.checked_add(12)?)? != u32::MAX {
+            return None;
+        }
+        let displacement = word(base.checked_add(8)?)? as i32;
+        let message_ptr = object
+            .checked_add_signed(displacement as isize)?
+            .checked_add(size_of::<usize>())?;
+        diagnostic_string(usize::from_le_bytes(diagnostic_bytes(message_ptr)?))
+    };
+    if let Some(text) = message() {
+        first.push_str(": ");
+        first.push_str(&text);
+    }
+    Some(first)
+}
+
+fn access_violation_detail(record: &EXCEPTION_RECORD) -> String {
+    if record.NumberParameters < 2 {
+        return format!(
+            " (access violation details unavailable: {} exception parameter(s))",
+            record.NumberParameters
+        );
+    }
+    let p = record.ExceptionInformation;
+    let kind = match p[0] {
+        0 => "read",
+        1 => "write",
+        _ => "execute",
+    };
+    format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
 }
 
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
-    // SAFETY: the system passes valid exception pointers.
-    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
+    if info.is_null() {
+        let text = format!("VIctory: {what}: null exception pointers\n");
+        if to_file {
+            append_to_log(&text);
+        }
+        write_stderr_best_effort(&text);
+        return;
+    }
+    // SAFETY: checked non-null above; comes from the system.
+    let pointers = unsafe { &*info };
+    if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
+        let text = format!("VIctory: {what}: exception record or context is null\n");
+        if to_file {
+            append_to_log(&text);
+        }
+        write_stderr_best_effort(&text);
+        return;
+    }
+    // SAFETY: both pointers checked non-null above and come from the system.
+    let (record, context) = unsafe { (&*pointers.ExceptionRecord, &*pointers.ContextRecord) };
     let code = record.ExceptionCode;
     let at = record.ExceptionAddress as usize;
     let p = record.ExceptionInformation;
+    let nparams = (record.NumberParameters as usize).min(p.len());
     let detail = if code == EXCEPTION_ACCESS_VIOLATION {
-        let kind = match p[0] {
-            0 => "read",
-            1 => "write",
-            _ => "execute",
-        };
-        format!(" ({kind} {:#x}: {})", p[1], memory_at(p[1]))
-    } else if code == CPP_EXCEPTION && record.NumberParameters >= 4 && p[0] == CPP_MAGIC {
-        // SAFETY: a live MSVC throw.
-        format!(" (C++ {} thrown)", unsafe { thrown(&p) })
+        access_violation_detail(record)
+    } else if code == CPP_EXCEPTION && nparams >= 3 && p[0] == CPP_MAGIC {
+        format!(" (C++ {} thrown)", thrown(&p[..nparams]))
     } else if code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION {
-        // SAFETY: the CPU refused the instruction at `at`, so it fetched it.
-        format!(" (code {})", unsafe { instruction_bytes(at) })
+        format!(" (code {})", instruction_bytes(at))
     } else {
         String::new()
     };
-    // Printed line by line (a fault while unwinding must not lose the
-    // lines before it), and kept for the file.
     let mut text = String::new();
     let mut line = |l: String| {
-        eprintln!("{l}");
         text.push_str(&l);
         text.push('\n');
     };
@@ -669,18 +839,22 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
                 options(nostack, readonly, preserves_flags)
             );
         }
-        let slot = array.saturating_add(index as usize * 8);
-        // SAFETY: `slot` is verified committed and readable before dereferencing.
-        let block = if array != 0 && is_readable(slot, 8) {
-            unsafe { (slot as *const usize).read() }
+        let block = if array != 0 {
+            (index as usize)
+                .checked_mul(size_of::<usize>())
+                .and_then(|off| array.checked_add(off))
+                .and_then(diagnostic_bytes::<{ size_of::<usize>() }>)
+                .map(usize::from_le_bytes)
+                .unwrap_or(0)
         } else {
             0
         };
-        if block != 0 && is_readable(block.saturating_add(0x180), 0x50) {
-            // SAFETY: `[block+0x180, block+0x1D0)` verified committed and readable above.
-            let words: Vec<String> = (0x180..0x1D0)
-                .step_by(8)
-                .map(|off| format!("{:#x}", unsafe { ((block + off) as *const u64).read() }))
+        if block != 0
+            && let Some(raw) = block.checked_add(0x180).and_then(diagnostic_bytes::<0x50>)
+        {
+            let words: Vec<String> = raw
+                .chunks_exact(8)
+                .map(|c| format!("{:#x}", u64::from_le_bytes(c.try_into().unwrap())))
                 .collect();
             line(format!(
                 "  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}",
@@ -688,21 +862,22 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             ));
         }
     }
+    // Always preserve the log file before best-effort stderr output, so a
+    // closed or stalled pipe never loses the crash report or panics.
     if to_file {
-        let said = title_output();
-        eprint!("{said}");
-        text.push_str(&said);
+        text.push_str(&title_output());
         append_to_log(&text);
     }
+    write_stderr_best_effort(&text);
     #[cfg(feature = "diagnostics")]
     for (address, len, file) in SAVE.get().into_iter().flatten() {
         // SAFETY: the caller of `save_on_crash` named readable memory.
         let bytes = unsafe { std::slice::from_raw_parts(*address as *const u8, *len) };
         let saved = std::fs::write(file, bytes);
-        eprintln!(
-            "  saved {address:#x}+{len:#x} to {} ({saved:?})",
+        write_stderr_best_effort(&format!(
+            "  saved {address:#x}+{len:#x} to {} ({saved:?})\n",
             file.display()
-        );
+        ));
     }
     // The title's watchdog kill (a write to address 0): name what every
     // other thread was stuck in, once (`VICTORY_STACKS_AT_KILL=1`).
@@ -840,36 +1015,6 @@ fn memory_at(address: usize) -> String {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
         _ => protect,
     }
-}
-
-/// True if every byte in `[addr, addr + len)` lies in committed, readable,
-/// non-guard memory (checked before reading TLS words inside the crash handler).
-#[cfg(target_arch = "x86_64")]
-fn is_readable(addr: usize, len: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
-    };
-    let Some(end) = addr.checked_add(len) else {
-        return false;
-    };
-    let mut cur = addr;
-    while cur < end {
-        // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
-        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: queries VM metadata without dereferencing `cur`.
-        if unsafe { VirtualQuery(cur as *const _, &mut info, size_of_val(&info)) } == 0 {
-            return false;
-        }
-        if info.State != MEM_COMMIT || info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 {
-            return false;
-        }
-        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
-        if next <= cur {
-            return false;
-        }
-        cur = next;
-    }
-    true
 }
 
 #[cfg(test)]
@@ -1644,5 +1789,152 @@ mod tests {
         assert_eq!(dumps, 1, "{text}");
         // The kill itself is reported as a write to address 0.
         assert!(text.contains("write 0x0"), "{text}");
+    }
+
+    #[test]
+    fn closed_stderr_pipe_does_not_panic_on_write_best_effort() {
+        use std::io::Write;
+        let (reader, mut broken) = std::io::pipe().unwrap();
+        drop(reader);
+        assert!(broken.write_all(b"probe").is_err());
+        // Must swallow broken pipe without panicking.
+        write_best_effort(&mut broken, "VIctory: unhandled exception\n");
+    }
+
+    /// A module image as an MSVC throw describes it: `ThrowInfo` at +0x100,
+    /// its catchable type array at +0x200, the types from +0x300 and their
+    /// descriptors from +0x400 (64 bytes each). Each type: its decorated
+    /// name and the displacement of that base in the thrown object.
+    fn throw_image(types: &[(&str, i32)]) -> Vec<u8> {
+        let mut image = vec![0u8; 0x1000];
+        let mut put = |at: usize, v: u32| image[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(0x100 + 12, 0x200);
+        put(0x200, types.len() as u32);
+        for (i, &(_, mdisp)) in types.iter().enumerate() {
+            let (kind, descriptor) = (0x300 + 0x20 * i, 0x400 + 0x40 * i);
+            put(0x200 + 4 + 4 * i, kind as u32);
+            put(kind + 4, descriptor as u32);
+            put(kind + 8, mdisp as u32);
+            put(kind + 12, u32::MAX); // pdisp -1: no virtual base
+        }
+        for (i, &(name, _)) in types.iter().enumerate() {
+            let at = 0x400 + 0x40 * i + 16;
+            image[at..at + name.len()].copy_from_slice(name.as_bytes());
+        }
+        image
+    }
+
+    fn throw_parameters(image: &[u8], object: usize) -> [usize; 15] {
+        let mut p = [0usize; 15];
+        p[0] = CPP_MAGIC;
+        p[1] = object;
+        p[2] = image.as_ptr() as usize + 0x100;
+        p[3] = image.as_ptr() as usize;
+        p
+    }
+
+    #[test]
+    fn thrown_integer_is_named_with_its_value() {
+        let image = throw_image(&[(".J", 0)]);
+        let value = 0x8007_000e_u32;
+        let p = throw_parameters(&image, &raw const value as usize);
+        assert_eq!(thrown(&p), ".J = 0x8007000e");
+    }
+
+    #[test]
+    fn thrown_standard_exception_is_named_with_its_message() {
+        let image = throw_image(&[(".?AVruntime_error@std@@", 0), (".?AVexception@std@@", 0)]);
+        let object: [usize; 3] = [0, c"invalid value".as_ptr() as usize, 0];
+        let p = throw_parameters(&image, object.as_ptr() as usize);
+        assert_eq!(thrown(&p), ".?AVruntime_error@std@@: invalid value");
+    }
+
+    /// A class whose `std::exception` base is not its first (Boost's
+    /// `wrapexcept<E>` has `clone_base` ahead of `E`): the message pointer
+    /// follows the table pointer of that base, not of the object.
+    #[test]
+    fn thrown_standard_exception_is_read_at_its_base() {
+        let image = throw_image(&[(".?AVwrapped@@", 0), (".?AVexception@std@@", 8)]);
+        let object: [usize; 4] = [0, 0, c"late base".as_ptr() as usize, 0];
+        let p = throw_parameters(&image, object.as_ptr() as usize);
+        assert_eq!(thrown(&p), ".?AVwrapped@@: late base");
+    }
+
+    #[test]
+    fn negative_or_wrapping_base_displacements_are_checked() {
+        let image = throw_image(&[(".?AVwrapped@@", 0), (".?AVexception@std@@", -8)]);
+        let object: [usize; 3] = [0, c"earlier base".as_ptr() as usize, 0];
+        let p = throw_parameters(&image, object.as_ptr() as usize + 8);
+        assert_eq!(thrown(&p), ".?AVwrapped@@: earlier base");
+        assert_eq!(thrown(&throw_parameters(&image, 1)), ".?AVwrapped@@");
+    }
+
+    /// A virtual `std::exception` base is found through the object's own
+    /// tables, which the report does not walk.
+    #[test]
+    fn thrown_virtual_standard_exception_has_no_message() {
+        let mut image = throw_image(&[(".?AVvirtual@@", 0), (".?AVexception@std@@", 0)]);
+        image[0x320 + 12..0x320 + 16].copy_from_slice(&8u32.to_le_bytes()); // pdisp
+        let object: [usize; 3] = [0, c"must not appear".as_ptr() as usize, 0];
+        let p = throw_parameters(&image, object.as_ptr() as usize);
+        assert_eq!(thrown(&p), ".?AVvirtual@@");
+    }
+
+    #[test]
+    fn rethrows_and_invalid_throw_info_are_safe_to_report() {
+        assert_eq!(thrown(&[CPP_MAGIC, 0, 0, 0]), "rethrow");
+        assert_eq!(thrown(&[CPP_MAGIC, 0, 0]), "rethrow");
+        assert_eq!(thrown(&[CPP_MAGIC, 0, 1, 0]), "unknown type");
+        assert_eq!(thrown(&[CPP_MAGIC, 0, 1, 1]), "unknown type");
+        assert_eq!(thrown(&[CPP_MAGIC, 0, usize::MAX, 1]), "unknown type");
+        assert_eq!(thrown(&[]), "unknown type");
+
+        let mut image = throw_image(&[(".H", 0)]);
+        let mut p = throw_parameters(&image, 1);
+        assert_eq!(thrown(&p), ".H");
+        p[3] = usize::MAX;
+        assert_eq!(thrown(&p), "unknown type");
+        image[0x200..0x204].fill(0);
+        assert_eq!(thrown(&throw_parameters(&image, 0)), "unknown type");
+    }
+
+    #[test]
+    fn damaged_or_absent_objects_keep_the_exception_type() {
+        let image = throw_image(&[(".?AVexception@std@@", 0)]);
+        let object: [usize; 3] = [0, 1, 0];
+        for address in [0, 1, usize::MAX, object.as_ptr() as usize] {
+            assert_eq!(
+                thrown(&throw_parameters(&image, address)),
+                ".?AVexception@std@@"
+            );
+        }
+        let message = [b'x'; 1025];
+        assert!(diagnostic_string(message.as_ptr() as usize).is_none());
+    }
+
+    #[test]
+    fn diagnostic_reads_respect_the_last_accessible_byte() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree,
+        };
+
+        // SAFETY: reserve two pages, commit just the first, and initialize its last bytes.
+        let pages = unsafe { VirtualAlloc(null_mut(), 8192, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!pages.is_null());
+        // SAFETY: the first page is within the reservation.
+        assert!(!unsafe { VirtualAlloc(pages, 4096, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        let end = pages as usize + 4096;
+        // SAFETY: the last four bytes of the committed page.
+        unsafe {
+            (pages.cast::<u8>().add(4092).cast::<[u8; 4]>()).write([b'x', 0, 0x0f, 0x01]);
+        }
+        assert_eq!(instruction_bytes(end - 2), "0f 01");
+        assert_eq!(instruction_bytes(end), "unreadable");
+        assert_eq!(diagnostic_string(end - 4).as_deref(), Some("x"));
+        assert!(diagnostic_string(end - 2).is_none());
+        assert!(diagnostic_bytes::<4>(end - 2).is_none());
+        // SAFETY: release the entire reservation.
+        assert_ne!(unsafe { VirtualFree(pages, 0, MEM_RELEASE) }, 0);
     }
 }

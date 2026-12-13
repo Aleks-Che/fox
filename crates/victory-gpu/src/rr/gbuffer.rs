@@ -54,6 +54,10 @@ impl SizeCache {
         self.entries.push(bound);
     }
 
+    fn reset(&mut self, keep_frame: Option<u64>) {
+        self.entries.retain(|bound| Some(bound.frame) == keep_frame);
+    }
+
     fn latest_for(&self, render: [u32; 2]) -> Option<Bound> {
         self.entries.iter().find(|b| b.size == render).cloned()
     }
@@ -66,6 +70,13 @@ impl SizeCache {
 static LATEST: Mutex<SizeCache> = Mutex::new(SizeCache {
     entries: Vec::new(),
 });
+
+pub(super) fn reset(keep_frame: Option<u64>) {
+    LATEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reset(keep_frame);
+}
 
 pub(crate) fn latest() -> Option<Bound> {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).latest()
@@ -98,21 +109,40 @@ fn should_format_pass_key(logged: bool, probe_active: bool) -> bool {
     !logged || probe_active
 }
 
+/// The probe observes all passes. Normal tracking needs a depth view and
+/// exactly the configured number of color slots, including null slots.
 #[inline]
-pub(crate) fn probe_enabled() -> bool {
+pub(crate) fn active(targets: usize, has_depth: bool) -> bool {
     probe_frames().is_some()
+        || tracking_map(targets, has_depth && super::enabled(), super::map).is_some()
+}
+
+// Only the parsed layout is fixed for the run. Recheck readiness at each
+// binding and again once the host views have been resolved.
+fn tracking_map<'a>(
+    targets: usize,
+    eligible: bool,
+    configured: impl FnOnce() -> Option<Result<&'a Map, &'a str>>,
+) -> Option<&'a Map> {
+    if !eligible {
+        return None;
+    }
+    configured()?.ok().filter(|map| map.pass.len() == targets)
 }
 
 fn probe_frames() -> Option<u64> {
     static FRAMES: OnceLock<Option<u64>> = OnceLock::new();
-    *FRAMES.get_or_init(|| {
+    let frames = (*FRAMES.get_or_init(|| {
         let val = std::env::var("VICTORY_RR_PROBE").ok()?;
         match val.trim().parse::<u64>().ok()? {
             0 => None,
             1 => Some(120),
             n => Some(n.min(10_000)),
         }
-    })
+    }))?;
+    (!PROBE_FINISHED.load(Relaxed)
+        && (crate::streamline::evaluated_count() > 0 || super::has_evaluated()))
+    .then_some(frames)
 }
 
 fn probe_dir() -> PathBuf {
@@ -140,6 +170,7 @@ struct Probe {
     entries: BTreeMap<String, Entry>,
 }
 
+static PROBE_FINISHED: AtomicBool = AtomicBool::new(false);
 static PROBE: Mutex<Option<Probe>> = Mutex::new(None);
 const G_BUFFER_LIKE: (usize, u64, u32) = (3, 640, 360);
 
@@ -155,17 +186,19 @@ fn fits(slots: &[Slot], map: &Map, has_depth: bool) -> Option<[u32; 2]> {
     if !has_depth || slots.len() != map.pass.len() {
         return None;
     }
-    if !slots
-        .iter()
-        .zip(&map.pass)
-        .all(|(s, &f)| (s.resource == 0 && f == 0) || (s.resource != 0 && s.view_format == f))
-    {
+    if !slots.iter().zip(&map.pass).all(|(s, &f)| {
+        if f == 0 {
+            s.resource == 0
+        } else {
+            s.resource != 0 && s.view_format == f
+        }
+    }) {
         return None;
     }
     let mut size: Option<[u32; 2]> = None;
     for (_, slot) in map.slots() {
         let s = slots.get(slot)?;
-        if s.resource == 0 {
+        if s.resource == 0 || s.width == 0 || s.height == 0 {
             return None;
         }
         let target = [u32::try_from(s.width).ok()?, s.height];
@@ -219,6 +252,7 @@ fn record_probe(
             return;
         }
         probe.finished = true;
+        PROBE_FINISHED.store(true, Relaxed);
         let mut rows: Vec<_> = probe.entries.iter().collect();
         rows.sort_by_key(|(_, e)| (std::cmp::Reverse(e.count), e.first_order));
         let mut out = String::new();
@@ -261,21 +295,22 @@ fn record_probe(
 }
 
 /// Inspects an `OMSetRenderTargets` binding with `(resource_address, rtv_view_format)` per slot.
-pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format: u32) {
-    let map = if super::ready() && depth_resource != 0 {
-        super::map().and_then(Result::ok).filter(|map| {
-            slots.len() == map.pass.len()
-                && slots.iter().zip(&map.pass).all(|(&(resource, format), &expected)| {
-                    if resource == 0 {
-                        expected == 0
-                    } else {
-                        expected != 0 && (format == 0 || format == expected)
-                    }
-                })
+pub(crate) fn bound(
+    slots: &[(usize, u32)],
+    depth_resource: usize,
+    depth_format: u32,
+    complete: bool,
+) {
+    let eligible = complete && depth_resource != 0 && super::ready();
+    let map = tracking_map(slots.len(), eligible, super::map).filter(|map| {
+        slots.iter().zip(&map.pass).all(|(&(resource, format), &expected)| {
+            if resource == 0 {
+                expected == 0
+            } else {
+                expected != 0 && (format == 0 || format == expected)
+            }
         })
-    } else {
-        None
-    };
+    });
     let want_probe = probe_frames();
     if map.is_none() && want_probe.is_none() {
         return;
@@ -307,7 +342,7 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
     let resolved = &resolved[..count];
     let frame = crate::frame::current() + 1;
     static LOGGED: AtomicBool = AtomicBool::new(false);
-    let probing = want_probe.is_some() && crate::streamline::evaluated_count() > 0;
+    let probing = want_probe.is_some();
     let key = should_format_pass_key(LOGGED.load(Relaxed), probing).then(|| {
         let mut formats = [0u32; 8];
         for (dst, s) in formats[..count].iter_mut().zip(resolved) {
@@ -338,10 +373,7 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
             size,
         });
     }
-    if let Some(frames) = want_probe
-        && probing
-        && let Some(key) = &key
-    {
+    if let (Some(frames), Some(key)) = (want_probe, &key) {
         record_probe(frame, resolved, depth_resource, depth_format, key, frames);
     }
 }
@@ -418,5 +450,56 @@ mod tests {
         assert!(should_format_pass_key(false, true));
         assert!(should_format_pass_key(true, true));
         assert!(!should_format_pass_key(true, false));
+    }
+
+    #[test]
+    fn tracking_rechecks_eligibility_and_requires_exact_valid_layout() {
+        let map = Map::parse(super::super::BUILT_IN).unwrap();
+        let configured = || Some(Ok(&map));
+        assert!(tracking_map(6, false, || panic!("disabled or missing depth")).is_none());
+        assert_eq!(tracking_map(6, true, configured), Some(&map));
+        assert!(tracking_map(6, false, configured).is_none());
+        assert!(tracking_map(5, true, configured).is_none());
+        assert!(tracking_map(7, true, configured).is_none());
+        assert!(tracking_map(6, true, || None).is_none());
+        assert!(tracking_map(6, true, || Some(Err("invalid"))).is_none());
+    }
+
+    #[test]
+    fn fits_rejects_zero_dimensions_and_mismatched_sizes() {
+        let map = Map::parse("pass:10/28/41/34,albedo:1,specular:1,normals:0,roughness:2").unwrap();
+        let mut slots = [10, 28, 41, 34].map(|format| Slot {
+            resource: format as usize,
+            view_format: format,
+            format,
+            width: 1280,
+            height: 720,
+        });
+        assert_eq!(fits(&slots, &map, true), Some([1280, 720]));
+        slots[0].width = 0;
+        assert_eq!(fits(&slots, &map, true), None);
+        slots[0].width = 1280;
+        slots[2].height = 0;
+        assert_eq!(fits(&slots, &map, true), None);
+    }
+
+    #[test]
+    fn size_cache_reset_keeps_only_requested_frame() {
+        let mut cache = SizeCache::default();
+        cache.record(Bound {
+            frame: 10,
+            slots: vec![1],
+            size: [1920, 1080],
+        });
+        cache.record(Bound {
+            frame: 11,
+            slots: vec![2],
+            size: [2560, 1440],
+        });
+        cache.reset(Some(11));
+        assert!(cache.latest_for([1920, 1080]).is_none());
+        assert_eq!(cache.latest_for([2560, 1440]).map(|b| b.frame), Some(11));
+        cache.reset(None);
+        assert!(cache.latest().is_none());
     }
 }

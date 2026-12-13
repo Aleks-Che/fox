@@ -28,9 +28,26 @@ pub const BUILT_IN: &str =
     "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss";
 
 const FFX_HDR: u32 = 1 << 0;
-const FRESH_FRAMES: u64 = 4;
+// Allow a tighter freshness window via `VICTORY_RR_FRESH_FRAMES`, but never
+// extend past four frames because cached G-buffer/hit slots hold title addresses.
+const MAX_FRESH_FRAMES: u64 = 4;
 const GIVE_UP_AFTER: u64 = 30;
 const ALL_SHADER_RESOURCE: u32 = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE.0 as u32;
+
+fn guide_age_limit(value: &str) -> u64 {
+    value
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(MAX_FRESH_FRAMES)
+        .clamp(1, MAX_FRESH_FRAMES)
+}
+
+fn fresh_frames() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        guide_age_limit(&std::env::var("VICTORY_RR_FRESH_FRAMES").unwrap_or_default())
+    })
+}
 
 /// Override from settings: `0` = unset (use env), `1` = off, `2` = on.
 static ASKED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
@@ -44,7 +61,7 @@ static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
-static VIEW: Mutex<Option<View>> = Mutex::new(None);
+static VIEW: Mutex<Option<(View, u64)>> = Mutex::new(None);
 
 fn env_flag(name: &str) -> Option<bool> {
     let v = std::env::var(name).ok()?;
@@ -81,12 +98,6 @@ pub(crate) fn refresh_enabled() {
 #[inline]
 pub(crate) fn enabled() -> bool {
     ENABLED_FAST.load(Relaxed)
-}
-
-/// Zero-cost atomic fast-path check for `draw.rs` `OMSetRenderTargets` hooks.
-#[inline]
-pub(crate) fn gbuffer_active() -> bool {
-    ENABLED_FAST.load(Relaxed) || gbuffer::probe_enabled()
 }
 
 /// Programmatically enables/disables Ray Reconstruction (or restores env default).
@@ -412,7 +423,7 @@ impl Map {
     }
 }
 
-pub(crate) fn map() -> Option<Result<&'static Map, String>> {
+pub(crate) fn map() -> Option<Result<&'static Map, &'static str>> {
     static MAP: OnceLock<Option<Result<Map, String>>> = OnceLock::new();
     MAP.get_or_init(|| {
         let raw = std::env::var("VICTORY_RR_GBUFFER").ok();
@@ -424,7 +435,7 @@ pub(crate) fn map() -> Option<Result<&'static Map, String>> {
         }
     })
     .as_ref()
-    .map(|r| r.as_ref().map_err(Clone::clone))
+    .map(|r| r.as_ref().map_err(String::as_str))
 }
 
 fn srgb(format: u32) -> bool {
@@ -500,10 +511,11 @@ pub(crate) fn note_view(words: &[u32]) {
             tracing::info!(
                 forward = ?view.view_to_world[2],
                 position = ?view.position,
-                "Ray Reconstruction: captured camera view"
+                "captured camera view (Ray Reconstruction / DLSS-G)"
             );
         }
-        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
+        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((view, crate::frame::current() + 1));
     }
 }
 
@@ -531,16 +543,33 @@ fn hit_off() -> bool {
     turned_off(&OFF, "VICTORY_RR_HIT")
 }
 
-pub(crate) fn view() -> Option<View> {
+fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
     if camera_off() {
         return None;
     }
-    let mut v = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+    if !fresh.contains(&frame) {
+        return None;
+    }
     if translation_off() {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
         v.view_to_world[3] = [0.0, 0.0, 0.0, 1.0];
     }
     Some(v)
+}
+
+/// Latest fresh title camera view for Streamline DLSS-G (#3838), independent
+/// of Ray Reconstruction's `VICTORY_RR_CAMERA` / `VICTORY_RR_TRANSLATION` flags.
+pub(crate) fn latest_view() -> Option<View> {
+    let now = crate::frame::current() + 1;
+    let limit = fresh_frames();
+    let fresh = now.saturating_sub(limit)..=now;
+    let (v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+    fresh.contains(&frame).then_some(v)
+}
+
+pub(super) fn has_evaluated() -> bool {
+    LAST_TAKEN.load(Relaxed) != 0
 }
 
 pub(crate) fn switching(by_rr: bool) -> bool {
@@ -573,7 +602,24 @@ pub(crate) fn eval_succeeded() {
     USED.fetch_add(1, Relaxed);
 }
 
+/// Discards cached G-buffer, hit-distance, and camera-view guides from frames
+/// other than `keep_frame`. On a camera reset, keeping the current frame
+/// retains this frame's bindings while discarding stale addresses from earlier
+/// frames before a target rebuild.
+pub(crate) fn reset_guides(keep_frame: Option<u64>) {
+    gbuffer::reset(keep_frame);
+    let _ = HIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_if(|(_, frame)| Some(*frame) != keep_frame);
+    let _ = VIEW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_if(|(_, frame)| Some(*frame) != keep_frame);
+}
+
 pub(crate) fn release_guides() {
+    reset_guides(None);
     convert::release_targets();
 }
 
@@ -687,9 +733,11 @@ pub(crate) fn capture_frame(
             gbuffer::pass_key(&map.pass)
         ));
     };
-    if now.saturating_sub(bound.frame) > FRESH_FRAMES {
+    let limit = fresh_frames();
+    let fresh = now.saturating_sub(limit)..=now;
+    if !fresh.contains(&bound.frame) {
         return fallback(&format!(
-            "G-buffer {} not bound in the last {FRESH_FRAMES} frames",
+            "G-buffer {} not bound in the last {limit} frames",
             gbuffer::pass_key(&map.pass)
         ));
     }
@@ -698,7 +746,7 @@ pub(crate) fn capture_frame(
     if !hit_off() {
         let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((res, frame)) = noted
-            && now.saturating_sub(frame) <= FRESH_FRAMES
+            && fresh.contains(&frame)
             && let Ok((tex, state)) =
                 prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
             && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
@@ -713,7 +761,7 @@ pub(crate) fn capture_frame(
             .ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
     };
-    let view = view();
+    let view = view(&fresh);
     if map.converts() {
         let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
         let mut get_slot = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
@@ -945,5 +993,48 @@ mod tests {
             assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
         }
         assert_eq!(view.view_to_world[3], [pos[0], pos[1], pos[2], 1.0]);
+    }
+
+    #[test]
+    fn guide_age_limit_clamps_within_one_to_four() {
+        assert_eq!(guide_age_limit(""), MAX_FRESH_FRAMES);
+        assert_eq!(guide_age_limit("0"), 1);
+        assert_eq!(guide_age_limit("1"), 1);
+        assert_eq!(guide_age_limit("2"), 2);
+        assert_eq!(guide_age_limit("4"), 4);
+        assert_eq!(guide_age_limit("600"), MAX_FRESH_FRAMES);
+        assert_eq!(guide_age_limit("invalid"), MAX_FRESH_FRAMES);
+    }
+
+    #[test]
+    fn view_freshness_and_reset_guides_discard_stale_entries() {
+        let dummy = View {
+            world_to_view: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            view_to_world: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [1.0, 2.0, 3.0, 1.0],
+            ],
+            position: [1.0, 2.0, 3.0],
+            scale: [1.0, 1.0],
+        };
+        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((dummy, 10));
+        *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((0x1234, 10));
+        assert!(view(&(10..=14)).is_some());
+        assert!(view(&(15..=19)).is_none());
+
+        reset_guides(Some(10));
+        assert!(VIEW.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+        assert!(HIT.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+
+        reset_guides(Some(11));
+        assert!(VIEW.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(HIT.lock().unwrap_or_else(|e| e.into_inner()).is_none());
     }
 }

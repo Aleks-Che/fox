@@ -18,7 +18,7 @@ mod window;
 use std::path::PathBuf;
 
 pub use options::{Borderless, DisableUpscaling, Options};
-pub use patches::apply_in_memory;
+pub use patches::{apply_in_memory, host_covers};
 use sys::{SetEnvironmentVariableW, wide};
 
 fn set_env(k: &str, v: &str) {

@@ -12,6 +12,7 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+mod setnames;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -1452,7 +1453,12 @@ impl ViewShapes {
         if let Some(&at) = self.shape_index.get(&shape) {
             return Some(at);
         }
-        if self.shapes.len() >= SHAPES {
+        let limit = if setnames::enabled() {
+            setnames::FRAMED_SHAPE as usize
+        } else {
+            SHAPES
+        };
+        if self.shapes.len() >= limit {
             return None;
         }
         let at = self.shapes.len() as u32;
@@ -1480,10 +1486,14 @@ fn placed_of_shape(shape: Shape, address: u64) -> View {
 
 /// The view of placed memory [`placed_words`] named, served lock-free from
 /// [`LOCAL_SHAPES`] on hit and synced from [`VIEW_SHAPES`] only when a new
-/// shape index is first observed on this thread.
+/// shape index is first observed on this thread. Temporary per-frame ring
+/// records (`setnames::FRAMED_SHAPE`) resolve directly through [`setnames::view`].
 fn placed_of_local(i: u32, generation: u32) -> Option<View> {
     let payload = payload(i, generation);
     let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    if setnames::is_name(generation, payload) {
+        return setnames::view(address);
+    }
     let idx = (payload >> PLACED_ADDRESS_BITS) as usize;
     LOCAL_SHAPES.with(|local| {
         let mut local = local.borrow_mut();
@@ -1590,10 +1600,29 @@ fn words_for(view: View) -> [u32; 2] {
                     } else {
                         shapes_read().shape_index.get(&shape).copied()
                     };
-                    let shape = known.or_else(|| shapes_write().shape(shape));
-                    if let Some(shape) = shape {
+                    if let Some(shape_id) = known {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
-                        return placed_words(shape, address);
+                        return placed_words(shape_id, address);
+                    }
+                    // Transient per-frame buffer views in the graphics heap
+                    // take a temporary ring name until their shape recurs
+                    // across `VICTORY_VIEW_SHAPES_FRAMES` distinct frames.
+                    if resource[0] == 1 && setnames::enabled() {
+                        let len = (u64::from(resource[4]) | u64::from(resource[5]) << 32).max(1);
+                        if setnames::in_graphics_heap(address, len) {
+                            use std::hash::BuildHasher;
+                            let hash = std::hash::BuildHasherDefault::<FxHasher>::new().hash_one(shape);
+                            if !setnames::recurring(hash)
+                                && let Some(ring_name) = setnames::name(&view)
+                            {
+                                NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                                return placed_words(setnames::FRAMED_SHAPE, ring_name);
+                            }
+                        }
+                    }
+                    if let Some(shape_id) = shapes_write().shape(shape) {
+                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                        return placed_words(shape_id, address);
                     }
                 }
             }
@@ -2733,5 +2762,39 @@ mod tests {
         let id = shapes_write().shape(late).unwrap();
         assert_eq!(cached_shape_id(&late), Some(id));
         assert_eq!(cached_shape_id(&shape(0)), Some(ids[0]));
+    }
+
+    #[test]
+    fn transient_graphics_heap_buffer_views_use_framed_ring_without_growing_shapes() {
+        if !inline() || !setnames::enabled() {
+            return;
+        }
+        let null = std::ptr::null();
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+        let shapes_before = shapes_read().shapes.len();
+        for n in 0..32u32 {
+            let mut r = [0u32; 14];
+            r[0] = 1; // buffer
+            r[4] = 4096 + n * 256; // unique width per view
+            let mut d = [0u32; 16];
+            d[0] = 61; // R32_TYPELESS / raw
+            d[1] = 1; // buffer
+            d[6] = 1024 + n * 64; // unique element count
+            d[8] = 1; // raw
+            d[10] = 0x34e1_0000 + n * 0x100; // 32-bit graphics heap (< 4 GiB)
+            d[11] = 0;
+            create_placed_srv(null, &r, &d, at);
+            let words = record_at(at).expect("recorded");
+            let p = payload(words[1], words[2]);
+            assert!(setnames::is_name(words[2], p), "expected FRAMED_SHAPE ring record");
+            let (nr, nd) = normal_placed(false, r, d);
+            assert_eq!(view(at), Some(View::Placed(false, nr, nd)));
+        }
+        assert_eq!(
+            shapes_read().shapes.len(),
+            shapes_before,
+            "one-frame transient graphics-heap shapes must not bloat VIEW_SHAPES"
+        );
     }
 }

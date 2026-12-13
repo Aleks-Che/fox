@@ -37,6 +37,22 @@ fn unix_now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// Builds the CLI arguments for `victory.exe run ...`, passing `--safe` when
+/// `cfg.safe_mode` is enabled.
+pub(crate) fn build_run_args(game_exe: &Path, cfg: &LauncherConfig) -> Vec<std::ffi::OsString> {
+    let mut args = vec![
+        std::ffi::OsString::from("run"),
+        game_exe.as_os_str().to_os_string(),
+        std::ffi::OsString::from("--execute"),
+        std::ffi::OsString::from("--console"),
+        std::ffi::OsString::from(cfg.console.cli_arg()),
+    ];
+    if cfg.safe_mode {
+        args.push(std::ffi::OsString::from("--safe"));
+    }
+    args
+}
+
 /// Launches the game through `victory.exe`, always running shader pre-warming
 /// (`victory.exe shaders`) automatically beforehand with the active translation
 /// switches (`VICTORY_EARLY_DEPTH`, `VICTORY_CACHE_DIR`) so gameplay never
@@ -49,10 +65,26 @@ pub fn launch_game(cfg: &LauncherConfig, launcher_dir: &Path) -> Result<String, 
 /// Same as [`launch_game`], plus monitors the spawned `victory.exe` process on
 /// a lightweight background thread and invokes `on_crash` with a classified
 /// [`CrashDiagnosis`] whenever the game exits with a non-zero exit code.
+#[allow(dead_code)]
 pub fn launch_game_monitored(
     cfg: &LauncherConfig,
     launcher_dir: &Path,
     on_crash: impl FnOnce(CrashDiagnosis) + Send + 'static,
+) -> Result<String, String> {
+    launch_game_watched(cfg, launcher_dir, |diag| {
+        if let Some(d) = diag {
+            on_crash(d);
+        }
+    })
+}
+
+/// Launches the game and invokes `on_exit` when the child process terminates:
+/// `Some(CrashDiagnosis)` on a non-zero exit code, or `None` on clean exit (so
+/// the launcher can refresh playtime and achievements immediately).
+pub fn launch_game_watched(
+    cfg: &LauncherConfig,
+    launcher_dir: &Path,
+    on_exit: impl FnOnce(Option<CrashDiagnosis>) + Send + 'static,
 ) -> Result<String, String> {
     let victory_exe = find_victory_exe(launcher_dir).ok_or_else(|| {
         format!(
@@ -107,12 +139,7 @@ pub fn launch_game_monitored(
     }
 
     let mut cmd = Command::new(&victory_exe);
-    cmd.current_dir(work_dir)
-        .arg("run")
-        .arg(&game_exe)
-        .arg("--execute")
-        .arg("--console")
-        .arg(cfg.console.cli_arg());
+    cmd.current_dir(work_dir).args(build_run_args(&game_exe, cfg));
     apply_clean_env(&mut cmd, &env);
 
     let started_unix = unix_now_secs();
@@ -164,7 +191,9 @@ pub fn launch_game_monitored(
                     &watch_work_dir,
                     log_path.as_deref(),
                 );
-                on_crash(diag);
+                on_exit(Some(diag));
+            } else {
+                on_exit(None);
             }
         });
 
@@ -327,7 +356,7 @@ pub fn run_nv_profile(
     let work_dir = victory_exe.parent().unwrap_or(launcher_dir);
     let line = nv_profile_console_line(&victory_exe, action);
     if action.needs_admin() {
-        return run_nv_profile_elevated(&line, work_dir);
+        return run_cmd_elevated(&line, work_dir, "nv-profile");
     }
     let env = cfg.build_env(launcher_dir);
     let mut cmd = Command::new("cmd.exe");
@@ -340,8 +369,27 @@ pub fn run_nv_profile(
     Ok("Открыто окно nv-profile (текущее значение NVIDIA shader heap).".to_owned())
 }
 
+/// Console command line for `victory tdr --delay <N>`.
+fn tdr_console_line(victory_exe: &Path, delay_secs: u32) -> String {
+    format!(
+        "\"{}\" tdr --delay {delay_secs} & echo. & pause",
+        victory_exe.display()
+    )
+}
+
+/// Launches `victory.exe tdr --delay <delay_secs>` elevated (`runas`) in a
+/// persistent console window so Windows `TdrDelay` can be raised safely.
+pub fn run_tdr_delay(launcher_dir: &Path, delay_secs: u32) -> Result<String, String> {
+    let victory_exe = find_victory_exe(launcher_dir).ok_or_else(|| {
+        "Не найден victory-3d-rtx-pareto-residency.exe или victory.exe.".to_owned()
+    })?;
+    let work_dir = victory_exe.parent().unwrap_or(launcher_dir);
+    let line = tdr_console_line(&victory_exe, delay_secs);
+    run_cmd_elevated(&line, work_dir, &format!("tdr --delay {delay_secs}"))
+}
+
 #[cfg(windows)]
-fn run_nv_profile_elevated(line: &str, work_dir: &Path) -> Result<String, String> {
+fn run_cmd_elevated(line: &str, work_dir: &Path, label: &str) -> Result<String, String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -371,16 +419,18 @@ fn run_nv_profile_elevated(line: &str, work_dir: &Path) -> Result<String, String
     };
     if rc as isize <= 32 {
         return Err(format!(
-            "Не удалось запустить nv-profile с правами администратора (код {}). Повышение прав могло быть отменено.",
+            "Не удалось запустить {label} с правами администратора (код {}). Повышение прав могло быть отменено.",
             rc as isize
         ));
     }
-    Ok("Открыто окно nv-profile с запросом прав администратора.".to_owned())
+    Ok(format!(
+        "Открыто окно {label} с запросом прав администратора."
+    ))
 }
 
 #[cfg(not(windows))]
-fn run_nv_profile_elevated(_line: &str, _work_dir: &Path) -> Result<String, String> {
-    Err("nv-profile доступен только на Windows.".to_owned())
+fn run_cmd_elevated(_line: &str, _work_dir: &Path, label: &str) -> Result<String, String> {
+    Err(format!("{label} доступен только на Windows."))
 }
 
 /// Summary returned by `victory.exe caches [--delete]`.
@@ -528,6 +578,24 @@ deleted 979147173 256\n";
         assert_eq!(
             parse_nv_profile_check_result(None, ""),
             NvProfileCheck::Unavailable
+        );
+    }
+
+    #[test]
+    fn safe_mode_and_tdr_command_lines_match_runtime_cli() {
+        let game = Path::new(r"I:\Game\game_scarlett_master.exe");
+        let mut cfg = LauncherConfig::default();
+        let normal_args = build_run_args(game, &cfg);
+        assert!(!normal_args.iter().any(|a| a == "--safe"));
+
+        cfg.safe_mode = true;
+        let safe_args = build_run_args(game, &cfg);
+        assert_eq!(safe_args.last().map(|s| s.to_string_lossy()), Some("--safe".into()));
+
+        let exe = Path::new(r"C:\game dir\victory.exe");
+        assert_eq!(
+            tdr_console_line(exe, 10),
+            "\"C:\\game dir\\victory.exe\" tdr --delay 10 & echo. & pause"
         );
     }
 }

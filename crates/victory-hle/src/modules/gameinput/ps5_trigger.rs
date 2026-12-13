@@ -509,7 +509,8 @@ unsafe fn capture(base: usize, bound: usize, list: *const c_void) {
                 .checked_add(len)
                 .is_some_and(|end| end <= base.saturating_add(bound))
     };
-    let want_triggers = super::playstation::triggers_enabled();
+    let feedback = super::Feedback::current();
+    let want_triggers = feedback.enabled() && super::playstation::triggers_enabled();
     let mut found = super::playstation::current_hooked_triggers();
     let mut changed_triggers = false;
     for index in 0..count as usize {
@@ -562,7 +563,7 @@ unsafe fn capture(base: usize, bound: usize, list: *const c_void) {
         *slot = if bytes[0] == 0x05 { [0; 11] } else { bytes };
         changed_triggers = true;
     }
-    if changed_triggers {
+    if changed_triggers && feedback.allows() {
         super::playstation::set_hooked_triggers(found);
     }
 }

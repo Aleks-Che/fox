@@ -86,6 +86,8 @@ pub mod pipeline;
 #[cfg(windows)]
 mod picked;
 #[cfg(windows)]
+mod placedrt;
+#[cfg(windows)]
 mod pool;
 #[cfg(windows)]
 pub(crate) mod pooled;
@@ -115,6 +117,8 @@ mod safecopy;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
+mod sessionwatch;
+#[cfg(windows)]
 pub mod shader_cache;
 #[cfg(windows)]
 pub(crate) mod shader_sources;
@@ -126,6 +130,8 @@ mod memory;
 pub mod mip_bias;
 #[cfg(windows)]
 mod nvapi;
+#[cfg(windows)]
+mod refill;
 #[cfg(windows)]
 pub mod reflex;
 #[cfg(windows)]
@@ -145,7 +151,7 @@ mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 #[cfg(windows)]
-mod tdr;
+pub mod tdr;
 #[cfg(windows)]
 mod texture;
 pub mod timeline;
@@ -159,7 +165,10 @@ mod watch;
 mod texback;
 
 #[cfg(windows)]
-pub use host::{PerMonitorDpiAwareness, log_defrag_counters, on_failure, set_vsync, vsync_requested};
+pub use host::{
+    PerMonitorDpiAwareness, closes_game_window, log_defrag_counters, on_failure, on_window_gone,
+    set_vsync, vsync_requested,
+};
 
 /// Reserves contiguous upload staging address space early at startup before the
 /// title fragments virtual memory.

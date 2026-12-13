@@ -2,18 +2,20 @@
 //! repeatedly request the same compressed blocks, even when the file data is
 //! already in the OS cache. BCPack uses the separate persistent store.
 //!
-//! Adapted from VODKA v0.6.3 (GPL-3.0-or-later), extended to serve both
-//! memory and `PAGE_DESTINATION` zlib requests.
+//! Adapted from VODKA v0.7.0 (GPL-3.0-or-later), extended to serve both
+//! memory and `PAGE_DESTINATION` zlib requests while preserving VIctory's
+//! lock-free `OnceLock` handle pool on the fast path.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::{BCPACK, HRESULT, MEMORY_SOURCE, PAGE_DESTINATION, Request, ZLIB};
+use super::{BCPACK, HRESULT, Held, MEMORY_SOURCE, PAGE_DESTINATION, Request, ZLIB};
 
 const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
 const MAX_ENTRIES: usize = 4096;
+const MAX_RECORD_BYTES: usize = 4 * MIB;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Source {
@@ -82,6 +84,10 @@ fn budget_mb(ram: Option<u64>) -> usize {
 }
 
 fn budget() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = tests::LIMIT.get() {
+        return limit;
+    }
     static BYTES: OnceLock<usize> = OnceLock::new();
     *BYTES.get_or_init(|| {
         let mb = std::env::var("VICTORY_INFLATE_CACHE_MB")
@@ -137,6 +143,27 @@ fn count(hit: bool, size: usize, memory: bool) {
     }
 }
 
+pub(super) enum Entry {
+    Decoded(Arc<Vec<u8>>),
+    /// Cache-miss decode failure (`#820`/`#827`): replay the exact read source
+    /// inside `into_destination` so partial writes & GPU notifications match
+    /// the uncached path and cold archive retry runs in one place.
+    Replay(Held),
+}
+
+impl Entry {
+    pub(super) fn fill(&self, request: &Request, out: &mut [u8]) -> Result<usize, HRESULT> {
+        match self {
+            Self::Decoded(bytes) => {
+                let n = bytes.len().min(out.len());
+                out[..n].copy_from_slice(&bytes[..n]);
+                Ok(n)
+            }
+            Self::Replay(source) => super::unpack_zlib(request, source, out),
+        }
+    }
+}
+
 /// Serves pure-zlib requests (for both memory and `PAGE_DESTINATION`
 /// destinations) through the 16-sharded CLOCK RAM cache.
 ///
@@ -146,7 +173,7 @@ fn count(hit: bool, size: usize, memory: bool) {
 pub(super) fn serve(
     request: &Request,
     landed: impl FnOnce(),
-) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
+) -> Option<Result<Entry, HRESULT>> {
     serve_with_limit(request, budget(), landed)
 }
 
@@ -154,7 +181,7 @@ fn serve_with_limit(
     request: &Request,
     limit: usize,
     landed: impl FnOnce(),
-) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
+) -> Option<Result<Entry, HRESULT>> {
     // Only pure-zlib requests (with optional MEMORY_SOURCE / PAGE_DESTINATION).
     if request.options & ZLIB == 0
         || request.options & BCPACK != 0
@@ -163,7 +190,7 @@ fn serve_with_limit(
         return None;
     }
     let size = request.destination_size;
-    if !(4096..=4 * 1024 * 1024).contains(&size)
+    if !(4096..=MAX_RECORD_BYTES).contains(&(size as usize))
         || size as usize > limit
         || request.source_size == 0
         || request.source.is_null()
@@ -192,7 +219,7 @@ fn serve_with_limit(
     count(hit.is_some(), size as usize, memory);
     if let Some(data) = hit {
         landed();
-        return Some(Ok(data));
+        return Some(Ok(Entry::Decoded(data)));
     }
     // No lock held during I/O, decoding, or copying to the title. Cache only
     // successful results, and never remember uninitialised destination tails.
@@ -201,8 +228,13 @@ fn serve_with_limit(
             .map_err(|hr| super::fail_request(request, hr, "reading the source"))?;
         landed();
         let mut data = vec![0; size as usize];
-        let n = super::inflate(&compressed, &mut data)
-            .map_err(|hr| super::fail_request(request, hr, "zlib"))?;
+        // #820/#827: a decoder may have written part of a block when it
+        // fails, with no reliable byte count. Replay the *same* source in
+        // into_destination so the title sees those writes and the GPU is
+        // notified. Only that path retries the archive and reports failures.
+        let Ok(n) = super::inflate(&compressed, &mut data) else {
+            return Ok(Entry::Replay(compressed));
+        };
         data.truncate(n);
 
         let decoded = Arc::new(data);
@@ -210,13 +242,315 @@ fn serve_with_limit(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, decoded.clone(), limit);
-        Ok(decoded)
+        Ok(Entry::Decoded(decoded))
     })())
 }
 
+/// Failed pure-zlib file reads only. Uses the original handle
+/// (`entry.files.first`) for the retry, bypassing the reopened-handle pool and
+/// independently of the decoded cache. Never extends a borrowed memory span.
+#[cold]
+pub(super) fn recover(
+    request: &Request,
+    source: &[u8],
+    out: &mut [u8],
+) -> Result<usize, &'static str> {
+    if request.options & MEMORY_SOURCE != 0 {
+        return Err("no archive retry for a memory source");
+    }
+    if request.options & ZLIB == 0
+        || request.options & BCPACK != 0
+        || request.options & !(ZLIB | PAGE_DESTINATION) != 0
+    {
+        return Err("no archive retry for non-zlib request");
+    }
+    if request.source.is_null() {
+        return Err("no file for archive retry");
+    }
+    // SAFETY: queued file requests keep the original file alive via `HeldFile`.
+    let entry = unsafe { &(*request.source.cast::<super::Instance<super::File>>()).state };
+    let archive = entry
+        .id
+        .as_ref()
+        .and_then(super::store::FileId::basename)
+        .or_else(|| {
+            entry
+                .name
+                .rsplit(['\\', '/'])
+                .next()
+                .filter(|s| !s.is_empty())
+        });
+    let length = entry
+        .id
+        .as_ref()
+        .map(super::store::FileId::size)
+        .or_else(|| entry.files.first.metadata().ok().map(|m| m.len()));
+    retry_archive(source, out, archive, request.offset, length, |buf, at| {
+        super::read_exact_at(&entry.files.first, buf, at)
+    })
+}
+
+fn finish_record(
+    source: &mut Vec<u8>,
+    out: &mut [u8],
+    tail: &[u8],
+) -> Result<usize, &'static str> {
+    let tail = &tail[..tail.len().min(4)];
+    if source.len() > MAX_RECORD_BYTES - tail.len() {
+        return Err("record size outside archive retry limits");
+    }
+    // A normal Vec growth here can double the buffer for just four bytes.
+    source
+        .try_reserve_exact(tail.len())
+        .map_err(|_| "no memory for retry")?;
+    source.extend_from_slice(tail);
+    let n = super::inflate_zlib(source, out)?;
+    if n != out.len() {
+        return Err("completed record did not fill destination");
+    }
+    Ok(n)
+}
+
+fn is_rpf_basename(name: &str) -> bool {
+    name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".rpf")
+}
+
+// #820: distinguish transient reads from a reproducibly invalid stream.
+// Bypass the pool of reopened handles. Only a complete, checksum-verified
+// zlib stream can turn a failed request into a successful one.
+#[cold]
+fn retry_archive(
+    source: &[u8],
+    output: &mut [u8],
+    archive: Option<&str>,
+    offset: u64,
+    length: Option<u64>,
+    mut read: impl FnMut(&mut [u8], u64) -> Result<(), (usize, HRESULT)>,
+) -> Result<usize, &'static str> {
+    // Uncached requests can have much larger destinations. Bound both
+    // scratch buffers before rereading, even for a tiny compressed record.
+    if source.is_empty() || source.len() > MAX_RECORD_BYTES || output.len() > MAX_RECORD_BYTES {
+        return Err("record size outside archive retry limits");
+    }
+    let mut fresh = vec![0; source.len()];
+    // An I/O error can itself be ERROR_INVALID_DATA. Never interpret it as
+    // a decoder failure or try adding a trailer to a partially read buffer.
+    let mut read_part = |buf: &mut [u8], at, part| {
+        read(buf, at).map_err(|(done, hr)| {
+            tracing::warn!(
+                archive,
+                offset,
+                part,
+                at,
+                requested = buf.len(),
+                read = done,
+                retry_hr = format_args!("{:#010x}", hr as u32),
+                "dstorage: archive retry read failed"
+            );
+            "archive retry read failed"
+        })
+    };
+    read_part(&mut fresh, offset, "record")?;
+    let read_len = fresh.len();
+    let digest = blake3::hash(&fresh);
+    let changed = source != fresh;
+    // Leave the first decoder's partial writes intact if either retry fails.
+    let mut decoded = Vec::new();
+    decoded
+        .try_reserve_exact(output.len())
+        .map_err(|_| "no memory for retry")?;
+    decoded.resize(output.len(), 0);
+    let mut trailer_read = 0;
+    let result = super::inflate_zlib(&fresh, &mut decoded).or_else(|why| {
+        // #827: some 64 KiB RPF records omit the end of the four-byte
+        // Adler-32 trailer from source_size. Never read beyond EOF.
+        if output.len() != 65536 || !archive.is_some_and(is_rpf_basename) {
+            return Err(why);
+        }
+        let at = offset
+            .checked_add(source.len() as u64)
+            .ok_or("record offset overflow")?;
+        let available = length.ok_or("archive length unknown")?.saturating_sub(at);
+        let tail = available.min(4) as usize;
+        if tail == 0 {
+            return Err(why);
+        }
+        let mut extra = [0; 4];
+        read_part(&mut extra[..tail], at, "trailer")?;
+        trailer_read = tail;
+        finish_record(&mut fresh, &mut decoded, &extra[..tail])
+    });
+    tracing::warn!(
+        archive,
+        offset,
+        requested = source.len(),
+        read = read_len,
+        trailer_read,
+        digest = %digest,
+        changed,
+        written = result.as_ref().ok().copied(),
+        recovered = result.is_ok(),
+        reason = result.as_ref().err().copied(),
+        "dstorage: retried archive read with zlib-rs"
+    );
+    let n = result?;
+    output[..n].copy_from_slice(&decoded[..n]);
+    Ok(n)
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use std::cell::Cell;
+
+    use super::super::{FILE_VTABLE, File, Files, INVALID_DATA, Instance, Io, Object, execute, store};
     use super::*;
+
+    thread_local! {
+        pub(in super::super) static NOTIFIED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+        pub(super) static LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    fn compressed(len: usize) -> Vec<u8> {
+        let mut output = vec![0; zlib_rs::compress_bound(len)];
+        let (stream, code) =
+            zlib_rs::compress_slice(&mut output, &vec![0x33; len], Default::default());
+        assert_eq!(code, zlib_rs::ReturnCode::Ok);
+        stream.to_vec()
+    }
+
+    // Compare the actual request dispatcher with the cache disabled, on a
+    // miss, and on a second request. Observe the post-fill GPU notification
+    // on this worker, including when the decoder reports an error.
+    fn compare(
+        request: Request,
+        key: Key,
+        expected: Result<(), HRESULT>,
+        cacheable: bool,
+    ) -> Vec<u8> {
+        let mut baseline = Vec::new();
+        let size = request.destination_size as usize;
+        for limit in [0, MIB, MIB] {
+            let mut out = vec![0xa5; size];
+            let request = Request {
+                destination: out.as_mut_ptr().cast(),
+                ..request
+            };
+            NOTIFIED.set(None);
+            LIMIT.set(Some(limit));
+            let result = execute(&request, || {});
+            LIMIT.set(None);
+            assert_eq!(result, expected, "{key:?} limit={limit}");
+            assert_eq!(NOTIFIED.take(), Some((request.destination as usize, size)));
+            if limit == 0 {
+                baseline = out;
+            } else {
+                assert!(out == baseline, "cached output differed from direct output");
+                assert_eq!(
+                    shard(&key).lock().unwrap().data.contains_key(&key),
+                    cacheable
+                );
+            }
+        }
+        baseline
+    }
+
+    fn memory_request(source: &[u8], size: usize) -> (Request, Key) {
+        let request = Request {
+            options: ZLIB | MEMORY_SOURCE,
+            source: source.as_ptr().cast(),
+            offset: 0,
+            source_size: source.len() as u32,
+            destination_size: size as u32,
+            intermediate_size: 0,
+            destination: std::ptr::null_mut(),
+            page_offset: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let key = Key {
+            source: Source::Memory(*blake3::hash(source).as_bytes()),
+            size: size as u32,
+        };
+        (request, key)
+    }
+
+    fn archive(
+        source: &[u8],
+        missing: usize,
+        size: usize,
+        expected: Result<(), HRESULT>,
+    ) -> Vec<u8> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Relaxed);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("victory-zlib-{id}.rpf"));
+        std::fs::write(&path, source).unwrap();
+        let handle = std::fs::File::open(&path).unwrap();
+        let file_id = store::FileId::of(path.to_str().unwrap(), &handle);
+        let generation = NEXT.fetch_add(1, Relaxed) + 10_000;
+        let file = Instance {
+            base: Object::new("dstorage file", &FILE_VTABLE),
+            refs: std::sync::atomic::AtomicU32::new(1),
+            state: File {
+                files: Files::new(handle, Io::One),
+                generation,
+                id: file_id,
+                name: path.to_string_lossy().into_owned(),
+                path: Vec::new(),
+            },
+        };
+        let (mut request, mut key) = memory_request(source, size);
+        request.source = std::ptr::from_ref(&file).cast();
+        request.options = ZLIB;
+        request.source_size -= missing as u32;
+        key.source = Source::File {
+            generation: file.state.generation,
+            offset: 0,
+            bytes: request.source_size,
+        };
+        compare(request, key, expected, expected.is_ok() && missing == 0)
+    }
+
+    #[test]
+    fn damaged_streams_preserve_partial_writes_error_and_untouched_tail() {
+        for (size, payload) in [(65536, 65536), (393216, 393216), (393216, 393216 - 4096)] {
+            let mut source = compressed(payload);
+            *source.last_mut().unwrap() ^= 1;
+            let out = archive(&source, 0, size, Err(INVALID_DATA));
+            assert!(out[..payload].iter().all(|&b| b == 0x33));
+            assert!(out[payload..].iter().rev().take(64).all(|&b| b == 0xa5));
+            let (request, key) = memory_request(&source, size);
+            let out = compare(request, key, Err(INVALID_DATA), false);
+            assert!(out[..payload].iter().all(|&b| b == 0x33));
+        }
+        let (request, key) = memory_request(b"not a zlib stream", 65536);
+        assert!(
+            compare(request, key, Err(INVALID_DATA), false)
+                .iter()
+                .all(|&b| b == 0xa5)
+        );
+    }
+
+    #[test]
+    fn complete_short_and_truncated_records_use_the_same_destination_contract() {
+        let full = compressed(65536);
+        for missing in 0..=4 {
+            let out = archive(&full, missing, 65536, Ok(()));
+            assert!(out.iter().all(|&b| b == 0x33));
+        }
+        archive(&full, 5, 65536, Err(INVALID_DATA));
+        archive(&full, 1, 131072, Err(INVALID_DATA));
+        let (request, key) = memory_request(&full[..full.len() - 1], 65536);
+        compare(request, key, Err(INVALID_DATA), false);
+        // Uncacheable output sizes must continue through the ordinary path.
+        let (request, key) = memory_request(&full, 4 * MIB + 1);
+        let out = compare(request, key, Ok(()), false);
+        assert_eq!(out[65536], 0xa5);
+        let short = compressed(61440);
+        let out = archive(&short, 0, 65536, Ok(()));
+        assert!(out[..61440].iter().all(|&b| b == 0x33));
+        assert!(out[61440..].iter().all(|&b| b == 0xa5));
+    }
 
     fn key(i: u64) -> Key {
         Key {
@@ -264,6 +598,120 @@ mod tests {
     }
 
     #[test]
+    fn short_archive_trailer_requires_checksum_and_exact_length() {
+        // zlib-compressed 4096 x 'A'.
+        let data = [
+            120, 156, 237, 193, 1, 13, 0, 0, 0, 194, 160, 108, 239, 95, 202, 30, 14, 40, 0, 0, 0,
+            160, 115, 3, 255, 173, 16, 61,
+        ];
+        for missing in 1..=5 {
+            let (head, tail) = data.split_at(data.len() - missing);
+            let mut out = vec![0; 4096];
+            let result = finish_record(&mut head.to_vec(), &mut out, tail);
+            if missing == 5 {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap(), 4096);
+                assert!(out.iter().all(|&b| b == b'A'));
+            }
+            assert!(finish_record(&mut head.to_vec(), &mut out, &[0; 4]).is_err());
+            assert!(finish_record(&mut head.to_vec(), &mut [0; 4097], tail).is_err());
+        }
+    }
+
+    #[test]
+    fn oversized_retry_is_skipped_before_rereading_or_writing() {
+        let mut oversized = vec![0xa5; MAX_RECORD_BYTES + 1];
+        let mut small = [0x33; 16];
+        assert_eq!(
+            retry_archive(&small, &mut oversized, None, 0, None, |_, _| panic!(
+                "unexpected reread"
+            )),
+            Err("record size outside archive retry limits")
+        );
+        assert_eq!(
+            retry_archive(&oversized, &mut small, None, 0, None, |_, _| panic!(
+                "unexpected reread"
+            )),
+            Err("record size outside archive retry limits")
+        );
+        assert!(oversized.iter().all(|&b| b == 0xa5));
+        assert_eq!(small, [0x33; 16]);
+
+        oversized.truncate(MAX_RECORD_BYTES);
+        assert_eq!(
+            finish_record(&mut oversized, &mut small, &[0; 4]),
+            Err("record size outside archive retry limits")
+        );
+        assert_eq!(oversized.len(), MAX_RECORD_BYTES);
+    }
+
+    #[test]
+    fn file_retry_requires_a_complete_valid_stream() {
+        let good = [
+            120, 156, 237, 193, 1, 13, 0, 0, 0, 194, 160, 108, 239, 95, 202, 30, 14, 40, 0, 0, 0,
+            160, 115, 3, 255, 173, 16, 61,
+        ];
+        let mut bad = good;
+        bad[27] ^= 1;
+        let mut output = vec![0; 8192];
+        assert!(super::super::inflate(&bad, &mut output).is_err());
+        let retry = retry_archive(&bad, &mut output, None, 123, None, |buf, _| {
+            buf.copy_from_slice(&bad);
+            Ok(())
+        });
+        assert_eq!(retry, Err("incorrect data check"));
+        output.fill(0xa5);
+        let n = retry_archive(&bad, &mut output, Some("test.rpf"), 123, None, |buf, _| {
+            buf.copy_from_slice(&good);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(n, 4096);
+        assert_eq!(&output[..n], &[0x41; 4096]);
+        assert!(output[n..].iter().all(|&b| b == 0xa5));
+    }
+
+    #[test]
+    fn failed_reread_never_uses_a_partial_record_or_replaces_the_first_writes() {
+        let mut record = compressed(65536);
+        let mut out = vec![0xa5; 65536];
+        let mut calls = 0;
+        let result =
+            retry_archive(&record, &mut out, Some("test.rpf"), 123, Some(4096), |buf, at| {
+                calls += 1;
+                assert_eq!(at, 123);
+                buf[..8].copy_from_slice(&record[..8]);
+                Err((8, INVALID_DATA))
+            });
+        assert_eq!(result, Err("archive retry read failed"));
+        assert_eq!(calls, 1);
+        assert!(out.iter().all(|&b| b == 0xa5));
+
+        // A different, damaged reread can itself produce all 64 KiB before
+        // failing its checksum. None of those writes should escape.
+        *record.last_mut().unwrap() ^= 1;
+        let result = retry_archive(
+            &vec![0; record.len()],
+            &mut out,
+            Some("test.rpf"),
+            123,
+            Some(4096),
+            |buf, at| {
+                if at == 123 {
+                    buf.copy_from_slice(&record);
+                } else {
+                    assert_eq!(at, 123 + record.len() as u64);
+                    buf.fill(0);
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(out.iter().all(|&b| b == 0xa5));
+    }
+
+    #[test]
     fn repeated_decode_matches_bytes_and_serves_page_destination() {
         // Two equal-size compressed streams at the same address, shorter than
         // the destination. A cache hit must not change either written length.
@@ -284,14 +732,18 @@ mod tests {
             name: std::ptr::null(),
         };
         assert!(serve_with_limit(&req, 0, || ()).is_none());
-        let first = serve_with_limit(&req, MIB, || ()).unwrap().unwrap();
-        let again = serve_with_limit(&req, MIB, || ()).unwrap().unwrap();
+        let decoded = |r: &Request| match serve_with_limit(r, MIB, || ()).unwrap().unwrap() {
+            Entry::Decoded(bytes) => bytes,
+            Entry::Replay(_) => panic!("valid stream unexpectedly failed"),
+        };
+        let first = decoded(&req);
+        let again = decoded(&req);
         assert!(Arc::ptr_eq(&first, &again));
         assert_eq!(first.as_slice(), &[0x41; 4096]);
 
         // PAGE_DESTINATION with identical zlib stream also hits the cache.
         req.options = ZLIB | MEMORY_SOURCE | PAGE_DESTINATION;
-        let page_hit = serve_with_limit(&req, MIB, || ()).unwrap().unwrap();
+        let page_hit = decoded(&req);
         assert!(Arc::ptr_eq(&first, &page_hit));
 
         // Mutating memory source produces a distinct BLAKE3 key.
@@ -301,7 +753,7 @@ mod tests {
             160, 115, 3, 15, 60, 32, 61,
         ]);
         req.source = src.as_ptr().cast();
-        let changed = serve_with_limit(&req, MIB, || ()).unwrap().unwrap();
+        let changed = decoded(&req);
         assert_eq!(changed.as_slice(), &[0x42; 4096]);
 
         req.options |= BCPACK;

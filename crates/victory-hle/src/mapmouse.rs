@@ -162,6 +162,16 @@ fn wheel_invert(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
+/// The drag's direction, turned around with `VICTORY_MAP_DRAG_INVERT=1`.
+fn drag_invert(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
 /// `VICTORY_MAP_DRAG_SENS`: client pixels to world units, 2.5 by default.
 fn drag_sens(value: Option<&str>) -> f32 {
     value
@@ -183,6 +193,8 @@ static HOOKS_ON: LazyLock<bool> =
 const TOUCHPAD_MAP_PX: f32 = 1280.0;
 static WHEEL_INVERT: LazyLock<bool> =
     LazyLock::new(|| wheel_invert(std::env::var("VICTORY_MAP_WHEEL_INVERT").ok().as_deref()));
+static DRAG_INVERT: LazyLock<bool> =
+    LazyLock::new(|| drag_invert(std::env::var("VICTORY_MAP_DRAG_INVERT").ok().as_deref()));
 static DRAG_SENS: LazyLock<f32> =
     LazyLock::new(|| drag_sens(std::env::var("VICTORY_MAP_DRAG_SENS").ok().as_deref()));
 
@@ -307,8 +319,8 @@ unsafe fn widget_from_holder(holder: u64) -> Option<u64> {
     if !ptr_ok(holder) {
         return None;
     }
-    // SAFETY: a validated widget holder (`0x14530dc70` reads `+0x10`).
-    let w = unsafe { ((holder + 0x10) as *const u64).read_unaligned() };
+    // SAFETY: a validated widget holder (`0x14530dc70` reads `+0x10`), guarded via `memcheck`.
+    let w = unsafe { crate::memcheck::read::<u64>((holder + 0x10) as usize)? };
     ptr_ok(w).then_some(w)
 }
 
@@ -316,17 +328,21 @@ unsafe fn is_widget_visible(w: u64) -> bool {
     if !ptr_ok(w) {
         return false;
     }
-    // SAFETY: a validated `fwuiWidget*`: vtable pointer and visibility bytes
-    // as `0x14530e200` and `0x142a2b0b9..0x142a2b0c9` read them.
+    // SAFETY: a validated `fwuiWidget*`: vtable pointer and visibility bytes,
+    // guarded through `memcheck`.
     unsafe {
-        let vtbl = (w as *const u64).read_unaligned();
+        let Some(vtbl) = crate::memcheck::read::<u64>(w as usize) else {
+            return false;
+        };
         if !ptr_ok(vtbl) {
             return false;
         }
-        let flags = ((w + 0x148) as *const u32).read_unaligned();
+        let Some(flags) = crate::memcheck::read::<u32>((w + 0x148) as usize) else {
+            return false;
+        };
         (flags & 0x400) == 0
-            && ((w + 0x153) as *const u8).read() == 1
-            && ((w + 0x155) as *const u8).read() == 1
+            && crate::memcheck::read::<u8>((w + 0x153) as usize) == Some(1)
+            && crate::memcheck::read::<u8>((w + 0x155) as usize) == Some(1)
     }
 }
 
@@ -336,15 +352,17 @@ unsafe fn is_map_handler_bound(base: usize, handler: u64) -> bool {
         return false;
     }
     // SAFETY: pointer-validated; vtable `0x1461bae50`, the root behaviour's
-    // active byte (`+0x3c`) and the live input binding (`+0x48`).
+    // active byte (`+0x3c`) and live input binding (`+0x48`), guarded via `memcheck`.
     unsafe {
-        if (handler as *const u64).read_unaligned() != (base + MAP_INPUT_HANDLER_VTABLE) as u64 {
+        if crate::memcheck::read::<u64>(handler as usize)
+            != Some((base + MAP_INPUT_HANDLER_VTABLE) as u64)
+        {
             return false;
         }
-        if ((handler + 0x3c) as *const u8).read() == 0 {
+        if crate::memcheck::read::<u8>((handler + 0x3c) as usize).unwrap_or(0) == 0 {
             return false;
         }
-        ptr_ok(((handler + 0x48) as *const u64).read_unaligned())
+        crate::memcheck::read::<u64>((handler + 0x48) as usize).is_some_and(ptr_ok)
     }
 }
 
@@ -354,17 +372,21 @@ unsafe fn is_map_active_at(base: usize, handler: u64, map_cam_override: u64, rec
         return false;
     }
     // SAFETY: `handler` was validated above, the `MapCam` is checked as a
-    // visible widget with a viewport context at `+0x1c0`.
+    // visible widget with a viewport context at `+0x1c0`, guarded via `memcheck`.
     unsafe {
         let map_cam = if ptr_ok(map_cam_override) && (map_cam_override & 0x0f) == 0 {
             map_cam_override
         } else {
-            match widget_from_holder(((handler + 0x30) as *const u64).read_unaligned()) {
+            let Some(holder) = crate::memcheck::read::<u64>((handler + 0x30) as usize) else {
+                return false;
+            };
+            match widget_from_holder(holder) {
                 Some(cam) => cam,
                 None => return false,
             }
         };
-        is_widget_visible(map_cam) && ptr_ok(((map_cam + 0x1c0) as *const u64).read_unaligned())
+        is_widget_visible(map_cam)
+            && crate::memcheck::read::<u64>((map_cam + 0x1c0) as usize).is_some_and(ptr_ok)
     }
 }
 
@@ -420,9 +442,11 @@ unsafe extern "C" fn map_update_entered(regs: *mut Regs) {
         if base == 0 || !ptr_ok(handler) {
             return;
         }
-        // SAFETY: pointer-validated; vtable checked before the binding.
+        // SAFETY: pointer-validated; vtable checked through `memcheck` before the binding.
         unsafe {
-            if (handler as *const u64).read_unaligned() != (base + MAP_INPUT_HANDLER_VTABLE) as u64 {
+            if crate::memcheck::read::<u64>(handler as usize)
+                != Some((base + MAP_INPUT_HANDLER_VTABLE) as u64)
+            {
                 return;
             }
             if is_map_handler_bound(base, handler) {
@@ -443,16 +467,18 @@ unsafe extern "C" fn map_bind_entered(regs: *mut Regs) {
         if base == 0 || !ptr_ok(handler) {
             return;
         }
-        // SAFETY: pointer-validated; vtable and live binding checked.
+        // SAFETY: pointer-validated; vtable and live binding checked through `memcheck`.
         unsafe {
-            if (handler as *const u64).read_unaligned() != (base + MAP_INPUT_HANDLER_VTABLE) as u64
+            if crate::memcheck::read::<u64>(handler as usize)
+                != Some((base + MAP_INPUT_HANDLER_VTABLE) as u64)
                 || !is_map_handler_bound(base, handler)
             {
                 return;
             }
             LIVE_MAP_HANDLER.store(handler as usize, Ordering::Release);
             LAST_MAP_UPDATE_US.store(now_us(), Ordering::Release);
-            if let Some(cam) = widget_from_holder(((handler + 0x30) as *const u64).read_unaligned())
+            if let Some(holder) = crate::memcheck::read::<u64>((handler + 0x30) as usize)
+                && let Some(cam) = widget_from_holder(holder)
                 && (cam & 0x0f) == 0
             {
                 LIVE_MAP_CAM.store(cam as usize, Ordering::Release);
@@ -482,10 +508,13 @@ unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
             return;
         }
         let norm = cursor_norm();
-        // SAFETY: `rdx` points to the call's `[f32; 4]` cursor buffer on the stack.
+        // SAFETY: `rdx` points to the call's `[f32; 4]` cursor buffer on the stack;
+        // guarded through `memcheck`.
         unsafe {
-            (regs.rdx as *mut [f32; 2]).write_unaligned(norm);
-            if HELPERS_OK.load(Ordering::Relaxed) && ((regs.rcx + 0x159) as *const u8).read() == 0 {
+            let _ = crate::memcheck::write::<[f32; 2]>(regs.rdx as usize, norm);
+            if HELPERS_OK.load(Ordering::Relaxed)
+                && crate::memcheck::read::<u8>((regs.rcx + 0x159) as usize) == Some(0)
+            {
                 type SetCursorActiveFn = unsafe extern "C" fn(u64, u8);
                 let set_active: SetCursorActiveFn = std::mem::transmute(base + MAP_SET_CURSOR_ACTIVE);
                 set_active(regs.rcx, 1);
@@ -563,13 +592,13 @@ unsafe fn raycast_map_drag_world_delta(
     {
         return None;
     }
-    // SAFETY: `map_cam` is a live `MapCam*`; the call's prologue matched at install.
+    // SAFETY: `map_cam` is a live `MapCam*`; guarded through `memcheck`.
     unsafe {
-        let vp_ctx = ((map_cam + 0x1c0) as *const u64).read_unaligned();
+        let vp_ctx = crate::memcheck::read::<u64>((map_cam + 0x1c0) as usize)?;
         if !ptr_ok(vp_ctx) {
             return None;
         }
-        let z_plane = ((map_cam + 0x308) as *const f32).read_unaligned();
+        let z_plane = crate::memcheck::read::<f32>((map_cam + 0x308) as usize)?;
         if !z_plane.is_finite() {
             return None;
         }
@@ -603,7 +632,7 @@ unsafe fn ensure_map_cursor_ready(base: usize, handler: u64) {
     }
     // SAFETY: a live handler on the map's thread; prologues matched at install.
     unsafe {
-        if ((handler + 0x159) as *const u8).read() == 0 {
+        if crate::memcheck::read::<u8>((handler + 0x159) as usize) == Some(0) {
             type InitCursorFn = unsafe extern "C" fn(u64);
             type SetCursorActiveFn = unsafe extern "C" fn(u64, u8);
             let init_cursor: InitCursorFn = std::mem::transmute(base + MAP_INIT_CURSOR);
@@ -616,11 +645,11 @@ unsafe fn ensure_map_cursor_ready(base: usize, handler: u64) {
 
 /// Stops a pan the title is easing toward, so the drag wins.
 unsafe fn cancel_map_pan_lerp(map_cam: u64) {
-    // SAFETY: a live `MapCam*` on the map's thread.
+    // SAFETY: a live `MapCam*` on the map's thread; guarded via `memcheck`.
     unsafe {
-        if ((map_cam + 0x350) as *const u32).read_unaligned() != 0 {
-            ((map_cam + 0x350) as *mut u32).write_unaligned(0);
-            ((map_cam + 0x478) as *mut u32).write_unaligned(0);
+        if crate::memcheck::read::<u32>((map_cam + 0x350) as usize).is_some_and(|v| v != 0) {
+            let _ = crate::memcheck::write::<u32>((map_cam + 0x350) as usize, 0);
+            let _ = crate::memcheck::write::<u32>((map_cam + 0x478) as usize, 0);
         }
     }
 }
@@ -632,8 +661,9 @@ unsafe fn notify_map_pan_or_zoom(base: usize, handler: u64) {
     }
     // SAFETY: pointers validated before each call; prologues matched at install.
     unsafe {
-        let map_mgr = ((base + MAP_MGR) as *const u64).read_unaligned();
-        if ptr_ok(map_mgr) {
+        if let Some(map_mgr) = crate::memcheck::read::<u64>(base + MAP_MGR)
+            && ptr_ok(map_mgr)
+        {
             type ResetIdleFn = unsafe extern "C" fn(u64);
             let reset_idle: ResetIdleFn = std::mem::transmute(base + MAP_MGR_RESET_IDLE);
             reset_idle(map_mgr);
@@ -650,7 +680,7 @@ unsafe fn after_pan_or_zoom(base: usize, map_cam: u64, handler: u64) {
     }
     // SAFETY: the caller's live `MapCam*` and handler; prologues matched at install.
     unsafe {
-        ((map_cam + 0x48b) as *mut u8).write(2);
+        let _ = crate::memcheck::write::<u8>((map_cam + 0x48b) as usize, 2);
         type OnDragPostFn = unsafe extern "C" fn(u64);
         let on_drag_post: OnDragPostFn = std::mem::transmute(base + MAP_ON_DRAG_POST);
         on_drag_post(map_cam);
@@ -700,8 +730,8 @@ unsafe fn apply_map_inputs(rax: u64) {
         tracing::info!("map mouse: the world map is open (mouse cursor, click, drag and wheel on it)");
     }
     // While the map is still opening, keep what was queued.
-    // SAFETY: `rax` is a validated live `MapCam*`.
-    if unsafe { ((rax + 0x450) as *const u32).read_unaligned() } != 0 {
+    // SAFETY: `rax` is a validated live `MapCam*`, guarded via `memcheck`.
+    if unsafe { crate::memcheck::read::<u32>((rax + 0x450) as usize) }.unwrap_or(1) != 0 {
         return;
     }
     let (drag_step, wheel_delta) = take_map_inputs();
@@ -716,7 +746,7 @@ unsafe fn apply_map_inputs(rax: u64) {
         if HELPERS_OK.load(Ordering::Relaxed) && mouse_cursor {
             ensure_map_cursor_ready(base, handler);
             // Keeps the cursor from locking onto a blip or pulling the map toward it.
-            ((rax + 0x48b) as *mut u8).write(2);
+            let _ = crate::memcheck::write::<u8>((rax + 0x48b) as usize, 2);
             let norm = cursor_norm();
             type SetCursorNormFn = unsafe extern "C" fn(u64, *const [f32; 2]);
             type SetCursorActiveFn = unsafe extern "C" fn(u64, u8);
@@ -729,11 +759,11 @@ unsafe fn apply_map_inputs(rax: u64) {
         if let Some(drag) = drag_step {
             ensure_map_cursor_ready(base, handler);
             cancel_map_pan_lerp(rax);
-            let (sens, invert) = (*DRAG_SENS, false);
+            let (sens, invert) = (*DRAG_SENS, *DRAG_INVERT);
             let world = raycast_map_drag_world_delta(base, rax, drag.prev_norm, drag.cur_norm, sens, invert)
                 .unwrap_or_else(|| {
-                    let heading = ((rax + 0x238) as *const f32).read_unaligned();
-                    let zoom = ((rax + 0x314) as *const f32).read_unaligned();
+                    let heading = crate::memcheck::read::<f32>((rax + 0x238) as usize).unwrap_or(0.0);
+                    let zoom = crate::memcheck::read::<f32>((rax + 0x314) as usize).unwrap_or(1.0);
                     map_drag_world_delta(drag.dx_px, drag.dy_px, heading, zoom, sens, invert)
                 });
             if world[0].is_finite() && world[1].is_finite() && (world[0] != 0.0 || world[1] != 0.0) {
@@ -757,12 +787,15 @@ unsafe fn apply_map_inputs(rax: u64) {
         if wheel_delta != 0 && ZOOM_OK.load(Ordering::Relaxed) {
             ensure_map_cursor_ready(base, handler);
             cancel_map_pan_lerp(rax);
-            let in_interior = ((rax + 0x3cc) as *const u8).read() != 0;
+            let in_interior =
+                crate::memcheck::read::<u8>((rax + 0x3cc) as usize).unwrap_or(0) != 0;
             if in_interior {
                 // Wheel down in an interior's view: back to the world map.
                 if wheel_delta < 0 && HELPERS_OK.load(Ordering::Relaxed) {
-                    let map_mgr = ((base + MAP_MGR) as *const u64).read_unaligned();
-                    let locked = ptr_ok(map_mgr) && ((map_mgr + 0x486) as *const u8).read() != 0;
+                    let map_mgr = crate::memcheck::read::<u64>(base + MAP_MGR).unwrap_or(0);
+                    let locked = ptr_ok(map_mgr)
+                        && crate::memcheck::read::<u8>((map_mgr + 0x486) as usize).unwrap_or(0)
+                            != 0;
                     if !locked {
                         type SetInteriorFn = unsafe extern "C" fn(u64, u8, u8);
                         type SetCursorActiveFn = unsafe extern "C" fn(u64, u8);
@@ -1615,5 +1648,18 @@ mod tests {
         on_pad_activity();
         assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
         assert_eq!(WHEEL_DELTA.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn drag_invert_env_parser_defaults_off_and_flips_delta() {
+        assert!(!drag_invert(None));
+        assert!(!drag_invert(Some("0")));
+        assert!(!drag_invert(Some("off")));
+        assert!(drag_invert(Some("1")));
+        assert!(drag_invert(Some(" true ")));
+        assert!(drag_invert(Some("ON")));
+        let normal = map_drag_world_delta(20, -10, 0.0, 1.0, 2.5, false);
+        let inverted = map_drag_world_delta(20, -10, 0.0, 1.0, 2.5, true);
+        assert_eq!(inverted, [-normal[0], -normal[1]]);
     }
 }

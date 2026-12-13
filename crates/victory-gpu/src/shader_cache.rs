@@ -272,9 +272,18 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// and Darner (`darner-gpu/src/shader_cache.rs`, GPL-3.0-or-later).
 static KEEP_DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(true);
 static KEEP_VIGNETTE: AtomicBool = AtomicBool::new(true);
+static VIGNETTE_HOOKED: AtomicBool = AtomicBool::new(false);
 static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(true);
 static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(true);
 static POSTFX_ASKED: OnceLock<Strips> = OnceLock::new();
+
+/// Tells the shader cache that `victory_hle::screenfx` is handling
+/// `VICTORY_VIGNETTE` live at runtime (build 1.0.2.1), so shader translation
+/// leaves vignette intact (0% shader cache invalidation and true live ON/OFF
+/// toggling) unless `VICTORY_VIGNETTE_SHADER=0` explicitly requests stripping.
+pub fn set_vignette_hooked(hooked: bool) {
+    VIGNETTE_HOOKED.store(hooked, Ordering::Relaxed);
+}
 
 /// Keeps depth of field (`kept`) or strips circle-of-confusion shaders
 /// (`VICTORY_DEPTH_OF_FIELD=0`). Read once at the first translation.
@@ -353,9 +362,15 @@ pub(crate) fn postfx_asked() -> Strips {
             parse_postfx_env(std::env::var(env_name).ok().as_deref())
                 .unwrap_or_else(|| atomic.load(Ordering::Relaxed))
         };
+        let vignette_kept = if VIGNETTE_HOOKED.load(Ordering::Relaxed) {
+            parse_postfx_env(std::env::var("VICTORY_VIGNETTE_SHADER").ok().as_deref())
+                .unwrap_or(true)
+        } else {
+            keep("VICTORY_VIGNETTE", &KEEP_VIGNETTE)
+        };
         let asked = strips_of(
             keep("VICTORY_DEPTH_OF_FIELD", &KEEP_DEPTH_OF_FIELD),
-            keep("VICTORY_VIGNETTE", &KEEP_VIGNETTE),
+            vignette_kept,
             keep("VICTORY_DARK_EDGES", &KEEP_DARK_EDGES),
             keep("VICTORY_HEAT_HAZE", &KEEP_HEAT_HAZE),
         );

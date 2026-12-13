@@ -193,7 +193,7 @@ fn crc32(data: &[u8]) -> u32 {
 /// UTF-8 with the bytes that are not UTF-8 replaced, so no file is left out of
 /// the zip for its encoding. A UTF-16 file cut off after an odd byte ends
 /// in U+FFFD for it.
-fn decode_text(bytes: &[u8]) -> String {
+pub(crate) fn decode_text(bytes: &[u8]) -> String {
     let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
         let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
         let mut text: String = char::decode_utf16(words)
@@ -214,22 +214,50 @@ fn decode_text(bytes: &[u8]) -> String {
 
 /// A file larger than this is left out: a diagnostic bundle, not an archive.
 const MAX_FILE: u64 = 32 * 1024 * 1024;
+/// Maximum size for pipeline note files beside compiled pipelines (`8 MiB`).
+const PIPELINE_NOTE_MAX: u64 = 8 * 1024 * 1024;
+/// Pipeline note text files bundled from `cache/pipelines/` when present.
+const PIPELINE_NOTES: [&str; 3] = [
+    "drawn-pipelines.txt",
+    "static-samplers.txt",
+    "quad-pipelines.txt",
+];
+/// Diagnostic config files bundled from candidate folders when present.
+const CONFIG_FILES: [&str; 4] = [
+    "victory-launcher.toml",
+    "bindings.ini",
+    "controls.ini",
+    "live.toml",
+];
 
 /// Adds the file at `path`, decoded ([`decode_text`]) and redacted
-/// ([`redact`]), to `entries` as `zip_name`; a file that cannot be read, or
-/// one already in the bundle under that name, is left out.
-fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path) {
+/// ([`redact`]), to `entries` as `zip_name` if it is a regular file of at most
+/// `max_bytes`; a file that cannot be read, or one already in the bundle under
+/// that name, is left out.
+fn add_text_file_with_limit(
+    entries: &mut Vec<(String, Vec<u8>)>,
+    zip_name: String,
+    path: &Path,
+    max_bytes: u64,
+) {
     if entries.iter().any(|(n, _)| *n == zip_name) {
         return;
     }
     let Ok(meta) = fs::metadata(path) else { return };
-    if !meta.is_file() || meta.len() > MAX_FILE {
+    if !meta.is_file() || meta.len() > max_bytes {
         return;
     }
     if let Ok(bytes) = fs::read(path) {
         let clean = redact(&decode_text(&bytes), own_profile());
         entries.push((zip_name, clean.into_bytes()));
     }
+}
+
+/// Adds the file at `path`, decoded ([`decode_text`]) and redacted
+/// ([`redact`]), to `entries` as `zip_name`; a file that cannot be read, or
+/// one already in the bundle under that name, is left out.
+fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path) {
+    add_text_file_with_limit(entries, zip_name, path, MAX_FILE);
 }
 
 /// Chooses a fresh archive name without replacing an earlier diagnostic bundle.
@@ -417,33 +445,129 @@ fn candidate_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// Adds the logs and the launcher settings of one folder. Only our own files:
-/// every `*.log`, and `victory-launcher.toml` (a build file like `Cargo.toml`
-/// is not a diagnostic and is never bundled).
+/// Adds the logs and settings of one folder. Only our own files: every `*.log`,
+/// `victory-launcher.toml`, `bindings.ini`, `controls.ini`, and `live.toml` (a
+/// build file like `Cargo.toml` is not a diagnostic and is never bundled). Also
+/// checks a `logs/` child folder if present.
 fn add_dir(entries: &mut Vec<(String, Vec<u8>)>, dir: &Path) {
-    let Ok(listed) = fs::read_dir(dir) else { return };
-    let mut files: Vec<PathBuf> = listed
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
-                    name.eq_ignore_ascii_case("victory-launcher.toml")
-                        || Path::new(name)
-                            .extension()
-                            .is_some_and(|e| e.eq_ignore_ascii_case("log"))
-                })
-        })
-        .collect();
-    files.sort();
-    for path in files {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        let zip_name = if name.eq_ignore_ascii_case("victory-launcher.toml") {
-            format!("config/{name}")
-        } else {
-            format!("logs/{name}")
-        };
-        add_text_file(entries, zip_name, &path);
+    let is_config = |name: &str| {
+        CONFIG_FILES
+            .iter()
+            .any(|wanted| name.eq_ignore_ascii_case(wanted))
+    };
+    if let Ok(listed) = fs::read_dir(dir) {
+        let mut files: Vec<PathBuf> = listed
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file()
+                    && path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                        is_config(name)
+                            || Path::new(name)
+                                .extension()
+                                .is_some_and(|e| e.eq_ignore_ascii_case("log"))
+                    })
+            })
+            .collect();
+        files.sort();
+        for path in files {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let zip_name = if is_config(name) {
+                format!("config/{name}")
+            } else {
+                format!("logs/{name}")
+            };
+            add_text_file(entries, zip_name, &path);
+        }
+    }
+    let logs_sub = dir.join("logs");
+    if let Ok(listed) = fs::read_dir(&logs_sub) {
+        let mut files: Vec<PathBuf> = listed
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file()
+                    && path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                        name.eq_ignore_ascii_case("play.log.err")
+                            || Path::new(name)
+                                .extension()
+                                .is_some_and(|e| e.eq_ignore_ascii_case("log"))
+                    })
+            })
+            .collect();
+        files.sort();
+        for path in files {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            add_text_file(entries, format!("logs/{name}"), &path);
+        }
+    }
+}
+
+/// Adds an explicit `--play-log <PATH>` file as `launcher/play.log` (decoded
+/// and redacted). Errors if the path does not name a regular file.
+fn add_play_log(entries: &mut Vec<(String, Vec<u8>)>, path: &Path) -> Result<()> {
+    let meta = fs::metadata(path)
+        .with_context(|| format!("reading the launcher play log {}", path.display()))?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "play log is not a regular file: {}",
+        path.display()
+    );
+    anyhow::ensure!(
+        meta.len() <= MAX_FILE,
+        "play log {} is larger than {} MiB",
+        path.display(),
+        MAX_FILE >> 20
+    );
+    let bytes = fs::read(path)
+        .with_context(|| format!("reading the launcher play log {}", path.display()))?;
+    let clean = redact(&decode_text(&bytes), own_profile());
+    entries.push(("launcher/play.log".to_owned(), clean.into_bytes()));
+    Ok(())
+}
+
+/// Pipeline directories to inspect for `drawn-pipelines.txt` and companion notes.
+fn candidate_pipeline_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    for var in ["VICTORY_PIPELINE_CACHE_DIR", "VICTORY_LIBRARY_DIR"] {
+        if let Some(dir) = std::env::var_os(var)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            push(dir);
+        }
+    }
+    if let Ok(cfg) = victory_core::Config::load() {
+        push(cfg.cache_dir.join("pipelines"));
+    }
+    for base in candidate_dirs() {
+        push(base.join("cache").join("pipelines"));
+    }
+    dirs
+}
+
+/// Adds `cache/pipelines/drawn-pipelines.txt` (and companion pipeline notes) from
+/// the first directory in `dirs` that contains each file, skipping files larger
+/// than [`PIPELINE_NOTE_MAX`] (8 MiB).
+fn add_pipeline_notes(entries: &mut Vec<(String, Vec<u8>)>, dirs: &[PathBuf]) {
+    for name in PIPELINE_NOTES {
+        if let Some(path) = dirs.iter().map(|dir| dir.join(name)).find(|p| p.is_file()) {
+            add_text_file_with_limit(
+                entries,
+                format!("cache/pipelines/{name}"),
+                &path,
+                PIPELINE_NOTE_MAX,
+            );
+        }
     }
 }
 
@@ -539,22 +663,39 @@ fn summary(stamp: u64) -> String {
     text
 }
 
-pub fn run(out: Option<PathBuf>) -> Result<()> {
+pub fn run(out: Option<PathBuf>, play_log: Option<PathBuf>) -> Result<()> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    if let Some(path) = play_log.as_deref() {
+        add_play_log(&mut entries, path)?;
+    }
     for dir in candidate_dirs() {
         add_dir(&mut entries, &dir);
     }
     for data_dir in candidate_data_dirs() {
         add_data_logs(&mut entries, &data_dir);
+        for name in ["bindings.ini", "controls.ini", "live.toml"] {
+            add_text_file(
+                &mut entries,
+                format!("config/{name}"),
+                &data_dir.join("7952987A").join(name),
+            );
+        }
     }
     if let Some(path) = std::env::var_os("VICTORY_CONTROLS_FILE").map(PathBuf::from) {
         add_text_file(&mut entries, "config/controls.txt".to_owned(), &path);
     }
-    entries.push(("summary.txt".to_owned(), redact(&summary(stamp), own_profile()).into_bytes()));
+    if let Some(path) = std::env::var_os("VICTORY_CONTROLS_INI").map(PathBuf::from) {
+        add_text_file(&mut entries, "config/controls.ini".to_owned(), &path);
+    }
+    add_pipeline_notes(&mut entries, &candidate_pipeline_dirs());
+    entries.push((
+        "summary.txt".to_owned(),
+        redact(&summary(stamp), own_profile()).into_bytes(),
+    ));
 
     let out_dir = out.unwrap_or_else(|| {
         candidate_dirs()
@@ -736,6 +877,63 @@ mod tests {
         let mut only_title = Vec::new();
         add_data_logs(&mut only_title, &dir);
         assert!(only_title.iter().any(|(n, _)| n == "logs/stalls.log"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundles_extra_config_files_play_log_and_pipeline_notes_with_size_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "victory-ziplogs-extras-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let pipe_dir = dir.join("cache").join("pipelines");
+        fs::create_dir_all(&pipe_dir).unwrap();
+
+        fs::write(dir.join("bindings.ini"), "A = Space\n").unwrap();
+        fs::write(dir.join("controls.ini"), "mouse = 1\n").unwrap();
+        fs::write(dir.join("live.toml"), "fov_3p_foot = 100\n").unwrap();
+        fs::write(dir.join("Cargo.toml"), "[package]\n").unwrap();
+        let play_log = dir.join("custom-play.log");
+        fs::write(&play_log, r"launch C:\Users\Alice\play.log").unwrap();
+        fs::write(pipe_dir.join("drawn-pipelines.txt"), "pipe_hash_1\n").unwrap();
+        // Oversized pipeline note (> 8 MiB) must be skipped.
+        let oversized = vec![b'x'; (PIPELINE_NOTE_MAX as usize) + 1];
+        fs::write(pipe_dir.join("quad-pipelines.txt"), oversized).unwrap();
+
+        let mut entries = Vec::new();
+        add_play_log(&mut entries, &play_log).unwrap();
+        add_dir(&mut entries, &dir);
+        add_pipeline_notes(&mut entries, &[pipe_dir]);
+
+        let names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(names.contains(&"launcher/play.log"), "{names:?}");
+        assert!(names.contains(&"config/bindings.ini"), "{names:?}");
+        assert!(names.contains(&"config/controls.ini"), "{names:?}");
+        assert!(names.contains(&"config/live.toml"), "{names:?}");
+        assert!(
+            names.contains(&"cache/pipelines/drawn-pipelines.txt"),
+            "{names:?}"
+        );
+        assert!(
+            !names.contains(&"config/Cargo.toml"),
+            "build files must never be bundled: {names:?}"
+        );
+        assert!(
+            !names.contains(&"cache/pipelines/quad-pipelines.txt"),
+            "pipeline notes > 8 MiB must be skipped: {names:?}"
+        );
+
+        let play_text = entries
+            .iter()
+            .find(|(n, _)| n == "launcher/play.log")
+            .map(|(_, b)| String::from_utf8(b.clone()).unwrap())
+            .unwrap();
+        assert_eq!(play_text, r"launch C:\Users\<user>\play.log");
+
+        // Non-file --play-log returns an error.
+        assert!(add_play_log(&mut entries, &dir).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

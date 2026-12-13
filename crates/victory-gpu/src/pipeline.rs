@@ -1114,6 +1114,47 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     library::use_pipeline_cache(dir);
 }
 
+/// Shader translation and pipeline creation can share a deferred list
+/// worker's stack (#905). Reserve 8 MiB by default on native Windows, or
+/// 64 MiB on Wine. An explicit zero in `VICTORY_WORKER_STACK_MB` leaves the
+/// stack size to Rust; requests are capped at 1024 MiB.
+///
+/// Ported from VODKA (`larp-gpu/src/pipeline.rs`, GPL-3.0-or-later).
+#[cfg(windows)]
+pub(crate) fn worker_builder() -> std::thread::Builder {
+    let builder = std::thread::Builder::new();
+    let mb = worker_stack_mb(
+        on_wine(),
+        std::env::var("VICTORY_WORKER_STACK_MB").ok().as_deref(),
+    );
+    if mb == 0 {
+        builder
+    } else {
+        builder.stack_size(mb << 20)
+    }
+}
+
+#[cfg(windows)]
+fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups in ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+#[cfg(any(windows, test))]
+fn worker_stack_mb(wine: bool, asked: Option<&str>) -> usize {
+    asked
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(if wine { 64 } else { 8 })
+        .min(1024)
+}
+
 /// Saves the pipeline cache now if anything was added (at the end of a run).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
@@ -1284,5 +1325,23 @@ mod tests {
         assert!(!hair_asked(Some(OsStr::new("off"))));
         assert!(!hair_asked(Some(OsStr::new("FALSE"))));
         assert!(!hair_asked(Some(OsStr::new("no"))));
+    }
+
+    #[test]
+    fn worker_stack_defaults_for_native_and_wine() {
+        for asked in [None, Some(""), Some("invalid"), Some("-1")] {
+            assert_eq!(worker_stack_mb(false, asked), 8);
+            assert_eq!(worker_stack_mb(true, asked), 64);
+        }
+    }
+
+    #[test]
+    fn worker_stack_override_preserves_zero_and_caps_large_requests() {
+        for wine in [false, true] {
+            assert_eq!(worker_stack_mb(wine, Some("0")), 0);
+            assert_eq!(worker_stack_mb(wine, Some("1")), 1);
+            assert_eq!(worker_stack_mb(wine, Some(" 32 ")), 32);
+            assert_eq!(worker_stack_mb(wine, Some("4096")), 1024);
+        }
     }
 }

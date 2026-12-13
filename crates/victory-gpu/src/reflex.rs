@@ -367,25 +367,54 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
     }
 }
 
+fn parse_sleep_enabled(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// Whether [`tick_begin`] / [`submit_begin`] invoke the driver's pre-tick CPU
+/// sleep (`VICTORY_REFLEX_SLEEP`, default `1`). Setting `VICTORY_REFLEX_SLEEP=0`
+/// keeps Reflex initialized and all Streamline PCL frame markers active
+/// (required by DLSS Frame Generation) while skipping the CPU sleep.
+fn sleep_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_sleep_enabled(std::env::var("VICTORY_REFLEX_SLEEP").ok().as_deref());
+        if !on {
+            tracing::info!(
+                "Reflex: pre-tick CPU sleep disabled (VICTORY_REFLEX_SLEEP=0); Streamline Reflex & PCL markers remain active for frame generation"
+            );
+        }
+        on
+    })
+}
+
 /// The title's update thread is about to run a game tick: performs Reflex
-/// sleep (`slReflexSleep` or `NvAPI_D3D_Sleep`) and emits `SimulationStart`.
+/// sleep (`slReflexSleep` or `NvAPI_D3D_Sleep`, unless `VICTORY_REFLEX_SLEEP=0`)
+/// and emits `SimulationStart`.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
-    let before = Instant::now();
-    let slept_ok = match api {
-        Backend::Streamline => crate::streamline::reflex_sleep(frame),
-        // SAFETY: live host device.
-        Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
-    };
-    if !slept_ok {
-        REFUSED.fetch_add(1, Relaxed);
+    if sleep_enabled() {
+        let before = Instant::now();
+        let slept_ok = match api {
+            Backend::Streamline => crate::streamline::reflex_sleep(frame),
+            // SAFETY: live host device.
+            Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
+        };
+        if !slept_ok {
+            REFUSED.fetch_add(1, Relaxed);
+        }
+        let slept = before.elapsed().as_micros() as u64;
+        crate::host::note_hitch_us(crate::host::HITCH_REFLEX, slept);
+        SLEEPS.fetch_add(1, Relaxed);
+        SLEPT_US.fetch_add(slept, Relaxed);
+        LONGEST_US.fetch_max(slept, Relaxed);
     }
-    let slept = before.elapsed().as_micros() as u64;
-    crate::host::note_hitch_us(crate::host::HITCH_REFLEX, slept);
-    SLEEPS.fetch_add(1, Relaxed);
-    SLEPT_US.fetch_add(slept, Relaxed);
-    LONGEST_US.fetch_max(slept, Relaxed);
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
 }
@@ -442,8 +471,8 @@ pub(crate) fn submit_begin() {
     if matches!(api, Backend::Streamline) {
         // When Streamline DLSS-G is active and title update hooks aren't calling
         // `tick_begin`, still invoke `slReflexSleep` once per submitted frame so
-        // Reflex paces submissions before render work begins.
-        if TICK.load(Relaxed) == 0 && FLIPPED.load(Relaxed) == 0 {
+        // Reflex paces submissions before render work begins (unless `VICTORY_REFLEX_SLEEP=0`).
+        if sleep_enabled() && TICK.load(Relaxed) == 0 && FLIPPED.load(Relaxed) == 0 {
             let frame = crate::frame::current().max(1);
             let before = Instant::now();
             if !crate::streamline::reflex_sleep(frame) {
@@ -467,7 +496,7 @@ pub(crate) fn submit_begin() {
         frame.0
     };
     // If update-thread tick hooks aren't wired, perform standalone NVAPI sleep here.
-    if TICK.load(Relaxed) == 0 && FLIPPED.load(Relaxed) == 0 {
+    if sleep_enabled() && TICK.load(Relaxed) == 0 && FLIPPED.load(Relaxed) == 0 {
         let before = Instant::now();
         if let Backend::Nvapi(nv) = api {
             // SAFETY: live host device.
@@ -554,5 +583,18 @@ mod tests {
         assert_eq!(Mode::from_name("boost"), Some(Mode::Boost));
         assert_eq!(Mode::from_name("2"), Some(Mode::Boost));
         assert_eq!(Mode::from_name("bogus"), None);
+    }
+
+    #[test]
+    fn reflex_sleep_env_defaults_on_and_honors_disable_values() {
+        assert!(parse_sleep_enabled(None));
+        assert!(parse_sleep_enabled(Some("")));
+        assert!(parse_sleep_enabled(Some("1")));
+        assert!(parse_sleep_enabled(Some("on")));
+        assert!(parse_sleep_enabled(Some("true")));
+        assert!(!parse_sleep_enabled(Some("0")));
+        assert!(!parse_sleep_enabled(Some(" OFF ")));
+        assert!(!parse_sleep_enabled(Some("false")));
+        assert!(!parse_sleep_enabled(Some("no")));
     }
 }

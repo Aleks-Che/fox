@@ -19,7 +19,7 @@
 mod font;
 pub mod perf;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// The colour of a span of text.
@@ -168,6 +168,54 @@ pub(crate) fn show_in_corner(panel: Panel) {
 /// Shows no panel in the corner from the next present on.
 pub(crate) fn hide_corner() {
     take_away(Place::Corner);
+}
+
+/// F9 size relative to the monitor's text scale (`0` = uninitialized, lazily
+/// read from `VICTORY_PANEL_SCALE` defaulting to `100`). At 96 DPI, 50% of the
+/// normal 0.75 scale would be below the renderer's 0.5 glyph scale floor.
+static PANEL_PERCENT: AtomicU32 = AtomicU32::new(0);
+
+/// Parses a performance-overlay scale from a percentage (`75`..=`200` or
+/// `75%`..=`200%`) or equivalent scale factor (`0.75`..=`2.0`), returning the
+/// rounded percentage (`75..=200`).
+pub fn parse_panel_scale(raw: &str) -> Option<u32> {
+    let text = raw.trim();
+    if let Some(pct) = text.strip_suffix('%') {
+        let v = pct.trim().parse::<f64>().ok()?;
+        return (v.is_finite() && (75.0..=200.0).contains(&v)).then(|| v.round() as u32);
+    }
+    let v = text.parse::<f64>().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    if (75.0..=200.0).contains(&v) {
+        Some(v.round() as u32)
+    } else if (0.75..=2.0).contains(&v) {
+        Some((v * 100.0).round() as u32)
+    } else {
+        None
+    }
+}
+
+/// Resize the F9 panel on its next drawing, within 75% to 200%.
+pub fn ask_panel_scale(percent: u32) {
+    PANEL_PERCENT.store(percent.clamp(75, 200), Ordering::Relaxed);
+}
+
+/// The requested F9 size before fitting the panel to the output.
+pub fn panel_scale() -> u32 {
+    let current = PANEL_PERCENT.load(Ordering::Relaxed);
+    if current != 0 {
+        return current;
+    }
+    let init = std::env::var("VICTORY_PANEL_SCALE")
+        .ok()
+        .and_then(|v| parse_panel_scale(&v))
+        .unwrap_or(100);
+    match PANEL_PERCENT.compare_exchange(0, init, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => init,
+        Err(existing) => existing,
+    }
 }
 
 /// Shows `panel` in the middle of the top from the next present on, in
@@ -639,8 +687,10 @@ fn raster(panel: &Panel, look: Look) -> Picture {
             // The picture's pixels for one of the glyph's.
             let k = look.scale * big as f32;
             let (x0, y0) = (px(left), px(top));
-            let x1 = px(left + glyph[0].len() as u32 * big).min(width);
-            let y1 = px(top + GLYPH_H * big).min(height);
+            // Sampling below uses the rounded origin. Rounding the far
+            // edge separately can lose the final partial column or row.
+            let x1 = (x0 + (glyph[0].len() as f32 * k).ceil() as u32).min(width);
+            let y1 = (y0 + (GLYPH_H as f32 * k).ceil() as u32).min(height);
             for y in y0..y1 {
                 let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
                 for x in x0..x1 {
@@ -759,29 +809,16 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
     }
 }
 
-/// The panel to draw at `place`: its number, its picture and the look it
-/// was drawn with (`look_of` gives it, or none if the panel does not fit),
-/// unless it is the one numbered `drawn`. Drawn outside the place's lock,
-/// which [`show`] takes.
-fn picture(
-    place: Place,
-    drawn: u64,
-    look_of: impl FnOnce(&Panel) -> Option<Look>,
-) -> Option<(u64, Picture, Look)> {
-    let (number, panel) = {
-        let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
-        let (number, panel) = panel.as_ref()?;
-        if *number == drawn {
-            return None;
-        }
-        (*number, panel.clone())
-    };
-    let look = look_of(&panel)?;
-    Some((number, raster(&panel, look), look))
+/// Snapshot the new panel under the same lock as its generation. Fitting,
+/// rasterizing and uploading all happen after releasing the lock.
+fn changed_panel(place: Place, drawn: u64) -> Option<(u64, Panel)> {
+    let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
+    let (number, panel) = panel.as_ref()?;
+    (*number != drawn).then(|| (*number, panel.clone()))
 }
 
 pub(crate) use copy::record;
-use copy::{CornerOutput, Prepared, prepare_corner};
+use copy::{Output as CornerOutput, Prepared, prepare_corner};
 
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
@@ -791,8 +828,8 @@ mod copy {
     use windows::Win32::Graphics::Dxgi::Common::*;
 
     use super::{
-        Look, PLACES, Panel, Picture, Place, SLOTS, Texel, encode, perf, picture, raster, scale,
-        size,
+        Look, PLACES, Panel, Picture, Place, SLOTS, Texel, changed_panel, encode, perf, raster,
+        scale, size,
     };
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
@@ -800,12 +837,31 @@ mod copy {
     /// it. A changed panel is drawn into a new buffer; the one before lives
     /// on with the lists that copy from it.
     struct Drawn {
-        output: (u32, u32, i32),
+        output: Output,
         panel: Option<Prepared>,
         number: u64,
     }
 
-    pub(super) type CornerOutput = (u32, u32, DXGI_FORMAT);
+    /// Both drawing paths key their uploads by the same snapshot. A scale
+    /// change also invalidates F9 uploads without touching the menu or banner.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Output {
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+        panel_percent: Option<u32>,
+    }
+
+    impl Output {
+        fn new(place: Place, width: u32, height: u32, format: DXGI_FORMAT) -> Self {
+            Self {
+                width,
+                height,
+                format,
+                panel_percent: (place == Place::Corner).then(super::panel_scale),
+            }
+        }
+    }
 
     #[derive(Clone)]
     pub(super) struct Prepared {
@@ -817,21 +873,19 @@ mod copy {
     /// Between the corner's panel and the output's edges, before scaling.
     const CORNER_INSET: u32 = 16;
 
-    /// The scale the corner's panel is drawn at: the monitor's scale for
-    /// text (its DPI over 96) times how much the picture is stretched into
-    /// the window, so that the panel is as large on the screen as the
-    /// system's setting asks of text. At 96 DPI it is 3/4: the font's lines
-    /// are 18 pixels, a little above the system's own text. In eighths, so
-    /// that the panel's edges fall the same from one drawing to the next.
-    fn corner_scale(back_height: u32) -> f32 {
+    /// Account for monitor DPI and stretching the back buffer into the
+    /// window. Keep the original eighths at 100%. Sixteenths give exact
+    /// 75% and 125% steps at 96 DPI.
+    fn scale_for(dpi: u32, client_height: u32, back_height: u32, percent: u32) -> f32 {
         const AT_96_DPI: f32 = 0.75;
-        let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, back_height));
         let stretch = if client_height > 0 {
             back_height as f32 / client_height as f32
         } else {
             1.0
         };
-        ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
+        let asked = percent as f32 / 100.0;
+        let steps = if percent == 100 { 8.0 } else { 16.0 };
+        ((dpi as f32 / 96.0 * AT_96_DPI * stretch * asked * steps).round() / steps).clamp(0.5, 4.0)
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
@@ -846,11 +900,46 @@ mod copy {
         })
     }
 
-    fn corner_look(panel: &Panel, width: u32, height: u32) -> Option<Look> {
-        let look = Look::corner(corner_scale(height));
+    fn corner_look(panel: &Panel, output: Output) -> Option<Look> {
+        let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, output.height));
+        fit_corner(panel, output, dpi, client_height)
+    }
+
+    fn fit_corner(panel: &Panel, output: Output, dpi: u32, client_height: u32) -> Option<Look> {
+        let Output {
+            width,
+            height,
+            panel_percent,
+            ..
+        } = output;
+        let at = |percent| scale_for(dpi, client_height, height, percent);
+        let mut look = Look::corner(at(panel_percent.unwrap_or(100)));
         let (w, h) = size(panel, &look);
-        (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height)
-            .then_some(look)
+        let fits = |look: Look| {
+            look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height
+        };
+        if fits(look) {
+            return Some(look);
+        }
+
+        // Only F9 can shrink. Try smaller presets first, then take smaller
+        // steps for tall panels on small outputs at high desktop DPI.
+        let requested = panel_percent?;
+        for percent in [150, 125, 100, 75] {
+            if percent < requested {
+                look = Look::corner(at(percent));
+                if fits(look) {
+                    return Some(look);
+                }
+            }
+        }
+        while look.scale > 0.5 {
+            look.scale -= 1.0 / 16.0;
+            if fits(look) {
+                return Some(look);
+            }
+        }
+        None
     }
 
     fn prepare(
@@ -882,12 +971,10 @@ mod copy {
         })
     }
 
-    pub(super) fn prepare_corner(
-        panel: &Panel,
-        (width, height, format): CornerOutput,
-    ) -> Option<Prepared> {
+    pub(super) fn prepare_corner(panel: &Panel, output: Output) -> Option<Prepared> {
         let host = crate::host::host_made()?;
-        let look = corner_look(panel, width, height)?;
+        let format = output.format;
+        let look = corner_look(panel, output)?;
         let picture = raster(panel, look);
         prepare(host, &picture, format, texel(format)?, look.px(CORNER_INSET))
     }
@@ -930,12 +1017,12 @@ mod copy {
         height: u32,
         place: Place,
     ) -> Option<ID3D12Resource> {
+        let output = Output::new(place, width, height, format);
         if place == Place::Corner && perf::off_present() {
-            let ready = perf::drawn((width, height, format))?;
+            let ready = perf::drawn(output)?;
             return record_prepared(list, back, width, height, place, &ready);
         }
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
-        let output = (width, height, format.0);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
@@ -949,9 +1036,14 @@ mod copy {
                 let s = scale(panel, width, height);
                 (s > 0).then(|| Look::menu(s))
             }
-            Place::Corner | Place::Top => corner_look(panel, width, height),
+            Place::Corner | Place::Top => corner_look(panel, output),
         };
-        if let Some((number, picture, look)) = picture(place, d.number, look_of) {
+        if let Some((number, panel)) = changed_panel(place, d.number) {
+            // An unrenderable replacement must not freeze the old panel.
+            // Keep retrying transient upload failures on the next present.
+            d.panel = None;
+            let look = look_of(&panel)?;
+            let picture = raster(&panel, look);
             let inset = if place == Place::Middle {
                 0
             } else {
@@ -1008,11 +1100,147 @@ mod copy {
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
         Some(buffer.clone())
     }
+
+    #[cfg(test)]
+    mod panel_scale_tests {
+        use super::super::{Band, Row, Span, Tone, ask_panel_scale, panel_scale, parse_panel_scale};
+        use super::*;
+
+        #[test]
+        fn parse_panel_scale_accepts_percentages_and_factors() {
+            for (raw, expected) in [
+                ("75", 75),
+                ("100", 100),
+                ("125%", 125),
+                ("150%", 150),
+                ("200", 200),
+                ("0.75", 75),
+                ("1.25", 125),
+                ("2.0", 200),
+                ("1.236", 124),
+            ] {
+                assert_eq!(parse_panel_scale(raw), Some(expected), "{raw}");
+            }
+            for raw in ["50", "74.99%", "200.01", "0.5", "3", "1.2%", "big", "", "NaN", "inf"] {
+                assert_eq!(parse_panel_scale(raw), None, "{raw}");
+            }
+        }
+
+        #[test]
+        fn panel_scale_preserves_default_rounding_and_accounts_for_desktop_scale() {
+            for (percent, expected) in [
+                (75, 0.5625),
+                (100, 0.75),
+                (125, 0.9375),
+                (150, 1.125),
+                (200, 1.5),
+            ] {
+                assert_eq!(scale_for(96, 1080, 1080, percent), expected);
+            }
+            assert_eq!(scale_for(120, 1080, 1080, 100), 1.0);
+            assert_eq!(scale_for(144, 2160, 2160, 200), 2.25);
+            assert_eq!(scale_for(144, 2160, 1080, 200), 1.125);
+            assert_eq!(scale_for(96, 2160, 720, 75), 0.5);
+            assert_eq!(scale_for(96, 0, 720, 100), 0.75);
+        }
+
+        #[test]
+        fn only_f9_uploads_are_invalidated_by_a_panel_scale_change() {
+            let output = |place| Output::new(place, 1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM);
+            ask_panel_scale(100);
+            let original = PLACES.map(output);
+            assert_eq!(panel_scale(), 100);
+            for (asked, kept) in [
+                (50, 75),
+                (75, 75),
+                (125, 125),
+                (200, 200),
+                (900, 200),
+                (100, 100),
+            ] {
+                ask_panel_scale(asked);
+                let [menu, corner, banner] = PLACES.map(output);
+                assert_eq!(corner.panel_percent, Some(kept));
+                assert_eq!(corner == original[1], kept == 100);
+                assert_eq!(menu, original[0]);
+                assert_eq!(banner, original[2]);
+            }
+        }
+
+        #[test]
+        fn large_panels_fit_both_axes_down_to_the_glyph_floor() {
+            let row = Row {
+                spans: vec![Span {
+                    column: 0,
+                    text: "x".repeat(30),
+                    tone: Tone::Text,
+                }],
+                band: Band::Plain,
+            };
+            let panel = Panel {
+                columns: 30,
+                rows: vec![row; 40],
+            };
+            let fit = |width, height, dpi, panel_percent| {
+                let output = Output {
+                    width,
+                    height,
+                    format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    panel_percent,
+                };
+                fit_corner(&panel, output, dpi, height)
+            };
+            for scale in [0.5, 0.5625, 0.75, 0.9375, 1.125, 1.5] {
+                let look = Look::corner(scale);
+                let (w, h) = size(&panel, &look);
+                let width = look.px(w + 2 * CORNER_INSET);
+                let height = look.px(h + 2 * CORNER_INSET);
+                assert_eq!(fit(width, 2160, 96, Some(200)), Some(look));
+                assert_eq!(fit(3840, height, 96, Some(200)), Some(look));
+            }
+            // Even 75% at 200% desktop DPI would exceed a 720p output.
+            for percent in [75, 100, 200] {
+                let look = fit(1280, 720, 192, Some(percent)).unwrap();
+                let picture = raster(&panel, look);
+                assert_eq!(look.scale, 0.75);
+                assert!(picture.width + 2 * look.px(CORNER_INSET) <= 1280);
+                assert!(picture.height + 2 * look.px(CORNER_INSET) <= 720);
+            }
+            assert!(fit(1280, 720, 192, None).is_none());
+            assert!(fit(640, 360, 96, Some(200)).is_none());
+        }
+    }
 }
 
 #[cfg(test)]
 mod theme_tests {
-    use super::{Band, Look, OverlayPalette, Panel, Picture, Row, Span, Texel, Tone, encode, raster};
+    use super::{
+        Band, CELL_W, Look, OverlayPalette, Panel, Picture, Row, Span, Texel, Tone, encode, raster,
+    };
+
+    #[test]
+    fn small_f9_glyphs_keep_the_last_partial_column() {
+        let look = Look::corner(0.5625); // 75% at 96 DPI.
+        let mut panel = Panel {
+            columns: 5,
+            rows: vec![Row {
+                band: Band::Plain,
+                spans: vec![],
+            }],
+        };
+        let blank = raster(&panel, look);
+        panel.rows[0].spans.push(Span {
+            column: 2,
+            text: "H".into(),
+            tone: Tone::Text,
+        });
+        let image = raster(&panel, look);
+        let x = look.px(look.margin + 2 * CELL_W + 1) + 5;
+        assert!((0..image.height).any(|y| {
+            let i = (y * image.width + x) as usize;
+            image.pixels[i] != blank.pixels[i]
+        }));
+    }
 
     #[test]
     fn overlay_palette_parses_presets_and_token_overrides() {

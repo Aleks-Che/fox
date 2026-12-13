@@ -13,19 +13,27 @@
 
 mod host;
 mod image_watch;
+pub mod achievements;
 #[cfg(windows)]
 pub mod firstperson;
+pub mod fov;
 #[cfg(windows)]
 pub mod live;
 #[cfg(windows)]
 pub mod mapmouse;
 #[cfg(windows)]
+pub mod memcheck;
+#[cfg(windows)]
 pub mod mousehook;
 #[cfg(windows)]
 pub mod native_actions;
+pub mod playtime;
 pub mod population;
 pub mod rainrange;
+pub mod screenfx;
 pub mod settings;
+#[cfg(windows)]
+pub mod spatial_fallback;
 #[cfg(windows)]
 pub mod vehicle;
 #[cfg(all(windows, feature = "diagnostics"))]

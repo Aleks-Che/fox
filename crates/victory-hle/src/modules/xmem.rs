@@ -52,6 +52,297 @@ pub(crate) fn on_wine() -> bool {
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
+// The title's own memory, for `XMemGetWorkingSetStatistics`: what it got
+// from this module, counted apart from the rest of the process (the
+// layer's own memory and the card's copies of title memory).
+// Ported from larp-main (`crates/larp-hle/src/modules/xmem.rs`, GPL-3.0-or-later).
+// shortcut: memory the title gets from the host directly (its imports of
+// `VirtualAlloc` and the heap functions) is not in it.
+
+/// A reservation of the title's: its size, and a number of its own
+/// ([`NEXT_RESERVATION`]), so the one at a base can be told from one made
+/// there later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reservation {
+    size: usize,
+    id: u64,
+}
+
+/// Reservations made by `XMemVirtualAlloc` (not placeholders), by base.
+/// Their committed private pages are the title's. Recorded only while the
+/// title is told its own memory ([`tracking`]).
+static RESERVATIONS: Mutex<BTreeMap<usize, Reservation>> = Mutex::new(BTreeMap::new());
+static NEXT_RESERVATION: AtomicU64 = AtomicU64::new(0);
+
+fn reservations() -> MutexGuard<'static, BTreeMap<usize, Reservation>> {
+    RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Records a reservation of the title's at `base`.
+fn record_reservation(base: usize, size: usize) {
+    let id = NEXT_RESERVATION.fetch_add(1, Ordering::Relaxed);
+    reservations().insert(base, Reservation { size, id });
+}
+
+/// Whether reservations are recorded and their releases watched: only when
+/// the title is told its own memory (`VICTORY_TITLE_MEMORY=title`), so the
+/// default `process` path takes no lock on reservation/free. Always on in
+/// this crate's tests.
+fn tracking() -> bool {
+    cfg!(test) || report_title_memory()
+}
+
+/// Whether an `XMemVirtualAlloc` of `kind` (as made on the host) makes a
+/// reservation to record: a new one, not a placeholder (a commit inside a
+/// reservation is in it).
+fn records(kind: u32) -> bool {
+    kind & MEM_RESERVE != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0
+}
+
+/// Bytes of `XMemAllocDefault` blocks not freed yet (outside 32-bit
+/// memory, which is a reservation above).
+static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// The layout of every live `XMemAllocDefault` block, by the user pointer
+/// handed out: the trusted record a free is checked against (the header
+/// below the pointer is the title's to corrupt and proves nothing).
+static REGISTRY: OnceLock<Mutex<HashMap<usize, Layout>>> = OnceLock::new();
+
+fn registry() -> &'static Mutex<HashMap<usize, Layout>> {
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Records `user`'s layout in `registry`, reserving room for the entry
+/// first, under the same lock acquisition: `false` (nothing recorded) when
+/// the reserve fails.
+fn register_block(
+    registry: &Mutex<HashMap<usize, Layout>>,
+    user: usize,
+    layout: Layout,
+    reserve: impl FnOnce(&mut HashMap<usize, Layout>) -> Result<(), std::collections::TryReserveError>,
+) -> bool {
+    let mut registry = registry.lock().unwrap_or_else(|e| e.into_inner());
+    if reserve(&mut registry).is_err() {
+        return false;
+    }
+    registry.insert(user, layout);
+    true
+}
+
+/// Bytes of physical pages allocated and not freed yet.
+static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// `current + by`, stopping at `usize::MAX`.
+fn saturating_add_bytes(current: usize, by: usize) -> usize {
+    current.saturating_add(by)
+}
+
+/// `current - by`, stopping at 0.
+fn saturating_sub_bytes(current: usize, by: usize) -> usize {
+    current.saturating_sub(by)
+}
+
+/// Adds to a byte counter without wrapping.
+fn counter_add(counter: &AtomicUsize, by: usize) {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(saturating_add_bytes(v, by))
+        })
+        .ok();
+}
+
+/// Subtracts from a byte counter without wrapping.
+fn counter_sub(counter: &AtomicUsize, by: usize) {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(saturating_sub_bytes(v, by))
+        })
+        .ok();
+}
+
+/// The title's own memory: committed private bytes, heap blocks and
+/// physical pages, summed without wrapping.
+fn title_used_total(private: usize, heap: usize, physical: usize) -> usize {
+    saturating_add_bytes(saturating_add_bytes(private, heap), physical)
+}
+
+/// The title's limit: its memory budgets minus what it transferred to
+/// the system, without the sum wrapping or the subtraction underflowing.
+fn title_limit_bytes(gpu_optimal: usize, standard: usize, transferred: usize) -> usize {
+    saturating_sub_bytes(saturating_add_bytes(gpu_optimal, standard), transferred)
+}
+
+/// The committed private bytes of `reservations`; a reservation found
+/// released is forgotten and counts nothing.
+fn committed_private(reservations: &mut Vec<(usize, usize)>) -> Option<usize> {
+    committed_private_with(reservations, |at| {
+        use windows_sys::Win32::System::Memory::VirtualQuery;
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: queries our own address space into `info`.
+        let known = unsafe {
+            VirtualQuery(
+                at as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        } != 0;
+        known.then_some(info)
+    })
+}
+
+/// [`committed_private`] with the region at an address told by `query`.
+fn committed_private_with(
+    reservations: &mut Vec<(usize, usize)>,
+    mut query: impl FnMut(usize) -> Option<MEMORY_BASIC_INFORMATION>,
+) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_PRIVATE};
+    let mut total = 0;
+    let mut complete = true;
+    reservations.retain(|&(base, size)| {
+        let end = base.saturating_add(size);
+        let mut at = base;
+        let mut committed = 0;
+        while at < end {
+            let Some(info) = query(at).filter(|info| info.RegionSize != 0) else {
+                complete = false;
+                break;
+            };
+            if info.State == MEM_FREE || info.AllocationBase as usize != base {
+                return false;
+            }
+            let next = (info.BaseAddress as usize)
+                .saturating_add(info.RegionSize)
+                .min(end);
+            if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE {
+                committed = saturating_add_bytes(committed, next.saturating_sub(at));
+            }
+            at = next;
+        }
+        total = saturating_add_bytes(total, committed);
+        true
+    });
+    complete.then_some(total)
+}
+
+/// Releases the reservation at `base` with `free`, and if it succeeded
+/// forgets it only if the entry still matches the one read before `free`.
+fn release_reservation(base: usize, free: impl FnOnce() -> bool) -> bool {
+    let before = reservations().get(&base).copied();
+    let freed = free();
+    if freed && let Some(entry) = before {
+        let mut map = reservations();
+        if map.get(&base) == Some(&entry) {
+            map.remove(&base);
+        }
+    }
+    freed
+}
+
+/// Forgets the reservations of `recorded` (a copy) that the walk dropped
+/// from `walked`, each only if it is still the one copied.
+fn forget_walked_out(recorded: &[(usize, Reservation)], walked: &[(usize, usize)]) {
+    let mut live = reservations();
+    for (base, entry) in recorded {
+        if walked.binary_search_by_key(base, |&(at, _)| at).is_err()
+            && live.get(base) == Some(entry)
+        {
+            live.remove(base);
+        }
+    }
+}
+
+/// Reusable storage for the title-memory reservation walk.
+#[derive(Default)]
+struct ReservationWalk {
+    recorded: Vec<(usize, Reservation)>,
+    walked: Vec<(usize, usize)>,
+}
+
+impl ReservationWalk {
+    /// Refreshes the two sorted snapshots from the live reservation map.
+    fn snapshot(&mut self, live: &BTreeMap<usize, Reservation>) {
+        self.recorded.clear();
+        self.recorded
+            .extend(live.iter().map(|(&base, &entry)| (base, entry)));
+        self.walked.clear();
+        self.walked
+            .extend(self.recorded.iter().map(|&(base, entry)| (base, entry.size)));
+    }
+}
+
+static RESERVATION_WALK: LazyLock<Mutex<ReservationWalk>> =
+    LazyLock::new(|| Mutex::new(ReservationWalk::default()));
+
+/// The title's own memory in use: what it committed of its `XMemVirtualAlloc`
+/// reservations, its `XMemAllocDefault` blocks and its physical pages. Walked
+/// again at most every 250 ms (the title asks often).
+fn title_used() -> Option<usize> {
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, used)) = *last
+        && at.elapsed() < Duration::from_millis(250)
+    {
+        return Some(used);
+    }
+    let mut walk = RESERVATION_WALK.lock().unwrap_or_else(|e| e.into_inner());
+    let live = reservations();
+    walk.snapshot(&live);
+    drop(live);
+    let private = committed_private(&mut walk.walked);
+    if walk.walked.len() < walk.recorded.len() {
+        forget_walked_out(&walk.recorded, &walk.walked);
+    }
+    let Some(private) = private else {
+        return last.map(|(_, used)| used);
+    };
+    let used = title_used_total(
+        private,
+        HEAP_BYTES.load(Ordering::Relaxed),
+        PHYSICAL_BYTES.load(Ordering::Relaxed),
+    );
+    *last = Some((Instant::now(), used));
+    Some(used)
+}
+
+/// `VICTORY_TITLE_MEMORY=title`: tell the title its own memory as what it uses
+/// ([`title_used`]). Otherwise (`process`, the default) all the process has
+/// committed, as before.
+pub(crate) fn report_title_memory() -> bool {
+    static TITLE: OnceLock<bool> = OnceLock::new();
+    *TITLE.get_or_init(|| {
+        let value = std::env::var("VICTORY_TITLE_MEMORY").ok();
+        let title = title_mode(value.as_deref()).unwrap_or_else(|| {
+            tracing::warn!(
+                value = ?value,
+                "VICTORY_TITLE_MEMORY is neither `title` nor `process`: taken as `process`"
+            );
+            false
+        });
+        tracing::info!(
+            title,
+            "title memory: what the title is told it uses (VICTORY_TITLE_MEMORY=title|process)"
+        );
+        title
+    })
+}
+
+/// What a value of `VICTORY_TITLE_MEMORY` asks: `Some(true)` for `title`,
+/// `Some(false)` for `process` or none, `None` for anything else.
+fn title_mode(value: Option<&str>) -> Option<bool> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "process") => Some(false),
+        Some("title") => Some(true),
+        Some(_) => None,
+    }
+}
+
+/// What the title is told it uses: its own memory (`own`) when it is told
+/// that and there is a figure, otherwise what the process has committed.
+fn told(own: Option<usize>, process: usize, title: bool) -> usize {
+    own.filter(|_| title).unwrap_or(process)
+}
+
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
 /// privilege.
@@ -774,6 +1065,9 @@ pub extern "system" fn XMemVirtualAlloc(
         victory_gpu::title_memory_write_combined(at as usize, size);
     }
     if !at.is_null() {
+        if tracking() && records(kind) {
+            record_reservation(at as usize, size);
+        }
         // Fresh reservation (null-base or fixed-address): clear any stale
         // GPU-read-only records before applying this reservation's protection.
         if kind & MEM_RESERVE != 0
@@ -938,6 +1232,18 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             PAGE_READWRITE,
         );
     }
+    alloc_default(size, attributes, |user, layout| {
+        register_block(registry(), user, layout, |registry| registry.try_reserve(1))
+    })
+}
+
+/// Allocates one non-32-bit block and records it through `register` before
+/// counting it in `HEAP_BYTES` or returning it to the title.
+fn alloc_default(
+    size: usize,
+    attributes: u64,
+    register: impl FnOnce(usize, Layout) -> bool,
+) -> *mut c_void {
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
@@ -953,13 +1259,21 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     }
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
+    let user = unsafe { block.add(layout.align()) };
+    if !register(user as usize, layout) {
+        // SAFETY: `block` came from `alloc(layout)` above and was never
+        // published or counted.
+        unsafe { dealloc(block, layout) };
+        return std::ptr::null_mut();
+    }
+    counter_add(&HEAP_BYTES, layout.size());
+    // SAFETY: as above.
     unsafe {
-        let user = block.add(layout.align());
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
-        user.cast()
     }
+    user.cast()
 }
 
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
@@ -971,15 +1285,31 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            VirtualFree(address, 0, MEM_RELEASE);
+            let free = || VirtualFree(address, 0, MEM_RELEASE) != 0;
+            if tracking() {
+                release_reservation(address as usize, free);
+            } else {
+                free();
+            }
             return;
         }
         let user = address.cast::<u8>();
-        let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
-        dealloc(
-            user.sub(align),
-            Layout::from_size_align_unchecked(size, align),
-        );
+        // Only the layout recorded at allocation, keyed by this exact pointer,
+        // may free the block: a forged header, interior/foreign pointer, or
+        // double free frees nothing.
+        let layout = registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(user as usize));
+        let Some(layout) = layout else {
+            tracing::warn!(
+                "xmem: free of {:#x}, which is no live block of this allocator; nothing is freed",
+                user as usize
+            );
+            return;
+        };
+        counter_sub(&HEAP_BYTES, layout.size());
+        dealloc(user.sub(layout.align()), layout);
     }
 }
 
@@ -1394,6 +1724,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
     });
+    counter_add(&PHYSICAL_BYTES, size);
     let mut table = page_table_mut();
     let first = table.next_page;
     table.next_page += n * FRAMES;
@@ -1429,7 +1760,11 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     let mut table = page_table_mut();
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
+    let freed = gone.len();
     drop(table);
+    if freed > 0 {
+        counter_sub(&PHYSICAL_BYTES, freed.saturating_mul(PAGE));
+    }
     drop(gone);
     1
 }
@@ -3059,29 +3394,30 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    // "Used" is all the process has committed by default (`process`), or the
+    // title's own memory (`title_used`) when `VICTORY_TITLE_MEMORY=title`.
+    // Logged at the first asking and at every 1,024th.
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    let asked = ASKED.fetch_add(1, Ordering::Relaxed);
+    let logged = asked.is_multiple_of(1024);
+    let title = report_title_memory();
+    let own = title.then(title_used).flatten();
+    let process = counters.PagefileUsage;
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_limit: title_limit_bytes(gpu_optimal, standard, TRANSFERRED.load(Ordering::Relaxed)),
+        title_used: told(own, process, title),
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
-    // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
-    // memory and the card's included (27 GB in run 60's gameplay against a
-    // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
-    static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let asked = ASKED.fetch_add(1, Ordering::Relaxed);
-    if asked.is_multiple_of(1024) {
+    if logged {
         tracing::info!(
             asked = asked + 1,
             which = _which,
             limit_mb = stats.title_limit >> 20,
-            used_mb = stats.title_used >> 20,
-            "the title asks how much memory it uses"
+            told_mb = stats.title_used >> 20,
+            title_mb = ?own.map(|own| own >> 20),
+            process_mb = process >> 20,
+            "title memory: the title asked how much it uses"
         );
     }
     // SAFETY: checked non-null; the title passes room for the structure.
@@ -3120,7 +3456,17 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
         victory_gpu::title_memory_freed(address as usize, size);
     }
     // SAFETY: the title's own arguments.
-    let ok = unsafe { VirtualFree(address, size, kind) };
+    let free = || unsafe { VirtualFree(address, size, kind) };
+    let ok = if kind & MEM_RELEASE != 0 && tracking() {
+        let mut freed = 0;
+        release_reservation(address as usize, || {
+            freed = free();
+            freed != 0
+        });
+        freed
+    } else {
+        free()
+    };
     if ok != 0 {
         let base = address as usize;
         if kind & MEM_COALESCE_PLACEHOLDERS != 0 {
@@ -4035,5 +4381,260 @@ mod tests {
 
         assert_eq!(XMemMapPhysicalPages(span, 4, std::ptr::null()), span);
         assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
+    }
+
+    /// Serializes the tests that snapshot and mutate the global `HEAP_BYTES` counter.
+    static HEAP_BYTES_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn heap_bytes_guard() -> MutexGuard<'static, ()> {
+        HEAP_BYTES_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn xmem_records_its_reservations_but_not_placeholders() {
+        const SIZE: usize = 4 * MIB;
+        let at = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            SIZE,
+            MEM_RESERVE | MEM_COMMIT,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(at, 0);
+        assert_eq!(reservations().get(&at).map(|r| r.size), Some(SIZE));
+        assert_ne!(title_virtual_free(at as *mut c_void, 0, MEM_RELEASE), 0);
+        assert!(!reservations().contains_key(&at));
+        assert!(records(MEM_RESERVE) && records(MEM_RESERVE | MEM_COMMIT));
+        assert!(!records(MEM_COMMIT) && !records(MEM_RESERVE | MEM_RESERVE_PLACEHOLDER));
+        let placeholder = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            SIZE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        ) as usize;
+        assert_ne!(placeholder, 0);
+        assert!(
+            !reservations().contains_key(&placeholder),
+            "a placeholder is not recorded"
+        );
+        assert_ne!(
+            title_virtual_free(placeholder as *mut c_void, 0, MEM_RELEASE),
+            0
+        );
+        let block = XMemAllocDefault(SIZE, ALLOC_32BIT);
+        assert!(!block.is_null());
+        assert!(
+            reservations().contains_key(&(block as usize)),
+            "a 32-bit block is a reservation"
+        );
+        XMemFreeDefault(block, ALLOC_32BIT);
+        assert!(
+            !reservations().contains_key(&(block as usize)),
+            "forgotten at its free"
+        );
+    }
+
+    #[test]
+    fn the_title_is_told_its_own_memory_only_when_asked_and_known() {
+        assert_eq!(title_mode(None), Some(false));
+        assert_eq!(title_mode(Some("process")), Some(false));
+        assert_eq!(title_mode(Some(" Title ")), Some(true));
+        for unknown in ["1", "on", "titel"] {
+            assert_eq!(title_mode(Some(unknown)), None, "{unknown}");
+        }
+        assert_eq!(told(Some(5), 9, true), 5);
+        assert_eq!(told(Some(5), 9, false), 9);
+        assert_eq!(told(None, 9, true), 9, "no figure yet: the process'");
+    }
+
+    #[test]
+    fn title_memory_walk_reuses_snapshot_storage() {
+        let first = BTreeMap::from([
+            (0x7f_0000_0000, Reservation { size: MIB, id: 1 }),
+            (0x7f_0002_0000, Reservation { size: 2 * MIB, id: 2 }),
+        ]);
+        let mut walk = ReservationWalk::default();
+        walk.snapshot(&first);
+        let recorded_capacity = walk.recorded.capacity();
+        let walked_capacity = walk.walked.capacity();
+        assert_eq!(
+            walk.walked,
+            vec![(0x7f_0000_0000, MIB), (0x7f_0002_0000, 2 * MIB)]
+        );
+
+        walk.snapshot(&first);
+        assert_eq!(walk.recorded.capacity(), recorded_capacity);
+        assert_eq!(walk.walked.capacity(), walked_capacity);
+
+        let next = BTreeMap::from([
+            (0x7f_0002_0000, Reservation { size: 3 * MIB, id: 3 }),
+            (0x7f_0004_0000, Reservation { size: 4 * MIB, id: 4 }),
+        ]);
+        walk.snapshot(&next);
+        assert_eq!(walk.recorded.len(), 2);
+        assert_eq!(
+            walk.walked,
+            vec![(0x7f_0002_0000, 3 * MIB), (0x7f_0004_0000, 4 * MIB)]
+        );
+    }
+
+    #[test]
+    fn title_memory_walk_forgets_released_but_keeps_one_recorded_since() {
+        use windows_sys::Win32::System::Memory::MEM_FREE;
+        const SIZE: usize = 4 * MIB;
+        let base = 0x7e_0000_0000;
+        record_reservation(base, SIZE);
+        let first = reservations()[&base];
+        let recorded = [(base, first)];
+        let mut walked = vec![(base, SIZE)];
+        let free = |at: usize| {
+            Some(MEMORY_BASIC_INFORMATION {
+                BaseAddress: at as *mut c_void,
+                RegionSize: SIZE,
+                State: MEM_FREE,
+                ..Default::default()
+            })
+        };
+        assert_eq!(committed_private_with(&mut walked, free), Some(0));
+        assert!(walked.is_empty(), "found released");
+        record_reservation(base, SIZE);
+        let second = reservations()[&base];
+        assert_ne!(first, second);
+        forget_walked_out(&recorded, &walked);
+        assert_eq!(
+            reservations().get(&base),
+            Some(&second),
+            "the newer one stays"
+        );
+        forget_walked_out(&[(base, second)], &walked);
+        assert!(!reservations().contains_key(&base));
+    }
+
+    #[test]
+    fn title_memory_counts_physical_pages_while_they_are_held() {
+        let before = PHYSICAL_BYTES.load(Ordering::Relaxed);
+        let mut count = 3usize;
+        let mut pages = [0usize; 3];
+        assert_eq!(
+            XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()),
+            1
+        );
+        assert_eq!(count, 3);
+        assert_eq!(PHYSICAL_BYTES.load(Ordering::Relaxed), before + 3 * PAGE);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+        assert_eq!(PHYSICAL_BYTES.load(Ordering::Relaxed), before + PAGE);
+        let again = [pages[0], pages[2]];
+        assert_eq!(XMemFreePhysicalPages(2, again.as_ptr()), 1);
+        assert_eq!(PHYSICAL_BYTES.load(Ordering::Relaxed), before);
+        let mut none = 0usize;
+        assert_eq!(
+            XMemAllocatePhysicalPages(0, &mut none, pages.as_mut_ptr()),
+            0
+        );
+        assert_eq!(PHYSICAL_BYTES.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn title_memory_counts_default_allocator_blocks() {
+        let _guard = heap_bytes_guard();
+        let before = HEAP_BYTES.load(Ordering::Relaxed);
+        let block = XMemAllocDefault(1000, 0);
+        assert!(!block.is_null());
+        assert!(HEAP_BYTES.load(Ordering::Relaxed) >= before + 1000);
+        XMemFreeDefault(block, 0);
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn a_free_that_names_no_live_block_frees_nothing() {
+        let _guard = heap_bytes_guard();
+        let before = HEAP_BYTES.load(Ordering::Relaxed);
+        let block = XMemAllocDefault(1000, 0);
+        assert!(!block.is_null());
+        let counted = HEAP_BYTES.load(Ordering::Relaxed);
+        assert!(counted >= before + 1000);
+        XMemFreeDefault((block as *const u8).wrapping_add(8) as *mut _, 0);
+        XMemFreeDefault(0x1_0000usize as *mut _, 0);
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), counted);
+        XMemFreeDefault(block, 0);
+        let freed = HEAP_BYTES.load(Ordering::Relaxed);
+        XMemFreeDefault(block, 0);
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), freed);
+    }
+
+    #[test]
+    fn a_forged_header_does_not_change_the_free() {
+        let _guard = heap_bytes_guard();
+        let before = HEAP_BYTES.load(Ordering::Relaxed);
+        let block = XMemAllocDefault(1000, 0);
+        assert!(!block.is_null());
+        // SAFETY: the header words sit in the block's own alignment padding.
+        unsafe {
+            (block as *mut u8)
+                .sub(HEADER)
+                .cast::<[usize; 2]>()
+                .write([2048, 32]);
+        }
+        XMemFreeDefault(block, 0);
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn a_failed_registry_reserve_records_nothing() {
+        let registry = Mutex::new(HashMap::new());
+        let layout = layout(1000, 0).expect("a plain block's layout");
+        let failed = register_block(&registry, 42, layout, |map| map.try_reserve(usize::MAX));
+        assert!(!failed, "an impossible reserve fails");
+        assert!(
+            registry.lock().unwrap().is_empty(),
+            "nothing is recorded on failure"
+        );
+        let recorded = register_block(&registry, 42, layout, |map| map.try_reserve(1));
+        assert!(recorded);
+        assert_eq!(registry.lock().unwrap().get(&42), Some(&layout));
+    }
+
+    #[test]
+    fn an_allocation_whose_registration_fails_is_null_and_uncounted() {
+        let _guard = heap_bytes_guard();
+        let before = HEAP_BYTES.load(Ordering::Relaxed);
+        let block = alloc_default(1000, 0, |_, _| false);
+        assert!(block.is_null());
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
+    }
+
+    #[test]
+    fn byte_counters_saturate_instead_of_wrapping() {
+        assert_eq!(saturating_add_bytes(5, 3), 8);
+        assert_eq!(saturating_add_bytes(usize::MAX - 1, 1), usize::MAX);
+        assert_eq!(saturating_add_bytes(usize::MAX, 1), usize::MAX);
+        assert_eq!(saturating_sub_bytes(5, 3), 2);
+        assert_eq!(saturating_sub_bytes(3, 5), 0);
+        assert_eq!(saturating_sub_bytes(0, 1), 0);
+
+        let full = AtomicUsize::new(usize::MAX);
+        counter_add(&full, 1);
+        assert_eq!(full.load(Ordering::Relaxed), usize::MAX);
+
+        let counter = AtomicUsize::new(1000);
+        counter_sub(&counter, 1000);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        counter_sub(&counter, 1000);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn title_figures_saturate_instead_of_wrapping() {
+        assert_eq!(title_used_total(1, 2, 3), 6);
+        assert_eq!(title_used_total(usize::MAX - 1, 1, 1), usize::MAX);
+        assert_eq!(title_used_total(usize::MAX, 1, 1), usize::MAX);
+        assert_eq!(title_limit_bytes(10, 5, 3), 12);
+        assert_eq!(title_limit_bytes(10, 5, 15), 0);
+        assert_eq!(title_limit_bytes(10, 5, 20), 0);
+        assert_eq!(title_limit_bytes(usize::MAX, 1, 0), usize::MAX);
+        assert_eq!(title_limit_bytes(usize::MAX, usize::MAX, usize::MAX), 0);
     }
 }

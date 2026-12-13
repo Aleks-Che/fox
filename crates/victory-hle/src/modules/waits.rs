@@ -28,11 +28,34 @@ const MAX_WAIT_SPIN_US: u32 = 200;
 /// Poll cadence while the title's wait is in its short spin window.
 const WAIT_POLL_INTERVAL: Duration = Duration::from_micros(1);
 
+/// Parses an unsigned decimal integer saturating at `u128::MAX` so huge
+/// environment values clamp to the cap rather than reading as malformed/off.
+/// Surrounding whitespace and one leading `+` are accepted; empty or
+/// non-digit inputs return `None`.
+fn parse_saturating_u128(raw: &str) -> Option<u128> {
+    let v = raw.trim();
+    let v = v.strip_prefix('+').unwrap_or(v);
+    if v.is_empty() {
+        return None;
+    }
+    let mut acc: u128 = 0;
+    for b in v.bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        acc = acc
+            .saturating_mul(10)
+            .saturating_add(u128::from(b - b'0'));
+    }
+    Some(acc)
+}
+
 /// Parse the opt-in spin window, keeping malformed values and unset values off.
+/// Parsed saturating so a value past `u32::MAX` — or past `u128::MAX` — clamps
+/// to [`MAX_WAIT_SPIN_US`] instead of failing to parse and reading as off.
 fn parse_wait_spin_us(raw: Option<&str>) -> u32 {
-    raw.and_then(|value| value.trim().parse::<u32>().ok())
-        .unwrap_or(0)
-        .min(MAX_WAIT_SPIN_US)
+    let parsed = raw.and_then(parse_saturating_u128).unwrap_or(0);
+    parsed.min(u128::from(MAX_WAIT_SPIN_US)) as u32
 }
 
 /// The spin window is fixed at module initialization, before title imports are resolved.
@@ -40,15 +63,13 @@ fn wait_spin_us() -> u32 {
     static SPIN_US: OnceLock<u32> = OnceLock::new();
     *SPIN_US.get_or_init(|| {
         let raw = std::env::var("VICTORY_WAIT_SPIN_US").ok();
-        let requested = raw
-            .as_deref()
-            .and_then(|value| value.trim().parse::<u32>().ok());
+        let requested = raw.as_deref().and_then(parse_saturating_u128);
         let spin_us = parse_wait_spin_us(raw.as_deref());
 
         if let Some(requested) = requested {
-            if requested > MAX_WAIT_SPIN_US {
+            if requested > u128::from(MAX_WAIT_SPIN_US) {
                 tracing::warn!(
-                    requested_us = requested,
+                    requested_us = requested.min(u128::from(u64::MAX)) as u64,
                     max_us = MAX_WAIT_SPIN_US,
                     "VICTORY_WAIT_SPIN_US was clamped"
                 );
@@ -174,9 +195,19 @@ mod tests {
         assert_eq!(parse_wait_spin_us(None), 0);
         assert_eq!(parse_wait_spin_us(Some("0")), 0);
         assert_eq!(parse_wait_spin_us(Some(" 50 ")), 50);
+        assert_eq!(parse_wait_spin_us(Some("+50")), 50);
         assert_eq!(parse_wait_spin_us(Some("200")), 200);
         assert_eq!(parse_wait_spin_us(Some("201")), MAX_WAIT_SPIN_US);
+        // Values exceeding u32::MAX, u64::MAX, and u128::MAX saturate and clamp.
+        assert_eq!(parse_wait_spin_us(Some("4294967296")), MAX_WAIT_SPIN_US);
+        assert_eq!(
+            parse_wait_spin_us(Some("9999999999999999999999999999999999999999999")),
+            MAX_WAIT_SPIN_US
+        );
         assert_eq!(parse_wait_spin_us(Some("not-a-number")), 0);
+        assert_eq!(parse_wait_spin_us(Some("-5")), 0);
+        assert_eq!(parse_wait_spin_us(Some("")), 0);
+        assert_eq!(parse_wait_spin_us(Some("+")), 0);
     }
 
     #[test]

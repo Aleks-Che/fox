@@ -209,6 +209,14 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
     RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Discards buffered `PadHaptics` samples (called when in-game Vibration &
+/// Haptics Strength drops to zero so buffered audio cannot replay on unmute).
+pub(super) fn clear_pending() {
+    if let Some(ring) = lock().as_mut() {
+        ring.clear();
+    }
+}
+
 /// Writes `frames` (stereo, before gain) into `out` (interleaved `channels`
 /// floats per frame) on channels 3 and 4; all other channels are zeroed.
 fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) {
@@ -245,12 +253,13 @@ unsafe fn pad_haptics_group(base: usize) -> Option<usize> {
 /// Hook entry placed in front of the mixer's per-group output step (`0x4E59960`).
 #[cfg(windows)]
 unsafe extern "system" fn output_step(group: usize) -> usize {
-    if ACTIVE.load(Ordering::Relaxed) {
+    let feedback = super::Feedback::current();
+    if feedback.enabled() && ACTIVE.load(Ordering::Relaxed) {
         let base = IMAGE.load(Ordering::Relaxed);
         // SAFETY: title's live mix group on its mixer thread.
         unsafe {
             if pad_haptics_group(base) == Some(group) {
-                take(group);
+                take(group, feedback);
             }
         }
     }
@@ -266,7 +275,7 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
 /// # Safety
 /// `group` must be the live `PadHaptics` mix group during its output step.
 #[cfg(windows)]
-unsafe fn take(group: usize) {
+unsafe fn take(group: usize, feedback: super::Feedback) {
     // SAFETY: group fields and channel float buffers of length `FRAME`.
     unsafe {
         let channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32) as usize;
@@ -293,7 +302,9 @@ unsafe fn take(group: usize) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut() {
+        if let Some(ring) = lock().as_mut()
+            && feedback.allows()
+        {
             ring.push(left, right);
         }
     }
@@ -784,6 +795,7 @@ mod player {
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
+            let mut applied = super::super::Feedback::default();
             tracing::info!(
                 name,
                 channels,
@@ -801,6 +813,22 @@ mod player {
                 std::thread::sleep(Duration::from_millis(3));
                 if STOPPING.load(Ordering::Acquire) {
                     break;
+                }
+                // Reset the dedicated controller stream on any feedback generation
+                // change so samples already submitted to WASAPI are discarded cleanly.
+                let now = super::super::Feedback::current();
+                if now != applied {
+                    if applied.enabled() {
+                        client.Stop()?;
+                        client.Reset()?;
+                    }
+                    if now.enabled() {
+                        client.Start()?;
+                    }
+                    applied = now;
+                }
+                if !applied.enabled() {
+                    continue;
                 }
                 let padding = client.GetCurrentPadding()?;
                 if padding >= target {
@@ -822,7 +850,7 @@ mod player {
                     }
                     (got, stats)
                 };
-                if got > 0 {
+                if got > 0 && applied.allows() {
                     let data = render.GetBuffer(got as u32)?;
                     let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
                     let out = &mut mixed[..got * channels];

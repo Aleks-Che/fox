@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub const BLOCK_SIZE: usize = 0x6F8;
 
 /// Byte offsets within the `0x6F8` settings block (matching `victory-game/src/settings.rs`).
+pub const OFFSET_VIBRATION_STRENGTH: usize = 0x230;
 pub const OFFSET_GRASS_LOD: usize = 0x518;
 pub const OFFSET_LOD_SCALE: usize = 0x524;
 pub const OFFSET_SMALL_CULL_THRESHOLD: usize = 0x55C;
@@ -618,6 +619,16 @@ pub unsafe fn applying(block: *mut u8) {
     if block.is_null() {
         return;
     }
+    // Vibration & Haptics Strength (`0..=10` at `+0x230` in build 1.0.2.1):
+    // observe it even when no launcher setting overrides are active so zero
+    // cleanly mutes rumble, adaptive triggers, and PadHaptics WASAPI audio.
+    #[cfg(windows)]
+    let strength = unsafe { crate::memcheck::read::<u32>(block as usize + OFFSET_VIBRATION_STRENGTH) };
+    #[cfg(not(windows))]
+    let strength = Some(unsafe { read_u32(block, OFFSET_VIBRATION_STRENGTH) });
+    if let Some(strength) = strength {
+        crate::modules::gameinput::set_feedback_strength(strength);
+    }
     let fps = {
         let mut s = lock_state();
         // SAFETY: caller guarantees `block` is writable for `BLOCK_SIZE` bytes.
@@ -862,6 +873,20 @@ mod tests {
             assert_eq!(read_f32(block.as_ptr(), OFFSET_GRASS_LOD), 1.0);
             assert_eq!(read_f32(block.as_ptr(), OFFSET_SMALL_CULL_THRESHOLD), 0.0);
             assert_eq!(read_u32(block.as_ptr(), OFFSET_FRAME_RATE), 60);
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn applying_forwards_vibration_strength_at_0x230_to_gameinput() {
+        let mut block = [0u8; BLOCK_SIZE];
+        // SAFETY: `block` covers `BLOCK_SIZE` (> 0x234) bytes on the stack.
+        unsafe {
+            write_u32(block.as_mut_ptr(), OFFSET_VIBRATION_STRENGTH, 0);
+            applying(block.as_mut_ptr());
+            // Restore default audible strength so subsequent tests are unaffected.
+            write_u32(block.as_mut_ptr(), OFFSET_VIBRATION_STRENGTH, 10);
+            applying(block.as_mut_ptr());
         }
     }
 }

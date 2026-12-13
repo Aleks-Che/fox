@@ -17,16 +17,70 @@ pub(super) const ULTRAWIDE_WIDTH: u32 = 3440;
 /// [`WIDTH`] x [`HEIGHT`], so it stays inside the console profile's budget.
 pub(super) const WIDE_1610: (u32, u32) = (1920, 1200);
 
-/// Extra output sizes `VICTORY_NATIVE_OUTPUT=<w>x<h>` may name.
+/// Extra output sizes `VICTORY_NATIVE_OUTPUT=<w>x<h>` may name for the
+/// `native_1440p` patcher (when `VICTORY_ULTRAWIDE=0`).
 pub(super) fn named_output(value: &str) -> Option<(u32, u32)> {
-    let (w, h) = value.trim().split_once(['x', 'X'])?;
-    let size = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    let size = parse_size(value)?;
     [WIDE_1610].contains(&size).then_some(size)
 }
 
-/// Whether aspect-preserving black bars (`VICTORY_FIT_BARS`, on unless `0`)
-/// apply for a run: disabled when native ultrawide output is active or
-/// explicitly turned off with `VICTORY_FIT_BARS=0`.
+/// Parses `<width>x<height>` (case-insensitive `x`, trimmed).
+pub(super) fn parse_size(value: &str) -> Option<(u32, u32)> {
+    let (w, h) = value.trim().split_once(['x', 'X'])?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+/// Direct ultrawide and 16:10 presets that automatically engage built-in
+/// `victory-ultrawide` aspect, HUD, and cutscene patches when
+/// `VICTORY_ULTRAWIDE` is unset (#933).
+pub(super) const AUTO_ULTRAWIDE_SIZES: [(u32, u32); 4] = [
+    (ULTRAWIDE_WIDTH, HEIGHT),
+    WIDE_1610,
+    (2560, 1600),
+    (3840, 2400),
+];
+
+/// Resolves an automatic `victory-ultrawide` target size from direct preset
+/// env vars (`VICTORY_NATIVE_ULTRAWIDE=1`, `VICTORY_NATIVE_OUTPUT=3440x1440`
+/// or 16:10 presets `1920x1200`/`2560x1600`/`3840x2400`, or
+/// `VICTORY_OUTPUT=3440x1440` / 16:10) when `VICTORY_ULTRAWIDE` is unset
+/// (not explicitly `0` or `1`).
+pub(super) fn auto_ultrawide_preset(
+    ultrawide_env: Option<&str>,
+    native_ultrawide_env: Option<&str>,
+    native_output_env: Option<&str>,
+    output_env: Option<&str>,
+) -> Option<(u32, u32)> {
+    if ultrawide_env.is_some_and(|v| !v.trim().is_empty()) {
+        return None;
+    }
+    if native_ultrawide_env.is_some_and(|v| v.trim() == "1") {
+        return Some((ULTRAWIDE_WIDTH, HEIGHT));
+    }
+    if let Some(size) = native_output_env.and_then(parse_size)
+        && AUTO_ULTRAWIDE_SIZES.contains(&size)
+    {
+        return Some(size);
+    }
+    if let Some(size) = output_env.and_then(parse_size)
+        && AUTO_ULTRAWIDE_SIZES.contains(&size)
+    {
+        return Some(size);
+    }
+    None
+}
+
+/// Whether `VICTORY_STRETCH=1` requests stretching to fill the display
+/// (acting as an alias for `VICTORY_FIT_BARS=0` when `VICTORY_FIT_BARS` is
+/// unset or empty).
+pub(super) fn stretch_asked(stretch_env: Option<&str>, fit_bars_env: Option<&str>) -> bool {
+    stretch_env.is_some_and(|v| v.trim() == "1")
+        && fit_bars_env.is_none_or(|v| v.trim().is_empty())
+}
+
+/// Whether aspect-preserving black bars (`VICTORY_FIT_BARS`, on unless `0` or
+/// `VICTORY_STRETCH=1`) apply for a run: disabled when native ultrawide output
+/// is active or explicitly turned off with `VICTORY_FIT_BARS=0`.
 #[allow(dead_code)]
 pub(super) fn fit_bars_enabled(ultrawide: bool, env_value: Option<&str>) -> bool {
     !ultrawide && env_value.map(str::trim) != Some("0")
@@ -136,5 +190,59 @@ mod tests {
             assert_eq!(bytes % (2 << 20), 0);
             assert!(u64::from(bytes) >= 2 * u64::from(width) * u64::from(height) * 4);
         }
+    }
+
+    #[test]
+    fn auto_ultrawide_engages_for_3440x1440_and_16_10_unless_opted_out() {
+        // Direct 3440x1440 presets auto-enable ultrawide when VICTORY_ULTRAWIDE is unset.
+        assert_eq!(
+            auto_ultrawide_preset(None, Some("1"), None, None),
+            Some((3440, 1440))
+        );
+        assert_eq!(
+            auto_ultrawide_preset(None, None, Some("3440x1440"), None),
+            Some((3440, 1440))
+        );
+        assert_eq!(
+            auto_ultrawide_preset(None, None, None, Some("3440X1440")),
+            Some((3440, 1440))
+        );
+        // 16:10 presets via VICTORY_NATIVE_OUTPUT auto-enable ultrawide too.
+        assert_eq!(
+            auto_ultrawide_preset(None, None, Some("2560x1600"), None),
+            Some((2560, 1600))
+        );
+        assert_eq!(
+            auto_ultrawide_preset(None, None, Some("3840x2400"), None),
+            Some((3840, 2400))
+        );
+        assert_eq!(
+            auto_ultrawide_preset(None, None, Some("1920x1200"), None),
+            Some((1920, 1200))
+        );
+        // Explicit VICTORY_ULTRAWIDE=0 opts out; VICTORY_ULTRAWIDE=1 takes the INI path.
+        assert_eq!(
+            auto_ultrawide_preset(Some("0"), Some("1"), Some("3440x1440"), Some("3440x1440")),
+            None
+        );
+        assert_eq!(
+            auto_ultrawide_preset(Some("1"), None, Some("3440x1440"), None),
+            None
+        );
+        // Standard 16:9 sizes do not auto-enable ultrawide.
+        assert_eq!(
+            auto_ultrawide_preset(None, None, Some("2560x1440"), Some("3840x2160")),
+            None
+        );
+    }
+
+    #[test]
+    fn stretch_env_aliases_fit_bars_zero_only_when_fit_bars_is_unset() {
+        assert!(stretch_asked(Some("1"), None));
+        assert!(stretch_asked(Some(" 1 "), Some("")));
+        assert!(!stretch_asked(Some("0"), None));
+        assert!(!stretch_asked(None, None));
+        assert!(!stretch_asked(Some("1"), Some("1")));
+        assert!(!stretch_asked(Some("1"), Some("0")));
     }
 }

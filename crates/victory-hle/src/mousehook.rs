@@ -102,6 +102,54 @@ impl AtomicPair {
     }
 }
 
+/// A slow render frame can outlast [`LIVE_US`] even with continuous raw input
+/// (`#824`). Track the last motion packet timestamp to distinguish continuous
+/// motion across a frame hitch from a stale accumulated mouse movement while
+/// bounding total gap at [`MINIGAME_LOCK_US`].
+struct LookMotion {
+    counts: AtomicPair,
+    last_motion_us: AtomicU64,
+}
+
+impl LookMotion {
+    const fn new() -> Self {
+        Self {
+            counts: AtomicPair::new(),
+            last_motion_us: AtomicU64::new(0),
+        }
+    }
+
+    fn add(&self, dx: i32, dy: i32, now: u64) {
+        if dx != 0 || dy != 0 {
+            // Publish before the release on `counts` so any drain observing this
+            // packet sees a timestamp at least as recent as the packet.
+            self.last_motion_us.store(now, Ordering::Relaxed);
+            self.counts.add(dx, dy);
+        }
+    }
+
+    fn take(&self, last_look: u64, now: u64) -> Option<(i32, i32)> {
+        let counts = self.counts.take();
+        if last_look == 0 {
+            return None;
+        }
+        let gap = now.saturating_sub(last_look);
+        if gap >= MINIGAME_LOCK_US
+            || (gap > LIVE_US
+                && now.saturating_sub(self.last_motion_us.load(Ordering::Relaxed)) > LIVE_US)
+        {
+            return None;
+        }
+        Some(counts)
+    }
+
+    fn clear(&self) {
+        // A timestamp without counts cannot move the camera; avoid erasing a
+        // racing packet's timestamp.
+        self.counts.clear();
+    }
+}
+
 /// Decides whether two camera calls belong to the same engine tick (survives
 /// > 1.5 ms frame spikes when `engine_ms` matches, capped at 50 ms).
 #[inline]
@@ -168,8 +216,8 @@ static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
 /// Published by [`TickLock`] when every camera block in a tick has look disabled.
 static LOOK_LOCKED_BY_BLOCK: AtomicBool = AtomicBool::new(false);
 static TICK_LOCK: Mutex<TickLock> = Mutex::new(TickLock::NEW);
-/// Mouse counts not yet given to the camera (lock-free packed pair).
-static CAM_DELTA: AtomicPair = AtomicPair::new();
+/// Mouse counts not yet given to the camera (lock-free packed pair + timestamp).
+static CAM_DELTA: LookMotion = LookMotion::new();
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when_us, engine_ms, dx, dy)` of the last hand-out, for blending cameras.
@@ -301,7 +349,7 @@ pub(crate) fn camera_locked_for_minigame() -> bool {
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DELTA.add(dx, dy);
+        CAM_DELTA.add(dx, dy, now_us());
     }
 }
 
@@ -341,12 +389,7 @@ fn take_motion(block: usize, engine_ms: u32) -> (i32, i32) {
     if share_latched(last_block, block, last_us, now, last_ms, engine_ms) {
         return (last_dx, last_dy);
     }
-    let (dx, dy) = CAM_DELTA.take();
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US {
-        (0, 0)
-    } else {
-        (dx, dy)
-    };
+    let (dx, dy) = CAM_DELTA.take(last, now).unwrap_or((0, 0));
     *latch = (block, now, engine_ms, dx, dy);
     (dx, dy)
 }
@@ -372,18 +415,29 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
 
     // Check if GTA VI's own `look_pull` disabled camera look on this block:
     // `[block + 0x34c] == 0`, or `[block + 0x20/+0x24]` both 0, or `[block + 0x30/+0x34]` both 0.
+    let block_addr = block as usize;
     let block_locked = unsafe {
-        let count = (block as *const u8).add(0x34c).cast::<u32>().read_unaligned();
-        let s20 = (block as *const u8).add(0x20).cast::<f32>().read_unaligned();
-        let s24 = (block as *const u8).add(0x24).cast::<f32>().read_unaligned();
-        let s30 = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
-        let s34 = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
+        let Some(count) = crate::memcheck::read::<u32>(block_addr + 0x34c) else {
+            return;
+        };
+        let Some(s20) = crate::memcheck::read::<f32>(block_addr + 0x20) else {
+            return;
+        };
+        let Some(s24) = crate::memcheck::read::<f32>(block_addr + 0x24) else {
+            return;
+        };
+        let Some(s30) = crate::memcheck::read::<f32>(block_addr + 0x30) else {
+            return;
+        };
+        let Some(s34) = crate::memcheck::read::<f32>(block_addr + 0x34) else {
+            return;
+        };
         count == 0 || (s20 == 0.0 && s24 == 0.0) || (s30 == 0.0 && s34 == 0.0)
     };
     let base = BASE.load(Ordering::Relaxed);
-    // SAFETY: `ENGINE_TIME_MS` lies in mapped `.data` when `base != 0`.
+    // SAFETY: `ENGINE_TIME_MS` lies in mapped `.data` when `base != 0`, guarded via `memcheck`.
     let now_ms = if base != 0 {
-        unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() }
+        unsafe { crate::memcheck::read::<u32>(base + ENGINE_TIME_MS).unwrap_or(0) }
     } else {
         0
     };
@@ -434,10 +488,14 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             * gameinput::look_scale();
         let invert_y = gameinput::look_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
-        // filled `+0x00..+0x38`; `now_ms` was read from `ENGINE_TIME_MS`.
+        // filled `+0x00..+0x38`; guarded through `memcheck`.
         unsafe {
-            let zoom_x = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
-            let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
+            let Some(zoom_x) = crate::memcheck::read::<f32>(block_addr + 0x30) else {
+                return;
+            };
+            let Some(zoom_y) = crate::memcheck::read::<f32>(block_addr + 0x34) else {
+                return;
+            };
             let sx = if zoom_x.is_finite() && (0.02..=2.0).contains(&zoom_x) {
                 zoom_x
             } else {
@@ -452,18 +510,23 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             // mouse up (-dy) raises pitch.
             let dh = -(dx as f32) * sens * sx;
             let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
-            let heading_ptr = (block as *mut u8).cast::<f32>();
-            let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
-            let cur_h = heading_ptr.read_unaligned();
-            let cur_p = pitch_ptr.read_unaligned();
-            heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
-            pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
-            (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
-            (block as *mut u8)
-                .add(0x90)
-                .cast::<u32>()
-                .write_unaligned(now_ms);
-            (block as *mut u8).add(0x94).write(1);
+            let Some(cur_h) = crate::memcheck::read::<f32>(block_addr) else {
+                return;
+            };
+            let Some(cur_p) = crate::memcheck::read::<f32>(block_addr + 0x04) else {
+                return;
+            };
+            let _ = crate::memcheck::write::<f32>(
+                block_addr,
+                if cur_h.is_finite() { cur_h + dh } else { dh },
+            );
+            let _ = crate::memcheck::write::<f32>(
+                block_addr + 0x04,
+                if cur_p.is_finite() { cur_p + dp } else { dp },
+            );
+            let _ = crate::memcheck::write::<f32>(block_addr + 0x8c, 1.0);
+            let _ = crate::memcheck::write::<u32>(block_addr + 0x90, now_ms);
+            let _ = crate::memcheck::write::<u8>(block_addr + 0x94, 1);
         }
     });
 }
@@ -793,31 +856,39 @@ unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let entry = entries + (mid * 16) as u64;
-        // SAFETY: the caller checked `entries` points at a table of `count` entries.
-        let entry_hash = unsafe { (entry as *const u32).read_unaligned() };
+        // SAFETY: guarded through `memcheck::read`.
+        let Some(entry_hash) = (unsafe { crate::memcheck::read::<u32>(entry as usize) }) else {
+            return false;
+        };
         match entry_hash.cmp(&hash) {
             std::cmp::Ordering::Less => lo = mid + 1,
             std::cmp::Ordering::Greater => hi = mid,
             std::cmp::Ordering::Equal => {
-                // SAFETY: each pointer is checked before it is read through.
+                // SAFETY: each pointer is guarded through `memcheck::read`.
                 unsafe {
-                    let comp = ((entry + 8) as *const u64).read_unaligned();
+                    let Some(comp) = crate::memcheck::read::<u64>((entry + 8) as usize) else {
+                        return false;
+                    };
                     if !ptr_ok(comp) {
                         return false;
                     }
-                    let vtbl = (comp as *const u64).read_unaligned();
+                    let Some(vtbl) = crate::memcheck::read::<u64>(comp as usize) else {
+                        return false;
+                    };
                     if !ptr_ok(vtbl)
-                        || ((vtbl + 0x28) as *const u64).read_unaligned()
-                            != (base + HUD_STD_STATE_VFN) as u64
+                        || crate::memcheck::read::<u64>((vtbl + 0x28) as usize)
+                            != Some((base + HUD_STD_STATE_VFN) as u64)
                     {
                         return false;
                     }
-                    if ((comp + 0x3a) as *const u8).read() != 2
-                        || ((comp + 0x38) as *const u16).read_unaligned() != 0
+                    if crate::memcheck::read::<u8>((comp + 0x3a) as usize) != Some(2)
+                        || crate::memcheck::read::<u16>((comp + 0x38) as usize) != Some(0)
                     {
                         return false;
                     }
-                    let vis = ((comp + 0x34) as *const u32).read_unaligned();
+                    let Some(vis) = crate::memcheck::read::<u32>((comp + 0x34) as usize) else {
+                        return false;
+                    };
                     return (vis & 2) != 0 || (vis & 1) == 0;
                 }
             }
@@ -827,14 +898,14 @@ unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -
 }
 
 unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
-    // SAFETY: `base + UI_HUD_MGR` lies in the known build's `.data`.
+    // SAFETY: `base + UI_HUD_MGR` lies in the known build's `.data`, guarded via `memcheck`.
     unsafe {
-        let mgr = ((base + UI_HUD_MGR) as *const u64).read_unaligned();
+        let mgr = crate::memcheck::read::<u64>(base + UI_HUD_MGR)?;
         if !ptr_ok(mgr) {
             return None;
         }
-        let entries = ((mgr + 0x20) as *const u64).read_unaligned();
-        let count = ((mgr + 0x28) as *const u16).read_unaligned() as usize;
+        let entries = crate::memcheck::read::<u64>((mgr + 0x20) as usize)?;
+        let count = crate::memcheck::read::<u16>((mgr + 0x28) as usize)? as usize;
         ((1..=4096).contains(&count) && ptr_ok(entries)).then_some((entries, count))
     }
 }
@@ -846,13 +917,13 @@ pub fn is_radial_wheel_active() -> bool {
     if base == 0 {
         return false;
     }
-    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
+    // SAFETY: `BASE` is set only for the known build; guarded through `memcheck`.
     unsafe {
-        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
-            || *((base + USER_PAUSE) as *const u8) != 0
-            || *((base + MENU_PAUSE) as *const u8) != 0
-            || *((base + SYS_PAUSE) as *const u8) != 0
-            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
+        if crate::memcheck::read::<u8>(base + UI_FRONTEND_ACTIVE) != Some(0)
+            || crate::memcheck::read::<u8>(base + USER_PAUSE) != Some(0)
+            || crate::memcheck::read::<u8>(base + MENU_PAUSE) != Some(0)
+            || crate::memcheck::read::<u8>(base + SYS_PAUSE) != Some(0)
+            || crate::memcheck::read::<u64>(base + LOCAL_PLAYER).is_none_or(|p| p == 0)
         {
             return false;
         }
@@ -1007,5 +1078,30 @@ mod tests {
             mouse_owner(&[stolen], ours),
             MouseOwner::Other(other as usize)
         );
+    }
+
+    #[test]
+    fn look_motion_survives_long_frame_hitch_with_fresh_input_but_drops_stale_and_minigame_gaps() {
+        let motion = LookMotion::new();
+        // First look (`last_look == 0`) discards initial pre-camera motion.
+        motion.add(10, -5, 1_000);
+        assert_eq!(motion.take(0, 2_000), None);
+
+        // Normal frame (< 100 ms): keeps motion.
+        motion.add(12, -4, 15_000);
+        assert_eq!(motion.take(10_000, 26_000), Some((12, -4)));
+
+        // #824: 150 ms render hitch (> LIVE_US, < MINIGAME_LOCK_US) with recent
+        // mouse motion (20 ms old) preserves accumulated movement.
+        motion.add(30, -10, 230_000);
+        assert_eq!(motion.take(100_000, 250_000), Some((30, -10)));
+
+        // 150 ms gap with stale motion (> LIVE_US old) is discarded.
+        motion.add(30, -10, 120_000);
+        assert_eq!(motion.take(100_000, 250_000), None);
+
+        // >= MINIGAME_LOCK_US (250 ms) gap always discards even with fresh motion.
+        motion.add(30, -10, 349_000);
+        assert_eq!(motion.take(100_000, 350_000), None);
     }
 }

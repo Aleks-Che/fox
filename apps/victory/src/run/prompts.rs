@@ -1,7 +1,8 @@
-//! Button-prompt wiring (`VICTORY_PROMPTS=auto|keys|playstation|xbox`):
-//! resolves the prompt style, feeds custom `VICTORY_CONTROLS_FILE` key bindings
-//! and the active Windows keyboard layout's printed letters into
-//! `victory_game::prompts`, and installs the build-checked UI movie hook.
+//! Button-prompt wiring (`VICTORY_PROMPTS=auto|keys|playstation|nintendo|xbox`):
+//! resolves the prompt style, feeds custom `VICTORY_CONTROLS_FILE` key bindings,
+//! driving-context keycaps (`#920`), and the active Windows keyboard layout's
+//! printed letters into `victory_game::prompts`, and installs the build-checked
+//! UI movie hook.
 //!
 //! When `VICTORY_PROMPTS=auto`, installs live multi-style prompts via
 //! `victory_game::prompts::hook::install_choice` (KeyCaps + PlayStation + stock
@@ -64,8 +65,9 @@ fn is_right_stick(control: PadControl) -> bool {
 /// Returns `(mouse_enabled, bound_keys)` where `bound_keys` lists every
 /// gamepad control and its non-zero virtual keys in priority order. When mouse
 /// look is enabled (`mouse` is not `0`), any right-stick direction still at its
-/// default `I`/`J`/`K`/`L` binding is omitted so `victory_game::prompts` draws
-/// `Mouse` / `M↑` / `M↓` / `M←` / `M→` instead of `I`/`J`/`K`/`L`.
+/// default `I`/`J`/`K`/`L` binding is returned as an empty key list (`Vec::new()`)
+/// so `victory_game::prompts` renders crisp directional vector mouse icons
+/// instead of stock `(R)` or `I`/`J`/`K`/`L`.
 #[cfg(any(windows, test))]
 pub(super) fn parse_bound_keys(text: &str) -> (bool, Vec<(PadControl, Vec<u8>)>) {
     let mut mouse = true;
@@ -86,15 +88,51 @@ pub(super) fn parse_bound_keys(text: &str) -> (bool, Vec<(PadControl, Vec<u8>)>)
     let bound = CONTROL_DEFAULTS
         .iter()
         .zip(keys)
-        .filter_map(|(&(_, control, default_pair), pair)| {
+        .map(|(&(_, control, default_pair), pair)| {
             if mouse && is_right_stick(control) && pair == default_pair {
-                return None;
+                return (control, Vec::new());
             }
             let active: Vec<u8> = pair.into_iter().filter(|&vk| vk != 0).collect();
-            Some((control, active))
+            (control, active)
         })
         .collect();
     (mouse, bound)
+}
+
+/// Ensures `bound` (from `victory_hle::modules::gameinput::bound_keys()`) has
+/// explicit entries for the four directional Right Stick controls so
+/// `victory_game::prompts` renders directional vector mouse icons when mouse
+/// look is active (empty `Vec::new()`) or explicit rebound keys otherwise.
+#[cfg(any(windows, test))]
+pub(super) fn with_right_stick_mouse_icons(
+    bound: &mut Vec<(PadControl, Vec<u8>)>,
+    controls_text: Option<&str>,
+    mnk_enabled: bool,
+) {
+    let rs_entries: Vec<(PadControl, Vec<u8>)> = if let Some(text) = controls_text {
+        parse_bound_keys(text)
+            .1
+            .into_iter()
+            .filter(|(c, _)| is_right_stick(*c))
+            .collect()
+    } else if mnk_enabled {
+        [
+            PadControl::RightStickUp,
+            PadControl::RightStickDown,
+            PadControl::RightStickLeft,
+            PadControl::RightStickRight,
+        ]
+        .into_iter()
+        .map(|c| (c, Vec::new()))
+        .collect()
+    } else {
+        return;
+    };
+    for (control, keys) in rs_entries {
+        if !bound.iter().any(|(c, _)| *c == control) {
+            bound.push((control, keys));
+        }
+    }
 }
 
 /// Initial prompt look for `VICTORY_PROMPTS=auto` before any input event arrives:
@@ -207,7 +245,8 @@ pub(super) fn install_from_env(image: &victory_loader::LoadedImage, hash: &str) 
         return;
     };
     let controls_file = std::env::var_os("VICTORY_CONTROLS_FILE");
-    let controls_text = (asked != PromptsAsked::Forced(Style::PlayStation))
+    let needs_keys = matches!(asked, PromptsAsked::Auto | PromptsAsked::Forced(Style::KeyCaps));
+    let controls_text = needs_keys
         .then(|| {
             controls_file
                 .as_deref()
@@ -224,17 +263,12 @@ pub(super) fn install_from_env(image: &victory_loader::LoadedImage, hash: &str) 
         controls_text.as_deref(),
     );
 
-    if matches!(asked, PromptsAsked::Auto | PromptsAsked::Forced(Style::KeyCaps)) {
+    if needs_keys {
         let _ = prompts::use_printed_letters(printed_letters());
-        if let Some(text) = controls_text.as_deref() {
-            let (_, bound) = parse_bound_keys(text);
-            let _ = prompts::use_bound_keys(bound);
-        } else if mnk_enabled {
-            // Mouse look without a controls file still omits default I/J/K/L
-            // right-stick bindings so `(R)` prompts display `Mouse` / `M↑↓←→`.
-            let (_, bound) = parse_bound_keys("");
-            let _ = prompts::use_bound_keys(bound);
-        }
+        prompts::use_driving_keys(victory_hle::modules::gameinput::driving_keys());
+        let mut bound = victory_hle::modules::gameinput::bound_keys();
+        with_right_stick_mouse_icons(&mut bound, controls_text.as_deref(), mnk_enabled);
+        let _ = prompts::use_bound_keys(bound);
     }
 
     match asked {
@@ -265,6 +299,7 @@ pub(super) fn install_from_env(image: &victory_loader::LoadedImage, hash: &str) 
         PromptsAsked::Forced(style) => {
             let label = match style {
                 Style::PlayStation => "PlayStation symbols",
+                Style::Nintendo => "Nintendo labels",
                 Style::KeyCaps => "Keyboard key caps",
             };
             // SAFETY: `image` is mapped and bound for the verified `build`, and
@@ -288,7 +323,7 @@ mod tests {
 
     use super::{
         auto_initial_style, auto_pick_style, parse_bound_keys, printed_letters_with,
-        resolve_controls_mode,
+        resolve_controls_mode, with_right_stick_mouse_icons,
     };
 
     #[test]
@@ -313,9 +348,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_bound_keys_omits_default_ijkl_right_stick_when_mouse_look_is_active() {
-        // Default mouse=1 with untouched I/J/K/L: all four RightStick* controls omitted
-        // so `victory_game::prompts` displays `Mouse` / `M↑↓←→`.
+    fn parse_bound_keys_leaves_default_ijkl_right_stick_empty_for_vector_mouse_icons() {
+        // Default mouse=1 with untouched I/J/K/L: all four RightStick* controls return
+        // `Some((control, Vec::new()))` so `victory_game::prompts` renders crisp directional
+        // vector mouse icons instead of stock `(R)`!
         let (mouse, bound) = parse_bound_keys("a 20\n");
         assert!(mouse);
         for control in [
@@ -324,9 +360,13 @@ mod tests {
             PadControl::RightStickLeft,
             PadControl::RightStickRight,
         ] {
-            assert!(
-                !bound.iter().any(|(c, _)| *c == control),
-                "{control:?} should be omitted when mouse look is active"
+            assert_eq!(
+                bound
+                    .iter()
+                    .find(|(c, _)| *c == control)
+                    .map(|(_, v)| v.as_slice()),
+                Some(&[][..]),
+                "{control:?} should carry an empty key list when mouse look is active"
             );
         }
         // Explicitly rebinding a right-stick direction to a non-default key keeps it.
@@ -339,11 +379,72 @@ mod tests {
                 .map(|(_, v)| v.as_slice()),
             Some(&[0x26][..])
         );
-        assert!(
-            !bound2
+        assert_eq!(
+            bound2
                 .iter()
-                .any(|(c, _)| *c == PadControl::RightStickDown)
+                .find(|(c, _)| *c == PadControl::RightStickDown)
+                .map(|(_, v)| v.as_slice()),
+            Some(&[][..])
         );
+    }
+
+    #[test]
+    fn with_right_stick_mouse_icons_appends_empty_entries_when_mnk_is_active() {
+        let mut bound = vec![(PadControl::A, vec![0x10])];
+        with_right_stick_mouse_icons(&mut bound, None, true);
+        for control in [
+            PadControl::RightStickUp,
+            PadControl::RightStickDown,
+            PadControl::RightStickLeft,
+            PadControl::RightStickRight,
+        ] {
+            assert_eq!(
+                bound
+                    .iter()
+                    .find(|(c, _)| *c == control)
+                    .map(|(_, v)| v.as_slice()),
+                Some(&[][..])
+            );
+        }
+
+        let mut bound_custom = vec![(PadControl::A, vec![0x10])];
+        with_right_stick_mouse_icons(&mut bound_custom, Some("look_up 26\n"), true);
+        assert_eq!(
+            bound_custom
+                .iter()
+                .find(|(c, _)| *c == PadControl::RightStickUp)
+                .map(|(_, v)| v.as_slice()),
+            Some(&[0x26][..])
+        );
+        assert_eq!(
+            bound_custom
+                .iter()
+                .find(|(c, _)| *c == PadControl::RightStickDown)
+                .map(|(_, v)| v.as_slice()),
+            Some(&[][..])
+        );
+    }
+
+    #[test]
+    fn forced_nintendo_style_resolves_cleanly() {
+        use victory_game::prompts::parse_prompts_env;
+        for val in ["nintendo", "switch", "switch-pro"] {
+            assert_eq!(
+                parse_prompts_env(Some(OsStr::new(val))),
+                PromptsAsked::Forced(Style::Nintendo),
+                "{val}"
+            );
+            assert_eq!(
+                resolve_style(
+                    PromptsAsked::Forced(Style::Nintendo),
+                    true,
+                    false,
+                    || false,
+                    || false,
+                ),
+                Some(Style::Nintendo)
+            );
+        }
     }
 
     #[test]

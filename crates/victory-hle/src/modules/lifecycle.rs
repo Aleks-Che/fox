@@ -331,8 +331,11 @@ fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    victory_gpu::on_window_gone(window_gone);
+    super::kernel::save_pipelines_on_console_close();
     keep_awake();
     crate::modules::theme::apply(hwnd);
+    detach_ime(hwnd);
     if crate::modules::gameinput::mouse_look_active() {
         crate::mousehook::ensure_raw_input_thread();
     }
@@ -342,6 +345,46 @@ fn hook(hwnd: HWND) {
         let title = wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC);
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
+    }
+}
+
+/// Detaches the Windows IME from `hwnd` so CJK input methods (MS Pinyin,
+/// Sogou, etc.) never pop up candidate boxes or intercept WASD/Shift keys
+/// during gameplay. Opt out with `VICTORY_IME_DETACH=0` (ported from LarpCity,
+/// GPL-3.0-or-later, dynamically resolving `imm32.dll!ImmAssociateContextEx`).
+fn detach_ime(hwnd: HWND) {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        victory_core::switch::asked("VICTORY_IME_DETACH").unwrap_or(true)
+    });
+    if !enabled || hwnd.is_null() {
+        return;
+    }
+    type ImmAssociateContextExFn = unsafe extern "system" fn(HWND, *mut c_void, u32) -> i32;
+    static IMM_ASSOC: std::sync::OnceLock<Option<ImmAssociateContextExFn>> =
+        std::sync::OnceLock::new();
+    let func = *IMM_ASSOC.get_or_init(|| {
+        // SAFETY: loading system `imm32.dll` and resolving `ImmAssociateContextEx`.
+        unsafe {
+            let imm32 = LoadLibraryA(c"imm32.dll".as_ptr().cast());
+            if imm32.is_null() {
+                return None;
+            }
+            let proc = GetProcAddress(imm32, c"ImmAssociateContextEx".as_ptr().cast())?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                ImmAssociateContextExFn,
+            >(proc))
+        }
+    });
+    if let Some(imm_associate) = func {
+        // SAFETY: `hwnd` is a valid window handle on this thread; passing a null
+        // HIMC with flags=0 detaches the IME only from this window.
+        unsafe {
+            let _ = imm_associate(hwnd, std::ptr::null_mut(), 0);
+        }
     }
 }
 
@@ -389,6 +432,15 @@ fn display_later(hwnd: HWND) {
         });
 }
 
+/// Whether the 1px-short composed borderless mode is opted into
+/// (`VICTORY_BORDERLESS_COMPOSED=1`). By default exact fullscreen borderless
+/// fills the monitor at `HWND_TOP` so DXGI Independent Flip / DirectFlip stays
+/// active.
+fn borderless_composed() -> bool {
+    static COMPOSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *COMPOSED.get_or_init(|| victory_core::switch::on("VICTORY_BORDERLESS_COMPOSED"))
+}
+
 unsafe fn apply_display(hwnd: HWND, fill: bool, front: bool) {
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -409,8 +461,9 @@ unsafe fn apply_display(hwnd: HWND, fill: bool, front: bool) {
         }
         let m = info.rcMonitor;
         let (aw, ah) = (m.right - m.left, m.bottom - m.top);
+        let composed = borderless_composed();
         let (w, h) = if fill {
-            (aw, ah)
+            (aw, if composed { (ah - 1).max(1) } else { ah })
         } else {
             let mut c: RECT = std::mem::zeroed();
             wm::GetClientRect(hwnd, &mut c);
@@ -424,7 +477,17 @@ unsafe fn apply_display(hwnd: HWND, fill: bool, front: bool) {
             (wm::WS_POPUP | wm::WS_VISIBLE | wm::WS_CLIPSIBLINGS) as isize,
         );
         let active = front || wm::GetForegroundWindow() == hwnd;
-        let insert_after = if active { wm::HWND_TOPMOST } else { wm::HWND_NOTOPMOST };
+        // Exact fullscreen borderless stays at `HWND_TOP` so DWM can engage
+        // Independent Flip / DirectFlip; use `HWND_TOPMOST` only when
+        // 1px-short composed mode (`VICTORY_BORDERLESS_COMPOSED=1`) or
+        // smaller centered borderless is active.
+        let insert_after = if fill && !composed {
+            wm::HWND_TOP
+        } else if active {
+            wm::HWND_TOPMOST
+        } else {
+            wm::HWND_NOTOPMOST
+        };
         wm::SetWindowPos(
             hwnd,
             insert_after,
@@ -442,13 +505,16 @@ unsafe fn apply_display(hwnd: HWND, fill: bool, front: bool) {
     }
 }
 
-/// Promotes a borderless/fullscreen title window to `HWND_TOPMOST` while
-/// active and demotes it to `HWND_NOTOPMOST` on focus loss so Alt+Tab never
-/// traps other windows behind the game.
+/// Promotes a composed/centered borderless title window to `HWND_TOPMOST`
+/// while active and demotes it to `HWND_NOTOPMOST` on focus loss so Alt+Tab
+/// never traps other windows behind the game. Exact fullscreen borderless
+/// stays non-topmost (`HWND_TOP`) so Independent Flip remains active.
 fn sync_borderless_zorder(hwnd: HWND, active: bool) {
-    if DISPLAY_HWND.load(Ordering::Acquire) != hwnd as usize
-        || DISPLAY_MODE.load(Ordering::Acquire) == 0
-    {
+    let mode = DISPLAY_MODE.load(Ordering::Acquire);
+    if DISPLAY_HWND.load(Ordering::Acquire) != hwnd as usize || mode == 0 {
+        return;
+    }
+    if mode == 2 && !borderless_composed() {
         return;
     }
     let insert_after = if active { wm::HWND_TOPMOST } else { wm::HWND_NOTOPMOST };
@@ -610,9 +676,12 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+    // A close: the user's (close button, Alt+F4, window or taskbar menu),
+    // or a WM_CLOSE sent to the window from outside (Task Manager's End
+    // task, taskkill without /F, a tool). A console title never sees
+    // either; passed on, a WM_CLOSE reaches the title's procedure, which
+    // destroys the window under the swap chain and frame generation.
+    if victory_gpu::closes_game_window(hwnd as usize, message, wparam) {
         end_title("window closed", Box::new(|| {}));
         return 0;
     }
@@ -625,9 +694,9 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
-    // `VICTORY_HIDE_PAD_CURSOR=1`: synthetic `WM_SETCURSOR` hiding on pad use.
+    // `VICTORY_HIDE_PAD_CURSOR=1`: stationary client-cursor hiding on pad use.
     if let Some(handled) =
-        crate::modules::gameinput::handle_pad_cursor_message(hwnd, message, lparam)
+        crate::modules::gameinput::handle_pad_cursor_message(hwnd, message, wparam, lparam)
     {
         return handled;
     }
@@ -672,6 +741,9 @@ extern "system" fn window_proc(
             if look_active && !ui_has_mouse {
                 keep_cursor(hwnd, active);
             }
+        }
+        wm::WM_SETFOCUS => {
+            detach_ime(hwnd);
         }
         wm::WM_KILLFOCUS => {
             crate::mapmouse::on_focus_lost();
@@ -786,10 +858,64 @@ extern "system" fn window_proc(
     }
 }
 
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether final shutdown has started, including the title's suspend callbacks.
+pub fn title_ending() -> bool {
+    ENDING.load(Ordering::Acquire)
+}
+
+/// The window the picture is shown in is gone (`victory_gpu::on_window_gone`:
+/// destroyed under the swap chain): the title ends as on a close, with no
+/// `std::process::exit`, whose DLL teardown would run under the frame
+/// generation threads (ported from VODKA v0.7.0, GPL-3.0-or-later).
+pub fn window_gone(_hwnd: usize) {
+    end_title("window gone", Box::new(|| {}));
+}
+
+/// Stop accepting async saves and drain pending commits while the save
+/// workers are still running. Call only when the title is ending.
+pub fn drain_saves() {
+    super::xgamesave::shutdown();
+}
+
+/// Hooks that run once when an orderly shutdown begins. `end` runs them
+/// before `TerminateProcess`, which skips any cleanup that would otherwise
+/// run after `run` returns.
+static ORDERLY_SHUTDOWN: Mutex<Vec<Box<dyn FnOnce() + Send>>> = Mutex::new(Vec::new());
+static ORDERLY_SHUTDOWN_RAN: AtomicBool = AtomicBool::new(false);
+
+/// Registers `hook` to run once when an orderly shutdown begins, before the
+/// process terminates. A hook runs on the thread that ends the title; keep
+/// it quick and non-panicking. Register before the title can end: a hook
+/// registered after the shutdown began never runs.
+pub fn on_orderly_shutdown(hook: Box<dyn FnOnce() + Send>) {
+    ORDERLY_SHUTDOWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(hook);
+}
+
+/// Runs the registered orderly-shutdown hooks, each exactly once, in
+/// registration order. `end` and `kernel::exit`/`TerminateProcess` call this
+/// before terminating the process; separate so tests can exercise it safely.
+pub fn run_orderly_shutdown_hooks() {
+    if ORDERLY_SHUTDOWN_RAN.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let hooks = std::mem::take(
+        &mut *ORDERLY_SHUTDOWN
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
+    for hook in hooks {
+        hook();
+    }
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
-    static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -806,6 +932,9 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!("{how}; ending the title");
         if let Some(then) = then.take() {
+            // Suspend routines can submit saves. Drain before relaunch or
+            // termination even when the suspend deadline won the race.
+            drain_saves();
             then();
         }
         end();
@@ -840,7 +969,9 @@ const RELAUNCHED_FROM: &str = "VICTORY_RELAUNCHED_FROM";
 /// Starts `victory` again with `args` (after the title has suspended); the
 /// new process waits until this one has ended.
 pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE,
+    };
     let mut me: HANDLE = std::ptr::null_mut();
     // SAFETY: an inheritable duplicate of our own process handle.
     let duplicated = unsafe {
@@ -865,6 +996,10 @@ pub(crate) fn relaunch(args: Vec<std::ffi::OsString>) {
     match spawned {
         Ok(child) => tracing::info!(pid = child.id(), ?args, "relaunched"),
         Err(e) => tracing::warn!(%e, "relaunch failed; the title just ends"),
+    }
+    if duplicated && !me.is_null() {
+        // SAFETY: our duplicate handle; the child already inherited its copy.
+        unsafe { CloseHandle(me) };
     }
 }
 
@@ -934,6 +1069,12 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // Ensure pending saves are drained, orderly shutdown hooks (such as
+    // safe-mode marker cleanup) run, and playtime is checkpointed before
+    // `TerminateProcess` skips normal process teardown.
+    drain_saves();
+    run_orderly_shutdown_hooks();
+    crate::playtime::checkpoint();
     // Release any stiff DualSense adaptive triggers, stop pad rumble, and stop USB haptics.
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
@@ -944,6 +1085,7 @@ fn end() {
 }
 
 pub(crate) fn module() -> HleModule {
+    victory_gpu::on_window_gone(window_gone);
     HleModule {
         name: "lifecycle",
         dlls: &[
@@ -1477,5 +1619,20 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    #[test]
+    fn orderly_shutdown_hooks_run_in_order_and_only_once() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let order = std::sync::Arc::new(Mutex::new(Vec::<u32>::new()));
+        let o1 = order.clone();
+        on_orderly_shutdown(Box::new(move || o1.lock().unwrap().push(1)));
+        let o2 = order.clone();
+        on_orderly_shutdown(Box::new(move || o2.lock().unwrap().push(2)));
+        run_orderly_shutdown_hooks();
+        let o3 = order.clone();
+        on_orderly_shutdown(Box::new(move || o3.lock().unwrap().push(3)));
+        run_orderly_shutdown_hooks();
+        assert_eq!(*order.lock().unwrap(), [1, 2]);
     }
 }

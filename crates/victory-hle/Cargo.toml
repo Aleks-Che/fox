@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 victory-core.workspace = true
+victory-game.workspace = true
 blake3.workspace = true
 victory-gpu.workspace = true
 victory-loader.workspace = true

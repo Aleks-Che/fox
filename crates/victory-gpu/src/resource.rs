@@ -2158,41 +2158,55 @@ fn cast_tagged(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -
     unsafe { texture.GetPrivateData(&CAST_TAG, &mut size, Some((&raw mut tag).cast())) }.is_ok() && tag == 1
 }
 
-/// A committed host texture of description `d` (the host's) that views may
-/// read in each of `formats`; `None` if the host will not make it, or the
-/// state it is to start in has no layout of its own (then it is made as any
-/// other, and read in its own format only).
+#[cfg(windows)]
+fn state_to_barrier_layout(
+    state: u32,
+) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+    match state {
+        0 => Some(D3D12_BARRIER_LAYOUT_COMMON),
+        0x4 => Some(D3D12_BARRIER_LAYOUT_RENDER_TARGET),
+        0x8 => Some(D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS),
+        0x400 => Some(D3D12_BARRIER_LAYOUT_COPY_DEST),
+        0x800 => Some(D3D12_BARRIER_LAYOUT_COPY_SOURCE),
+        s if s & !SHADER_RESOURCE == 0 => Some(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE),
+        _ => None,
+    }
+}
+
+/// A committed (or `VICTORY_COMMITTED_RT_PLACED` placed) host texture of
+/// description `d` (the host's) that views may read in each of `formats`;
+/// `None` if the host will not make it, or the state it is to start in has no
+/// layout of its own (then it is made as any other, and read in its own format
+/// only). The bool is `true` when the texture was placed by `crate::placedrt`
+/// (its owning heap is already resident and prioritized, so the caller must
+/// skip `resident`/`keep_on_card` on the placed texture).
 #[cfg(windows)]
 fn host_texture_cast(
     d: &ResourceDesc,
     state: u32,
     clear: Option<&[u32; 5]>,
     formats: [u32; 2],
-) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, bool)> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     use windows::core::Interface;
-    const SHADER_RESOURCE: u32 = 0x40 | 0x80;
-    let layout = match state {
-        0 => D3D12_BARRIER_LAYOUT_COMMON,
-        0x4 => D3D12_BARRIER_LAYOUT_RENDER_TARGET,
-        0x8 => D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-        0x400 => D3D12_BARRIER_LAYOUT_COPY_DEST,
-        0x800 => D3D12_BARRIER_LAYOUT_COPY_SOURCE,
-        s if s & !SHADER_RESOURCE == 0 => D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
-        _ => {
-            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-                tracing::info!(state = format_args!("{state:#x}"), "a texture to be read in a second format starts in a state with no layout of its own: made as any other");
-            }
-            return None;
+    let Some(layout) = state_to_barrier_layout(state) else {
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+            tracing::info!(state = format_args!("{state:#x}"), "a texture to be read in a second format starts in a state with no layout of its own: made as any other");
         }
+        return None;
     };
     let host = crate::host::host()?;
     let device = host.device.cast::<ID3D12Device10>().ok()?;
     // SAFETY: the description has the host's layout (as `host_texture_as`
     // passes it on).
-    let plain = unsafe { std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>().read_unaligned() };
+    let mut plain = unsafe { std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>().read_unaligned() };
+    // (Read by shaders through the view in the second format, whatever
+    // the title says of its own.)
+    plain.Flags &= !D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
     let desc = D3D12_RESOURCE_DESC1 {
         Dimension: plain.Dimension,
         Alignment: plain.Alignment,
@@ -2203,36 +2217,52 @@ fn host_texture_cast(
         Format: plain.Format,
         SampleDesc: plain.SampleDesc,
         Layout: plain.Layout,
-        // (Read by shaders through the view in the second format, whatever
-        // the title says of its own.)
-        Flags: plain.Flags & !D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+        Flags: plain.Flags,
         SamplerFeedbackMipRegion: Default::default(),
     };
-    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-    let formats = formats.map(|f| DXGI_FORMAT(f as i32));
-    let mut texture: Option<ID3D12Resource> = None;
-    // SAFETY: a plain description; the clear value has the host's layout
-    // (format, then colour or depth and stencil); the out pointer is ours.
-    let made = unsafe {
-        device.CreateCommittedResource3(
-            &heap,
-            crate::host::not_resident(),
+    let clear_ptr = clear.map(|v| std::ptr::from_ref(v).cast::<D3D12_CLEAR_VALUE>());
+    let mut placed_rt = false;
+    let texture = if crate::placedrt::enabled()
+        && crate::placedrt::eligible(&plain)
+        && let Some(p) = crate::placedrt::make(
+            host,
+            &device,
+            &plain,
             &desc,
-            layout,
-            clear.map(|v| std::ptr::from_ref(v).cast()),
-            None,
-            Some(&formats),
-            &mut texture,
+            layout.0 as u32,
+            clear_ptr,
+            &formats,
         )
-    };
-    if let Err(e) = &made {
-        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            tracing::warn!(error = %e, "no host texture with a second format to read it in (made as any other: views placed in it are copied)");
+    {
+        placed_rt = true;
+        p.texture
+    } else {
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let formats = formats.map(|f| DXGI_FORMAT(f as i32));
+        let mut texture: Option<ID3D12Resource> = None;
+        // SAFETY: a plain description; the clear value has the host's layout
+        // (format, then colour or depth and stencil); the out pointer is ours.
+        let made = unsafe {
+            device.CreateCommittedResource3(
+                &heap,
+                crate::host::not_resident(),
+                &desc,
+                layout,
+                clear_ptr,
+                None,
+                Some(&formats),
+                &mut texture,
+            )
+        };
+        if let Err(e) = &made {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(error = %e, "no host texture with a second format to read it in (made as any other: views placed in it are copied)");
+            }
+            return None;
         }
-        return None;
-    }
-    let texture = texture?;
+        texture?
+    };
     static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
         tracing::info!(width = d.width, height = d.height, flags = format_args!("{:#x}", d.flags), state = format_args!("{state:#x}"), "a host texture made to be read in a second format");
@@ -2242,7 +2272,7 @@ fn host_texture_cast(
     if unsafe { texture.SetPrivateData(&CAST_TAG, 1, Some((&raw const tag).cast())) }.is_err() {
         return None;
     }
-    Some(texture)
+    Some((texture, placed_rt))
 }
 
 /// For a view of title texture `this` in `format` (the title's; 0: the
@@ -4386,6 +4416,8 @@ fn host_texture_as(
         return None;
     }
     let mut texture: Option<ID3D12Resource> = None;
+    let mut placed_rt = false;
+    let initial_state = crate::host::legal_for(d.flags, crate::host::texture_state(state));
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
         // must have.
@@ -4394,42 +4426,80 @@ fn host_texture_as(
         unsafe {
             host.device.CreateReservedResource(
                 (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(
-                    crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
-                ),
+                D3D12_RESOURCE_STATES(initial_state as i32),
                 None,
                 &mut texture,
             )
         }
     } else if !pc
-        && let Some(cast) = cast_formats(&d).and_then(|formats| {
-            host_texture_cast(
-                &d,
-                crate::host::legal_for(d.flags, crate::host::texture_state(state)),
-                clear_value.as_ref(),
-                formats,
-            )
+        && let Some((cast, is_placed)) = cast_formats(&d).and_then(|formats| {
+            host_texture_cast(&d, initial_state, clear_value.as_ref(), formats)
         })
     {
         // Readable in a second format: what the title's placed views of its
         // memory read it as ([`alias_view`]).
         texture = Some(cast);
+        placed_rt = is_placed;
         Ok(())
     } else {
-        // SAFETY: the description has the host layout (checked size, same
-        // fields); the out pointer is ours.
-        unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                crate::host::not_resident(),
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(
-                    crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
-                ),
-                // The same layout: format, then color or depth and stencil.
-                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                &mut texture,
-            )
+        let placed = if !pc && crate::placedrt::enabled() {
+            use windows::core::Interface;
+            // SAFETY: the description has the host layout (checked size, same fields).
+            let plain = unsafe {
+                std::ptr::from_ref(&d)
+                    .cast::<D3D12_RESOURCE_DESC>()
+                    .read_unaligned()
+            };
+            if crate::placedrt::eligible(&plain)
+                && let Some(layout) = state_to_barrier_layout(initial_state)
+                && let Ok(device10) = host.device.cast::<ID3D12Device10>()
+            {
+                let desc1 = D3D12_RESOURCE_DESC1 {
+                    Dimension: plain.Dimension,
+                    Alignment: plain.Alignment,
+                    Width: plain.Width,
+                    Height: plain.Height,
+                    DepthOrArraySize: plain.DepthOrArraySize,
+                    MipLevels: plain.MipLevels,
+                    Format: plain.Format,
+                    SampleDesc: plain.SampleDesc,
+                    Layout: plain.Layout,
+                    Flags: plain.Flags,
+                    SamplerFeedbackMipRegion: Default::default(),
+                };
+                crate::placedrt::make(
+                    host,
+                    &device10,
+                    &plain,
+                    &desc1,
+                    layout.0 as u32,
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    &[],
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(p) = placed {
+            texture = Some(p.texture);
+            placed_rt = true;
+            Ok(())
+        } else {
+            // SAFETY: the description has the host layout (checked size, same
+            // fields); the out pointer is ours.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    crate::host::not_resident(),
+                    (&raw const d).cast(),
+                    D3D12_RESOURCE_STATES(initial_state as i32),
+                    // The same layout: format, then color or depth and stencil.
+                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    &mut texture,
+                )
+            }
         }
     };
     if let Err(e) = &made {
@@ -4437,6 +4507,7 @@ fn host_texture_as(
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
     }
     if !reserved
+        && !placed_rt
         && made.is_ok()
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
@@ -4459,7 +4530,7 @@ fn host_texture_as(
                 if pc { " (PC memory)" } else { "" }
             )
         });
-        if d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
+        if !placed_rt && d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
             crate::host::keep_on_card(&host.device, t);
         }
     }

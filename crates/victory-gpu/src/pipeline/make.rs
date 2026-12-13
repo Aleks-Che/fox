@@ -933,14 +933,77 @@ fn compute_waits() -> bool {
 }
 
 /// Stop retaining previously-drawn graphics pipelines once Windows commit
-/// headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM. The same floor
-/// pauses quad-mask variant prewarm retention ([`super::make`]'s quad gate).
+/// or physical memory headroom drops below `VICTORY_KEEP_MIN_FREE_MB`
+/// (default 4096 MiB, clamped `>= 2048 MiB`) so 16-32 GiB PCs cannot OOM.
+/// The same guard pauses quad-mask variant prewarm retention (`RetentionChecks`
+/// adds 512 MiB recovery hysteresis so retention resumes cleanly once pressure
+/// eases).
 const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
+const MIN_RETENTION_FLOOR_BYTES: u64 = 2 << 30;
+const RETENTION_HYSTERESIS_BYTES: u64 = 512 << 20;
 /// How often the commit guard is re-sampled as pipelines are started early.
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static DRAWN_COMMIT_WARNED: AtomicBool = AtomicBool::new(false);
 static DRAWN_CHECKS: AtomicU64 = AtomicU64::new(0);
+
+/// Parses `VICTORY_KEEP_MIN_FREE_MB` (default 4096 MiB, clamped `>= 2048 MiB`).
+fn retention_floor(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .and_then(|mb| mb.checked_mul(1 << 20))
+        .map(|bytes| bytes.max(MIN_RETENTION_FLOOR_BYTES))
+        .unwrap_or(DRAWN_LOW_COMMIT_HEADROOM_BYTES)
+}
+
+/// Samples Windows `(avail_commit, avail_physical)` headroom in bytes.
+fn avail_memory_headroom() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain zeroed POD filled by `GlobalMemoryStatusEx`.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: sized structure passed to Win32 memory status query.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some((m.ullAvailPageFile, m.ullAvailPhys))
+}
+
+/// Adaptive headroom check with 512 MiB recovery hysteresis, adapted from
+/// VODKA (`larp-gpu/src/pipeline/make.rs`, GPL-3.0-or-later).
+#[derive(Default)]
+struct RetentionChecks {
+    paused: bool,
+    remaining: u8,
+}
+
+impl RetentionChecks {
+    fn allows(&mut self, floor: u64, sample: impl FnOnce() -> Option<(u64, u64)>) -> bool {
+        if self.remaining != 0 {
+            self.remaining -= 1;
+            return !self.paused;
+        }
+        let resume = floor.saturating_add(RETENTION_HYSTERESIS_BYTES);
+        let needed = if self.paused { resume } else { floor };
+        let free = sample().map(|(commit, physical)| commit.min(physical));
+        let paused = free.is_none_or(|bytes| bytes < needed);
+        if self.paused != paused {
+            tracing::info!(
+                paused,
+                floor_mb = floor >> 20,
+                free_mb = ?free.map(|n| n >> 20),
+                "pipelines: graphics pipeline retention headroom state changed"
+            );
+            self.paused = paused;
+        }
+        // When close to the floor, check every admission. A paused group
+        // polls infrequently for recovery and cannot admit on a missed sample.
+        self.remaining = if paused {
+            63
+        } else if free.is_some_and(|n| n >= resume) {
+            31
+        } else {
+            0
+        };
+        !paused
+    }
+}
 
 /// `VICTORY_KEEP_DRAWN_PIPELINES`: off for `0|off|false|no` (trimmed, so `=0 `
 /// from a `.cmd` reads correctly); on otherwise.
@@ -967,26 +1030,32 @@ pub(crate) fn keep_drawn_pipelines_enabled() -> bool {
 }
 
 /// Whether the commit headroom is below the drawn-retention floor.
+#[cfg(test)]
 fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
 }
 
-/// Re-samples the commit guard; once headroom is low, drawn-pipeline and
-/// quad-mask variant retention pauses for the run, warned of once. Reuses the
-/// residency commit sampling (`available_commit`/`commit_left`/`commit_growth`
-/// behind [`crate::residency::commit_close`], the same 4 GiB floor).
+/// Re-samples the memory headroom guard with `VICTORY_KEEP_MIN_FREE_MB` and
+/// 512 MiB recovery hysteresis (`RetentionChecks`), pausing drawn-pipeline and
+/// quad-mask variant retention under pressure and resuming once headroom clears
+/// `floor + 512 MiB`.
 fn refresh_drawn_commit_guard() {
-    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
-        return;
-    }
-    if crate::residency::commit_close() {
-        DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
-        if commit_warn_once(&DRAWN_COMMIT_WARNED) {
-            tracing::warn!(
-                floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
-                "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
-            );
-        }
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    let floor = *FLOOR.get_or_init(|| {
+        retention_floor(std::env::var("VICTORY_KEEP_MIN_FREE_MB").ok().as_deref())
+    });
+    static CHECKS: Mutex<RetentionChecks> = Mutex::new(RetentionChecks { paused: false, remaining: 0 });
+    let allowed = CHECKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .allows(floor, avail_memory_headroom)
+        && !crate::residency::commit_close();
+    DRAWN_COMMIT_LOW.store(!allowed, Ordering::Relaxed);
+    if !allowed && commit_warn_once(&DRAWN_COMMIT_WARNED) {
+        tracing::warn!(
+            floor_mib = floor >> 20,
+            "pipelines: memory headroom fell below retention floor; pausing drawn-pipeline and quad mask variant retention until +512 MiB recovers"
+        );
     }
 }
 
@@ -1330,7 +1399,44 @@ impl Queue {
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
-static AVAILABLE: Condvar = Condvar::new();
+
+/// Three targeted wakeup classes so pushing a pipeline wakes an eligible
+/// worker without thundering-herd `notify_all()` across all compiler threads
+/// (adapted from VODKA `larp-gpu/src/pipeline/make.rs`, GPL-3.0-or-later).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Work {
+    /// Steady general compiler workers (`!screens_only && !hold_worker`).
+    General = 0,
+    /// Dedicated screen-pass workers (`screens_only`).
+    Screen = 1,
+    /// Temporary menu-hold boost workers (`hold_worker`).
+    Hold = 2,
+}
+
+impl Work {
+    const fn for_worker(screens_only: bool, hold_worker: bool) -> Self {
+        if screens_only {
+            Self::Screen
+        } else if hold_worker {
+            Self::Hold
+        } else {
+            Self::General
+        }
+    }
+
+    const fn wake_targets(is_screen: bool) -> &'static [Self] {
+        if is_screen {
+            &[Self::Screen, Self::General, Self::Hold]
+        } else {
+            &[Self::General, Self::Hold]
+        }
+    }
+
+    fn signal(self) -> &'static Condvar {
+        static AVAILABLE: [Condvar; 3] = [const { Condvar::new() }; 3];
+        &AVAILABLE[self as usize]
+    }
+}
 
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
@@ -1349,9 +1455,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
-        // (One woken could be a worker that takes passes over the screen
-        // alone: it would leave the pipeline to nobody.)
-        AVAILABLE.notify_all();
+        let is_screen = priority == REQUESTED && p.waits_as_screen();
+        for &target in Work::wake_targets(is_screen) {
+            target.signal().notify_one();
+        }
     }
 }
 
@@ -1361,19 +1468,22 @@ const SCREEN_WORKERS: usize = 2;
 /// Takes the next pipeline, or `None` for a hold worker whose timed wait
 /// elapsed (so it can re-check whether the menu hold has ended).
 fn next(screens_only: bool, hold_worker: bool) -> Option<Arc<Pending>> {
+    let signal = Work::for_worker(screens_only, hold_worker).signal();
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         if let Some(p) = queue.pop(screens_only, slow_limit()) {
             return Some(p);
         }
         if hold_worker {
-            let (held, timeout) = AVAILABLE.wait_timeout(queue, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner());
+            let (held, timeout) = signal
+                .wait_timeout(queue, Duration::from_secs(1))
+                .unwrap_or_else(|e| e.into_inner());
             queue = held;
             if timeout.timed_out() {
                 return None;
             }
         } else {
-            queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+            queue = signal.wait(queue).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -1504,7 +1614,9 @@ fn workers() -> bool {
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
-                            AVAILABLE.notify_all();
+                            for &target in Work::wake_targets(false) {
+                                target.signal().notify_one();
+                            }
                         }
                         FINISHED.fetch_add(1, Ordering::Relaxed);
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
@@ -2363,6 +2475,50 @@ mod tests {
         assert!(!quad_prewarm_admits(true, true, true), "low commit pauses prewarm retention");
         assert!(!quad_prewarm_admits(false, false, true), "prewarm is opt-in");
         assert!(!quad_prewarm_admits(true, false, false), "not a quad mask participant");
+    }
+
+    #[test]
+    fn retention_floor_clamps_and_hysteresis_recovers_after_512_mib() {
+        const GIB: u64 = 1 << 30;
+        const MIB: u64 = 1 << 20;
+        assert_eq!(retention_floor(None), 4 * GIB);
+        assert_eq!(retention_floor(Some("bogus")), 4 * GIB);
+        assert_eq!(retention_floor(Some("512")), 2 * GIB);
+        assert_eq!(retention_floor(Some("2048")), 2 * GIB);
+        assert_eq!(retention_floor(Some(" 6144 ")), 6 * GIB);
+
+        let floor = 4 * GIB;
+        let resume = floor + 512 * MIB;
+        let mut checks = RetentionChecks::default();
+        for low in [None, Some((floor - 1, resume)), Some((resume, floor - 1))] {
+            assert!(checks.allows(floor, || Some((floor, floor))));
+            assert!(!checks.allows(floor, || low));
+            for sample in [(resume - 1, resume), (resume, resume - 1), (resume, resume)] {
+                for _ in 1..64 {
+                    assert!(!checks.allows(floor, || panic!("early recovery check")));
+                }
+                assert_eq!(checks.allows(floor, || Some(sample)), sample == (resume, resume));
+            }
+            for _ in 1..32 {
+                assert!(checks.allows(floor, || panic!("early headroom check")));
+            }
+        }
+    }
+
+    #[test]
+    fn wake_targets_match_worker_eligibility() {
+        let notified = |is_screen, screens_only, hold_worker| {
+            let waiting = Work::for_worker(screens_only, hold_worker).signal();
+            Work::wake_targets(is_screen)
+                .iter()
+                .any(|w| std::ptr::eq(w.signal(), waiting))
+        };
+        assert!(notified(true, true, false));
+        assert!(notified(true, false, false));
+        assert!(notified(true, false, true));
+        assert!(!notified(false, true, false), "non-screen push must not wake screens_only workers");
+        assert!(notified(false, false, false));
+        assert!(notified(false, false, true));
     }
 
     #[test]

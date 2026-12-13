@@ -589,9 +589,15 @@ pub(super) fn reset_releasing_for_test() {
     RELEASING.store(false, Ordering::Release);
 }
 
-pub(super) fn clear_effects() {
+/// Clears queued hooked and `SetRumble`-derived adaptive trigger effects
+/// (called when in-game Vibration & Haptics Strength is muted to 0).
+pub(super) fn clear_triggers() {
     *HOOKED.lock().unwrap_or_else(PoisonError::into_inner) = Triggers::default();
     *LEVELS.lock().unwrap_or_else(PoisonError::into_inner) = Triggers::default();
+}
+
+pub(super) fn clear_effects() {
+    clear_triggers();
     *TITLE_LIGHTBAR
         .lock()
         .unwrap_or_else(PoisonError::into_inner) = None;
@@ -714,7 +720,10 @@ pub(super) fn set_live_trigger_intensity(spec: &str) {
 
 /// Desired trigger effects right now, scaled by [`trigger_intensity`].
 pub(super) fn triggers() -> Triggers {
-    if RELEASING.load(Ordering::Acquire) || !triggers_enabled() {
+    if RELEASING.load(Ordering::Acquire)
+        || !super::Feedback::current().enabled()
+        || !triggers_enabled()
+    {
         return Triggers::default();
     }
     match trigger_setting() {
@@ -764,14 +773,18 @@ pub(super) fn resolve_trigger_transition(sent: Triggers, wanted: Triggers) -> Tr
 
 /// Records the title's scalar trigger rumble levels from GameInput `SetRumble`.
 pub(super) fn set_levels(left: f32, right: f32) {
-    if RELEASING.load(Ordering::Acquire) {
+    let feedback = super::Feedback::current();
+    if RELEASING.load(Ordering::Acquire) || !feedback.enabled() {
         return;
     }
-    let mut levels = LEVELS.lock().unwrap_or_else(PoisonError::into_inner);
-    *levels = Triggers {
+    let next = Triggers {
         left: vibration(left),
         right: vibration(right),
     };
+    let mut levels = LEVELS.lock().unwrap_or_else(PoisonError::into_inner);
+    if feedback.allows() {
+        *levels = next;
+    }
 }
 
 /// `VICTORY_DS_TRIGGER_RUMBLE=wall` parser.

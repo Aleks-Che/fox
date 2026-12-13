@@ -235,6 +235,39 @@ fn ptr_ok_u16(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 1) == 0
 }
 
+#[inline]
+unsafe fn read_val<T: crate::memcheck::Plain>(at: usize) -> Option<T> {
+    // SAFETY: forwarded to `memcheck::read` by caller's title-memory contract.
+    unsafe { crate::memcheck::read::<T>(at) }
+}
+
+#[inline]
+unsafe fn write_val<T: crate::memcheck::Plain>(at: usize, value: T) -> bool {
+    // SAFETY: forwarded to `memcheck::write` by caller's title-memory contract.
+    unsafe { crate::memcheck::write::<T>(at, value) }
+}
+
+/// Lets [`seat`], [`playing`], and [`is_cinematic_camera_active`] read the
+/// image at `base` for readers outside this module's own options (`crate::fov`).
+///
+/// # Safety
+/// `base` is the mapped build 1.0.2.1 image.
+pub unsafe fn know_image(base: usize) {
+    BASE.store(base, Ordering::Release);
+}
+
+/// Whether the title is in active gameplay (no front end, pause, or world map,
+/// and a live local player).
+pub fn playing() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    base != 0 && in_play(base)
+}
+
+/// Internal alias for [`playing`] used by `native_actions` and `gameinput`.
+pub(crate) fn in_world() -> bool {
+    playing()
+}
+
 /// Keyboard driving is on (and the build known).
 pub fn keyboard_driving() -> bool {
     KEYBOARD_DRIVING.load(Ordering::Relaxed)
@@ -274,15 +307,16 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
             .is_some_and(|v| v.is_finite() && (v - 1.0).abs() > 1e-3);
-    if !driving && !hook_auto_center && !weapon_read {
-        return;
-    }
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!(
-            "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
-        );
+        if driving || hook_auto_center || weapon_read {
+            tracing::warn!(
+                "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
+            );
+        }
         return;
     }
+    // Always record base on build 1.0.2.1 so live `set_keyboard_driving`,
+    // `fov`, `playing()`, and `is_cinematic_camera_active()` work anytime.
     BASE.store(base, Ordering::Release);
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
     if driving {
@@ -364,16 +398,16 @@ fn auto_center_state(ac: u64, flag: u64) -> Option<(f32, f32)> {
         return None;
     }
     // SAFETY: `ac + 0xd8` / `ac + 0xe0` hold pointers to the current heading
-    // and pitch (the auto-center's layout in 1.0.2.1), each checked.
+    // and pitch (the auto-center's layout in 1.0.2.1), guarded through `memcheck`.
     let (h, p) = unsafe {
-        let h_ptr = ((ac + 0xd8) as *const u64).read_unaligned();
-        let p_ptr = ((ac + 0xe0) as *const u64).read_unaligned();
+        let h_ptr = read_val::<u64>((ac + 0xd8) as usize)?;
+        let p_ptr = read_val::<u64>((ac + 0xe0) as usize)?;
         if !ptr_ok(h_ptr) || !ptr_ok(p_ptr) {
             return None;
         }
         (
-            (h_ptr as *const f32).read_unaligned(),
-            (p_ptr as *const f32).read_unaligned(),
+            read_val::<f32>(h_ptr as usize)?,
+            read_val::<f32>(p_ptr as usize)?,
         )
     };
     (h.is_finite() && p.is_finite()).then_some((h, p))
@@ -383,13 +417,13 @@ fn auto_center_state(ac: u64, flag: u64) -> Option<(f32, f32)> {
 ///
 /// # Safety
 /// `spring` is one.
-unsafe fn reset_spring(spring: *mut u8, val: f32) {
-    // SAFETY: the caller's.
+unsafe fn reset_spring(spring: usize, val: f32) {
+    // SAFETY: guarded through `memcheck::write`.
     unsafe {
-        spring.cast::<f32>().write_unaligned(val);
-        spring.add(0x04).cast::<f32>().write_unaligned(0.0);
-        spring.add(0x10).cast::<f32>().write_unaligned(val);
-        spring.add(0x18).cast::<f32>().write_unaligned(1.0);
+        let _ = write_val::<f32>(spring, val);
+        let _ = write_val::<f32>(spring + 0x04, 0.0);
+        let _ = write_val::<f32>(spring + 0x10, val);
+        let _ = write_val::<f32>(spring + 0x18, 1.0);
     }
 }
 
@@ -399,19 +433,20 @@ unsafe fn reset_spring(spring: *mut u8, val: f32) {
 /// `ac` is the live auto-center whose update just returned.
 unsafe fn hold(ac: u64, h: f32, p: f32) {
     let out = [h, p, 0.0f32, 0.0f32];
-    // SAFETY: the caller's; the output pointer is checked before use.
+    let a = ac as usize;
+    // SAFETY: the caller's; guarded through `memcheck`.
     unsafe {
-        let out_ptr = ((ac + 0xe8) as *const u64).read_unaligned();
-        if ptr_ok(out_ptr) {
-            (out_ptr as *mut [f32; 4]).write_unaligned(out);
+        if let Some(out_ptr) = read_val::<u64>(a + 0xe8)
+            && ptr_ok(out_ptr)
+        {
+            let _ = write_val::<[f32; 4]>(out_ptr as usize, out);
         }
-        let a = ac as *mut u8;
-        a.add(0xf0).cast::<[f32; 4]>().write_unaligned(out);
-        reset_spring(a.add(0x48), 0.0);
-        reset_spring(a.add(0x64), 0.0);
-        reset_spring(a.add(0x80), h);
-        reset_spring(a.add(0x9c), p);
-        a.add(0x178).cast::<f32>().write_unaligned(0.0);
+        let _ = write_val::<[f32; 4]>(a + 0xf0, out);
+        reset_spring(a + 0x48, 0.0);
+        reset_spring(a + 0x64, 0.0);
+        reset_spring(a + 0x80, h);
+        reset_spring(a + 0x9c, p);
+        let _ = write_val::<f32>(a + 0x178, 0.0);
     }
 }
 
@@ -420,13 +455,13 @@ fn in_play(base: usize) -> bool {
     if crate::mapmouse::is_map_active() {
         return false;
     }
-    // SAFETY: `.data` globals of the 1.0.2.1 image.
+    // SAFETY: `.data` globals of the 1.0.2.1 image, guarded through `memcheck`.
     unsafe {
-        *((base + UI_FRONTEND_ACTIVE) as *const u8) == 0
-            && *((base + USER_PAUSE) as *const u8) == 0
-            && *((base + MENU_PAUSE) as *const u8) == 0
-            && *((base + SYS_PAUSE) as *const u8) == 0
-            && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
+        read_val::<u8>(base + UI_FRONTEND_ACTIVE) == Some(0)
+            && read_val::<u8>(base + USER_PAUSE) == Some(0)
+            && read_val::<u8>(base + MENU_PAUSE) == Some(0)
+            && read_val::<u8>(base + SYS_PAUSE) == Some(0)
+            && read_val::<u64>(base + LOCAL_PLAYER).is_some_and(|p| p != 0)
     }
 }
 
@@ -440,13 +475,14 @@ pub fn seat() -> Seat {
         (Seat::None, None, false)
     } else {
         // SAFETY: the 1.0.2.1 image's local player, then its entity state,
-        // each pointer checked before it is read through.
+        // each pointer guarded through `memcheck`.
         unsafe {
-            let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+            let Some(player) = read_val::<u64>(base + LOCAL_PLAYER) else {
+                return Seat::None;
+            };
             if !ptr_ok(player) {
                 (Seat::None, None, false)
-            } else {
-                let handle = ((player + 0x9c) as *const u32).read_unaligned();
+            } else if let Some(handle) = read_val::<u32>((player + 0x9c) as usize) {
                 match vehicle_ped_is_in(base, player, handle) {
                     None => (Seat::None, None, false),
                     Some(veh) if is_driver_of(base, veh, player) => {
@@ -462,6 +498,8 @@ pub fn seat() -> Seat {
                     }
                     Some(veh) => (Seat::Passenger, vehicle_model_type(veh), false),
                 }
+            } else {
+                (Seat::None, None, false)
             }
         }
     };
@@ -488,8 +526,12 @@ unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
     // SAFETY: `dir` is a pointer-checked `camBaseDirector*` from `.data`; `+0x258` is
     // `m_RenderState` (`< 3` = rendering / blending) and `+0x25e` is `m_Paused` (`0x1420096c3`).
     unsafe {
-        let render_state = ((dir + CAM_DIR_RENDER_STATE_OFF) as *const u32).read_unaligned();
-        let paused = ((dir + CAM_DIR_PAUSED_OFF) as *const u8).read();
+        let Some(render_state) = read_val::<u32>((dir + CAM_DIR_RENDER_STATE_OFF) as usize) else {
+            return false;
+        };
+        let Some(paused) = read_val::<u8>((dir + CAM_DIR_PAUSED_OFF) as usize) else {
+            return false;
+        };
         paused == 0 && render_state < 3
     }
 }
@@ -498,10 +540,10 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
     // SAFETY: caller guarantees `base` points to the validated v1.0.2.1 image
     // (or a test arena covering all director pointer slots).
     unsafe {
-        let dominant = ((base + CAM_DOMINANT_DIRECTOR) as *const u64).read_unaligned();
-        let gameplay = ((base + CAM_GAMEPLAY_DIRECTOR) as *const u64).read_unaligned();
-        let cin_a = ((base + CAM_CINEMATIC_DIRECTOR) as *const u64).read_unaligned();
-        let cin_b = ((base + CAM_CINEMATIC_ALT_DIRECTOR) as *const u64).read_unaligned();
+        let dominant = read_val::<u64>(base + CAM_DOMINANT_DIRECTOR).unwrap_or(0);
+        let gameplay = read_val::<u64>(base + CAM_GAMEPLAY_DIRECTOR).unwrap_or(0);
+        let cin_a = read_val::<u64>(base + CAM_CINEMATIC_DIRECTOR).unwrap_or(0);
+        let cin_b = read_val::<u64>(base + CAM_CINEMATIC_ALT_DIRECTOR).unwrap_or(0);
         if director_rendering(cin_a, dominant) {
             (true, "cinematic_1470")
         } else if director_rendering(cin_b, dominant) {
@@ -540,9 +582,9 @@ pub fn is_true_cinematic_camera_active() -> bool {
     }
     // SAFETY: `BASE` is set only for build 1.0.2.1; director globals lie in `.data`.
     unsafe {
-        let dominant = ((base + CAM_DOMINANT_DIRECTOR) as *const u64).read_unaligned();
-        let cin_a = ((base + CAM_CINEMATIC_DIRECTOR) as *const u64).read_unaligned();
-        let cin_b = ((base + CAM_CINEMATIC_ALT_DIRECTOR) as *const u64).read_unaligned();
+        let dominant = read_val::<u64>(base + CAM_DOMINANT_DIRECTOR).unwrap_or(0);
+        let cin_a = read_val::<u64>(base + CAM_CINEMATIC_DIRECTOR).unwrap_or(0);
+        let cin_b = read_val::<u64>(base + CAM_CINEMATIC_ALT_DIRECTOR).unwrap_or(0);
         director_rendering(cin_a, dominant) || director_rendering(cin_b, dominant)
     }
 }
@@ -564,16 +606,16 @@ unsafe fn ecs_slot_ptr_with_size(
     {
         return None;
     }
-    // SAFETY: pointer-shaped tables, the component below the stride.
+    // SAFETY: pointer-shaped tables guarded through `memcheck`.
     unsafe {
-        let slot = (map as *const u16)
-            .add(ent_idx * stride + comp_id)
-            .read_unaligned();
+        let slot_at = (map as usize).checked_add((ent_idx * stride + comp_id).checked_mul(2)?)?;
+        let slot = read_val::<u16>(slot_at)?;
         if slot == 0xffff {
             return None;
         }
-        let pool_base = ((pools + (comp_id * 16) as u64) as *const u64).read_unaligned();
-        let elem_size = ((pools + (comp_id * 16 + 8) as u64) as *const u64).read_unaligned();
+        let pool_entry = (pools as usize).checked_add(comp_id * 16)?;
+        let pool_base = read_val::<u64>(pool_entry)?;
+        let elem_size = read_val::<u64>(pool_entry + 8)?;
         if !ptr_ok(pool_base) || !(1..=0x4_0000).contains(&elem_size) {
             return None;
         }
@@ -601,11 +643,11 @@ unsafe fn ped_comp_with_size(base: usize, ped_handle: u32, comp_id: usize) -> Op
     if (ped_handle & 0x003e_0000) != 0x0006_0000 {
         return None;
     }
-    // SAFETY: `.data` globals of the image.
+    // SAFETY: `.data` globals of the image, guarded through `memcheck`.
     unsafe {
-        let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
-        let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
-        let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
+        let stride = read_val::<u32>(base + PED_COMP_STRIDE)? as usize;
+        let map = read_val::<u64>(base + PED_COMP_MAP)?;
+        let pools = read_val::<u64>(base + PED_COMP_POOLS)?;
         ecs_slot_ptr_with_size(
             (ped_handle & INVALID_HANDLE_IDX) as usize,
             stride,
@@ -630,19 +672,19 @@ unsafe fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
     if idx == INVALID_HANDLE_IDX {
         return None;
     }
-    // SAFETY: the ped pool (a `.data` global), its fields pointer-checked.
+    // SAFETY: the ped pool (a `.data` global), guarded through `memcheck`.
     unsafe {
-        let mut pool = ((base + PED_POOL) as *const u64).read_unaligned();
+        let mut pool = read_val::<u64>(base + PED_POOL).unwrap_or(0);
         if !ptr_ok(pool) {
-            pool = ((base + ENTITY_POOL_PED) as *const u64).read_unaligned();
+            pool = read_val::<u64>(base + ENTITY_POOL_PED).unwrap_or(0);
         }
         if !ptr_ok(pool) {
             return None;
         }
-        let storage = (pool as *const u64).read_unaligned();
-        let elem_size = u64::from(((pool + 0x08) as *const u32).read_unaligned());
-        let flags_ptr = ((pool + 0x28) as *const u64).read_unaligned();
-        let occ_mask = ((pool + 0x30) as *const u32).read_unaligned();
+        let storage = read_val::<u64>(pool as usize)?;
+        let elem_size = u64::from(read_val::<u32>((pool + 0x08) as usize)?);
+        let flags_ptr = read_val::<u64>((pool + 0x28) as usize)?;
+        let occ_mask = read_val::<u32>((pool + 0x30) as usize)?;
         if !ptr_ok(storage)
             || !ptr_ok(flags_ptr)
             || occ_mask == 0
@@ -650,40 +692,40 @@ unsafe fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
         {
             return None;
         }
-        let flag = ((flags_ptr + u64::from(idx) * 4) as *const u32).read_unaligned();
+        let flag = read_val::<u32>((flags_ptr + u64::from(idx) * 4) as usize)?;
         if (flag & occ_mask) != occ_mask || (flag & 0x07fe_0000) != (ped_ref & 0xfffe_0000) {
             return None;
         }
         let ped = storage.checked_add(u64::from(idx).checked_mul(elem_size)?)?;
-        (ptr_ok(ped) && ((ped + 0x30) as *const u8).read() == ENTITY_TYPE_PED).then_some(ped)
+        (ptr_ok(ped) && read_val::<u8>((ped + 0x30) as usize) == Some(ENTITY_TYPE_PED))
+            .then_some(ped)
     }
 }
 
 /// # Safety
 /// `base` is the 1.0.2.1 image; `player` a checked pointer.
 unsafe fn vehicle_ped_is_in(base: usize, player: u64, ped_handle: u32) -> Option<u64> {
-    // SAFETY: the player checked a ped, then its vehicle components.
+    // SAFETY: the player checked a ped, then its vehicle components, guarded via `memcheck`.
     unsafe {
-        if ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+        if read_val::<u8>((player + 0x30) as usize) != Some(ENTITY_TYPE_PED) {
             return None;
         }
-        if let Some(comp) = ped_comp(base, ped_handle, PED_COMP_VEHICLE) {
-            let flags = ((comp + 0x10) as *const u32).read_unaligned();
-            let veh = ((comp + 0x898) as *const u64).read_unaligned();
-            if flags & PED_IN_VEHICLE_BIT != 0
-                && ptr_ok(veh)
-                && ((veh + 0x30) as *const u8).read() == ENTITY_TYPE_VEHICLE
-            {
-                return Some(veh);
-            }
+        if let Some(comp) = ped_comp(base, ped_handle, PED_COMP_VEHICLE)
+            && let Some(flags) = read_val::<u32>((comp + 0x10) as usize)
+            && let Some(veh) = read_val::<u64>((comp + 0x898) as usize)
+            && flags & PED_IN_VEHICLE_BIT != 0
+            && ptr_ok(veh)
+            && read_val::<u8>((veh + 0x30) as usize) == Some(ENTITY_TYPE_VEHICLE)
+        {
+            return Some(veh);
         }
         if let Some(comp) = ped_comp(base, ped_handle, PED_COMP_VEH_ALT)
-            && ((comp + 0xdb2) as *const u8).read() & 1 != 0
+            && read_val::<u8>((comp + 0xdb2) as usize).is_some_and(|b| b & 1 != 0)
+            && let Some(veh) = read_val::<u64>((comp + 0xda0) as usize)
+            && ptr_ok(veh)
+            && read_val::<u8>((veh + 0x30) as usize) == Some(ENTITY_TYPE_VEHICLE)
         {
-            let veh = ((comp + 0xda0) as *const u64).read_unaligned();
-            if ptr_ok(veh) && ((veh + 0x30) as *const u8).read() == ENTITY_TYPE_VEHICLE {
-                return Some(veh);
-            }
+            return Some(veh);
         }
         None
     }
@@ -697,16 +739,16 @@ unsafe fn veh_seat_comp(base: usize, veh_handle: u32) -> Option<u64> {
     }
     let ent_idx = (veh_handle & INVALID_HANDLE_IDX) as usize;
     let type_idx = ((veh_handle >> 17) & 0x1f) as usize;
-    // SAFETY: the registry, in the image's `.data` (32 entries).
+    // SAFETY: the registry, in the image's `.data` (32 entries), guarded via `memcheck`.
     unsafe {
         let reg = base + GLOBAL_COMP_REGISTRY + type_idx * GLOBAL_COMP_REG_STRIDE;
-        let stride = ((reg + 0x14) as *const u32).read_unaligned() as usize;
-        let comp_slot = ((reg + VEH_SEAT_COMP_SLOT_OFF) as *const u8).read() as usize;
+        let stride = read_val::<u32>(reg + 0x14)? as usize;
+        let comp_slot = read_val::<u8>(reg + VEH_SEAT_COMP_SLOT_OFF)? as usize;
         if comp_slot == 0xff {
             return None;
         }
-        let map = ((reg + 0x20) as *const u64).read_unaligned();
-        let pools = ((reg + 0x30) as *const u64).read_unaligned();
+        let map = read_val::<u64>(reg + 0x20)?;
+        let pools = read_val::<u64>(reg + 0x30)?;
         ecs_slot_ptr(ent_idx, stride, map, pools, comp_slot)
     }
 }
@@ -716,16 +758,24 @@ unsafe fn veh_seat_comp(base: usize, veh_handle: u32) -> Option<u64> {
 unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
     // SAFETY: the vehicle's seat manager (`seat_comp + 0x40`) and its driver's ped.
     unsafe {
-        let veh_handle = ((veh + 0x9c) as *const u32).read_unaligned();
+        let Some(veh_handle) = read_val::<u32>((veh + 0x9c) as usize) else {
+            return false;
+        };
         let Some(seat_comp) = veh_seat_comp(base, veh_handle) else {
             return false;
         };
         let seat_mgr = seat_comp + 0x40;
-        let driver_seat = (seat_mgr as *const u8).read() as usize;
+        let Some(driver_seat) = read_val::<u8>(seat_mgr as usize) else {
+            return false;
+        };
+        let driver_seat = driver_seat as usize;
         if driver_seat > 0x0f {
             return false;
         }
-        let ped_ref = ((seat_mgr + 0x44 + (driver_seat * 4) as u64) as *const u32).read_unaligned();
+        let Some(ped_ref) = read_val::<u32>((seat_mgr + 0x44 + (driver_seat * 4) as u64) as usize)
+        else {
+            return false;
+        };
         ped_from_pool_ref(base, ped_ref) == Some(player)
     }
 }
@@ -744,34 +794,50 @@ unsafe fn veh_has_tag(base: usize, veh_handle: u32, tag_hash: u32) -> bool {
     }
     let ent_idx = (veh_handle & INVALID_HANDLE_IDX) as usize;
     // SAFETY: build 1.0.2.1 vehicle ECS component `0x0d` and tag bitset lookup,
-    // pointer- and bounds-checked.
+    // guarded via `memcheck`.
     unsafe {
-        let stride = ((base + VEH_COMP_STRIDE) as *const u32).read_unaligned() as usize;
-        let map = ((base + VEH_COMP_MAP) as *const u64).read_unaligned();
-        let pools = ((base + VEH_COMP_POOLS) as *const u64).read_unaligned();
+        let Some(stride) = read_val::<u32>(base + VEH_COMP_STRIDE).map(|v| v as usize) else {
+            return false;
+        };
+        let Some(map) = read_val::<u64>(base + VEH_COMP_MAP) else {
+            return false;
+        };
+        let Some(pools) = read_val::<u64>(base + VEH_COMP_POOLS) else {
+            return false;
+        };
         let Some((comp, elem_size)) =
             ecs_slot_ptr_with_size(ent_idx, stride, map, pools, VEH_COMP_TAGS)
         else {
             return false;
         };
-        let mgr = ((base + VEH_TAG_MGR) as *const u64).read_unaligned();
+        let Some(mgr) = read_val::<u64>(base + VEH_TAG_MGR) else {
+            return false;
+        };
         if !ptr_ok(mgr) {
             return false;
         }
-        let table = ((mgr + 0x10) as *const u64).read_unaligned();
-        let limit = ((mgr + 0x3c) as *const i32).read_unaligned();
+        let Some(table) = read_val::<u64>((mgr + 0x10) as usize) else {
+            return false;
+        };
+        let Some(limit) = read_val::<i32>((mgr + 0x3c) as usize) else {
+            return false;
+        };
         if !ptr_ok(table) || limit <= 0 {
             return false;
         }
-        let count = ((table + 0x14) as *const u32).read_unaligned();
-        let hashes = ((table + 0x18) as *const u64).read_unaligned();
+        let Some(count) = read_val::<u32>((table + 0x14) as usize) else {
+            return false;
+        };
+        let Some(hashes) = read_val::<u64>((table + 0x18) as usize) else {
+            return false;
+        };
         if count == 0 || count > 8192 || !ptr_ok(hashes) {
             return false;
         }
         let max_bits = (limit as u32).min(4096);
-        let Some(bit) = (0..count).find(|&i| {
-            ((hashes + u64::from(i) * 4) as *const u32).read_unaligned() == tag_hash
-        }) else {
+        let Some(bit) = (0..count)
+            .find(|&i| read_val::<u32>((hashes + u64::from(i) * 4) as usize) == Some(tag_hash))
+        else {
             return false;
         };
         if bit >= max_bits {
@@ -781,8 +847,7 @@ unsafe fn veh_has_tag(base: usize, veh_handle: u32, tag_hash: u32) -> bool {
         if word_off.checked_add(4).is_none_or(|end| end > elem_size) {
             return false;
         }
-        let word = ((comp + word_off) as *const u32).read_unaligned();
-        (word >> (bit & 31)) & 1 != 0
+        read_val::<u32>((comp + word_off) as usize).is_some_and(|word| (word >> (bit & 31)) & 1 != 0)
     }
 }
 
@@ -793,8 +858,8 @@ unsafe fn is_wheelchair_veh(base: usize, veh: u64) -> bool {
     }
     // SAFETY: pointer-checked `CVehicle`; `+0x9c` is its ECS handle.
     unsafe {
-        let veh_handle = ((veh + 0x9c) as *const u32).read_unaligned();
-        veh_has_tag(base, veh_handle, VEH_TAG_WHEELCHAIR)
+        read_val::<u32>((veh + 0x9c) as usize)
+            .is_some_and(|veh_handle| veh_has_tag(base, veh_handle, VEH_TAG_WHEELCHAIR))
     }
 }
 
@@ -803,15 +868,15 @@ unsafe fn vehicle_model_type(veh: u64) -> Option<u32> {
     if !ptr_ok(veh) {
         return None;
     }
-    // SAFETY: pointer-checked `CVehicleModelInfo`.
+    // SAFETY: pointer-checked `CVehicleModelInfo`, guarded via `memcheck`.
     unsafe {
-        let model_info = ((veh + 0x20) as *const u64).read_unaligned();
+        let model_info = read_val::<u64>((veh + 0x20) as usize)?;
         if !ptr_ok(model_info)
-            || ((model_info + 0x99) as *const u8).read() & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
+            || read_val::<u8>((model_info + 0x99) as usize)? & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
         {
             return None;
         }
-        Some(((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned())
+        read_val::<u32>((model_info + VEH_MODEL_TYPE_OFF) as usize)
     }
 }
 
@@ -828,18 +893,18 @@ unsafe fn is_aircraft(veh: u64) -> bool {
 /// covering `.data` slots `LOCAL_PLAYER` and `PED_COMP_*`).
 unsafe fn equipped_weapon_hash_in(base: usize) -> Option<u32> {
     // SAFETY: caller guarantees `base` has valid `.data` slots; all dereferenced
-    // pointers pass `ptr_ok`, entity type, and `elem_size` bounds checks.
+    // pointers pass `ptr_ok`, entity type, `elem_size`, and `memcheck` checks.
     unsafe {
-        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+        let player = read_val::<u64>(base + LOCAL_PLAYER)?;
+        if !ptr_ok(player) || read_val::<u8>((player + 0x30) as usize) != Some(ENTITY_TYPE_PED) {
             return None;
         }
-        let ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
+        let ped_handle = read_val::<u32>((player + 0x9c) as usize)?;
         let (comp, elem_size) = ped_comp_with_size(base, ped_handle, PED_COMP_WEAPON)?;
         if elem_size < PED_WEAPON_HASH_OFF + 4 {
             return None;
         }
-        Some(((comp + PED_WEAPON_HASH_OFF) as *const u32).read_unaligned())
+        read_val::<u32>((comp + PED_WEAPON_HASH_OFF) as usize)
     }
 }
 

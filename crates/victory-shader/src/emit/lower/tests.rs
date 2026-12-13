@@ -1158,7 +1158,8 @@ fn divergent_broadcast_quad_read_is_guarded() {
         mesh_stride: 0,
     };
     let bad = std::collections::HashMap::new();
-    let mut l = Lower::new(&parts, &bad);
+    let empty = std::collections::HashSet::new();
+    let mut l = Lower::new(&parts, &bad, &empty, &empty, &empty);
     let ballot = "dx.op.waveActiveBallot";
 
     // A one-source broadcast in a block not every lane runs takes the guard.
@@ -1324,7 +1325,8 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
         mesh_stride: 0,
     };
     let bad = std::collections::HashMap::new();
-    let mut l = Lower::new(&parts, &bad);
+    let empty = std::collections::HashSet::new();
+    let mut l = Lower::new(&parts, &bad, &empty, &empty, &empty);
 
     let sample = l.s.m.f32(1.5f32.to_bits());
     let zero = l.s.m.f32(0);
@@ -1825,6 +1827,378 @@ fn mesh_exact_lowers_dynamic_counts_at_dominator_and_respects_off_mode() {
             mesh_stride: 0,
         })
         .expect("mesh exact off lowers");
+        assert!(INSPECT_OFFSETS.get().is_none());
+    });
+}
+
+#[test]
+fn rounded_point_samples_nudges_only_non_truncating_point_samplers() {
+    use super::point_rounds;
+    use super::super::by_hash::with_rounded_points;
+
+    // Bit 27 of word0 is truncation; word2[23:20] = mag/min filter (0 = point);
+    // word2[27:26] = mip filter (0 = none, 1 = point, 2 = linear).
+    assert!(point_rounds(0, 0));
+    assert!(point_rounds(0, 1 << 26));
+    assert!(!point_rounds(1 << 27, 0));
+    assert!(!point_rounds(0, 1 << 20));
+    assert!(!point_rounds(0, 1 << 22));
+    assert!(!point_rounds(0, 2 << 26));
+
+    // Helper: 2D SRV at table offset 0, UAV at table offset 8 dwords, immediate sampler in s[12:15],
+    // `image_sample_lz v4, v[1:2], s[16:23], s[12:15] dmask:0x1 dim:SQ_RSRC_IMG_2D`, store v4.
+    // Lowering emits 2 baseline `getDimensions` calls (one per `s_load_dwordx*` via `descriptor_data`)
+    // before `opt` DCE; the point-sample rounding nudge adds 1 more at mip 0 (or 2 with non-zero mip range).
+    let run_sample = |w0: u32, w1: u32, w2: u32, rounded: bool, extra_dims: usize| {
+        let words = [
+            0xBE85_0380u32, // s_mov_b32 s5, 0
+            0xF40C_0402,
+            0xFA00_0000, // s_load_dwordx8 s[16:23], s[4:5], 0 (2D SRV)
+            0xF408_0202,
+            0xFA00_0020, // s_load_dwordx4 s[8:11], s[4:5], 32 (UAV)
+            0xBE8C_03FF,
+            w0, // s_mov_b32 s12, w0
+            0xBE8D_03FF,
+            w1, // s_mov_b32 s13, w1
+            0xBE8E_03FF,
+            w2, // s_mov_b32 s14, w2
+            0xBE8F_0380, // s_mov_b32 s15, 0
+            0x7E02_0200, // v_mov_b32 v1, s0 (u)
+            0x7E04_0201, // v_mov_b32 v2, s1 (v)
+            // MIMG `image_sample_lz` (op 0x27), dmask=0x1, dim=1 (2D):
+            // word0: enc 0x3C << 26 | op 0x27 << 18 | dmask 0x1 << 8 | dim 1 << 3
+            // word1: ssamp (12>>2)<<21 | srsrc (16>>2)<<16 | vdata 4<<8 | vaddr 1
+            0x3C << 26 | 0x27 << 18 | 0x1 << 8 | 1 << 3,
+            (12 >> 2) << 21 | (16 >> 2) << 16 | 4 << 8 | 1,
+            0xE070_0000,
+            0x8002_0400, // buffer_store_dword v4, off, s[8:11], 0
+            S_ENDPGM,
+        ];
+        with_rounded_points(rounded, || {
+            INSPECT_OFFSETS.set(Some(match extra_dims {
+                0 => |m| assert_eq!(m.call_args("dx.op.getDimensions").count(), 2),
+                1 => |m| assert_eq!(m.call_args("dx.op.getDimensions").count(), 3),
+                2 => |m| assert_eq!(m.call_args("dx.op.getDimensions").count(), 4),
+                _ => unreachable!(),
+            }));
+            lower_with(
+                &words,
+                vec![
+                    RootParam {
+                        sgprs: 4,
+                        ..root(RootType::Constants, 0, 0)
+                    },
+                    root(RootType::Table, 4, 1),
+                ],
+                vec![
+                    UsedResource {
+                        kind: ResourceType::Srv,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 8,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                    UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 8,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+            )
+            .expect("image_sample_lz lowers");
+            assert!(INSPECT_OFFSETS.get().is_none());
+        });
+    };
+
+    // Unlisted program: no rounding nudge.
+    run_sample(0, 0, 0, false, 0);
+    // Listed program + non-truncating point sampler (mip 0 shortcut): +1 getDimensions.
+    run_sample(0, 0, 0, true, 1);
+    // Listed program + point mip filter with non-zero min_lod (1.0 in w1[11:0] = 256): +2 getDimensions.
+    run_sample(0, 256 | (512 << 12), 1 << 26, true, 2);
+    // Listed program + truncation bit set (word0 bit 27): no rounding nudge.
+    run_sample(1 << 27, 0, 0, true, 0);
+}
+
+#[test]
+fn v_cndmask_b32_honors_clamp_and_omod() {
+    let run_cndmask = |clamp: bool, omod: u32, check: fn(&super::super::bitcode::Module)| {
+        // VOP3 `v_cndmask_b32` (op 0x101): v1 = cond ? v2 : v1, with clamp/omod.
+        let w0 = 0x35 << 26 | 0x101 << 16 | u32::from(clamp) << 15 | 1;
+        let w1 = omod << 27 | 106 << 18 | 258 << 9 | 257;
+        let words = [
+            0xBE85_0380u32, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0x7E02_0200, // v_mov_b32 v1, s0
+            0x7E04_0201, // v_mov_b32 v2, s1
+            0x7D84_0002, // v_cmp_eq_u32 vcc_lo, s2, v0
+            w0,
+            w1,
+            0xE070_0000,
+            0x8002_0100, // buffer_store_dword v1, off, s[8:11], 0
+            S_ENDPGM,
+        ];
+        INSPECT_OFFSETS.set(Some(check));
+        lower_with(
+            &words,
+            vec![
+                RootParam {
+                    sgprs: 4,
+                    ..root(RootType::Constants, 0, 0)
+                },
+                root(RootType::Table, 4, 1),
+            ],
+            vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+        )
+        .expect("v_cndmask_b32 lowers");
+        assert!(INSPECT_OFFSETS.get().is_none());
+    };
+
+    // With clamp: must emit dx.op.unary.f32 opcode 7 (Saturate).
+    run_cndmask(true, 0, |m| {
+        let sat = m
+            .call_args("dx.op.unary.f32")
+            .any(|args| m.int_k(args[0]) == Some((32, 7)));
+        assert!(sat, "v_cndmask_b32 with clamp must emit Saturate");
+    });
+
+    // Without clamp or omod: must NOT emit Saturate.
+    run_cndmask(false, 0, |m| {
+        assert!(!m.has_function("dx.op.unary.f32"));
+    });
+}
+
+#[test]
+fn legacy_mul_nvidia_normal_const_shortcut_and_dynamic_fallback() {
+    use super::TEST_RDNA;
+    use super::super::rdna::{LEGACY, ZERO_SIGN};
+
+    let run = |extra: &[u32], check: fn(&super::super::bitcode::Module)| {
+        let mut words = vec![
+            0xBE85_0380u32,
+            0xF408_0202,
+            0xFA00_0000,
+            0x7E02_0200, // v_mov_b32 v1, s0
+            0x7E04_0201, // v_mov_b32 v2, s1
+        ];
+        words.extend_from_slice(extra);
+        words.extend_from_slice(&[0xE070_0000, 0x8002_0100, S_ENDPGM]);
+        crate::scope::with_cell(&TEST_RDNA, Some(LEGACY | ZERO_SIGN), || {
+            INSPECT_OFFSETS.set(Some(check));
+            lower_with(
+                &words,
+                vec![
+                    RootParam {
+                        sgprs: 4,
+                        ..root(RootType::Constants, 0, 0)
+                    },
+                    root(RootType::Table, 4, 1),
+                ],
+                vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+            )
+            .expect("v_mul_legacy_f32 lowers");
+            assert!(INSPECT_OFFSETS.get().is_none());
+        });
+    };
+
+    // Normal constant 2.0 (inline const 244): 1 OEQ compare, no FAbs/FMin.
+    run(&[0x35 << 26 | 0x107 << 16 | 1, 257 << 9 | 244], |m| {
+        assert_eq!(m.cmp_preds().iter().filter(|&&p| p == pred::OEQ).count(), 1);
+        assert!(!m.has_function("dx.op.unary.f32"));
+        assert!(!m.has_function("dx.op.binary.f32"));
+    });
+
+    // Subnormal constant (0x0000_0001 literal): must NOT take 1-compare shortcut (2 OEQs).
+    run(&[0x07 << 25 | 1 << 17 | 1 << 9 | 0xFF, 0x0000_0001], |m| {
+        assert_eq!(m.cmp_preds().iter().filter(|&&p| p == pred::OEQ).count(), 2);
+        assert!(!m.has_function("dx.op.unary.f32"));
+        assert!(!m.has_function("dx.op.binary.f32"));
+    });
+
+    // Two dynamic operands: falls through to 2-compare baseline (zero FAbs/FMin bloat).
+    run(&[0x35 << 26 | 0x107 << 16 | 1, 258 << 9 | 257], |m| {
+        assert_eq!(m.cmp_preds().iter().filter(|&&p| p == pred::OEQ).count(), 2);
+        assert!(!m.has_function("dx.op.unary.f32"));
+        assert!(!m.has_function("dx.op.binary.f32"));
+    });
+}
+
+#[test]
+fn v_max_and_v_min_same_fsrc_clamp_fold_to_saturate() {
+    // VOP3 `v_max_f32 v1, v1, v1 clamp` (op 0x110) and `v_min_f32 v1, |v1|, |v1| clamp` (op 0x10F).
+    for (op, abs) in [(0x110u32, 0u32), (0x10F, 0b11)] {
+        let words = [
+            0xBE85_0380u32,
+            0xF408_0202,
+            0xFA00_0000,
+            0x7E02_0200, // v_mov_b32 v1, s0
+            0x35 << 26 | op << 16 | 1 << 15 | abs << 8 | 1,
+            257 << 9 | 257,
+            0xE070_0000,
+            0x8002_0100,
+            S_ENDPGM,
+        ];
+        INSPECT_OFFSETS.set(Some(|m| {
+            let sat = m
+                .call_args("dx.op.unary.f32")
+                .any(|args| m.int_k(args[0]) == Some((32, 7)));
+            assert!(sat, "same-src clamped max/min must lower to Saturate");
+            assert!(
+                !m.has_function("dx.op.binary.f32"),
+                "same-src clamped max/min must not emit FMax/FMin"
+            );
+        }));
+        lower_with(
+            &words,
+            vec![
+                RootParam {
+                    sgprs: 4,
+                    ..root(RootType::Constants, 0, 0)
+                },
+                root(RootType::Table, 4, 1),
+            ],
+            vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+        )
+        .expect("same-src clamped max/min lowers");
+        assert!(INSPECT_OFFSETS.get().is_none());
+    }
+}
+
+#[test]
+fn stripped_gone_marks_skip_loads_and_preserve_writelane_guard() {
+    // 1. Even under `with_gone(true)` + `with_loops_open(true)`, our `v_writelane_b32`
+    // skip guard stays intact.
+    let writelane_words = [
+        0x7D84_0080u32, // v_cmp_eq_u32 vcc_lo, 0, v0
+        0xBE8C_3C6A,    // s_and_saveexec_b32 s12, vcc_lo
+        0xBF88_0002,    // s_cbranch_execz +2
+        0xD761_0001,
+        0x0001_0000,    // v_writelane_b32 v1, s0, 0
+        0xBEFE_030C,    // s_mov_b32 exec_lo, s12
+        0xE070_0000,
+        0x8002_0100,    // buffer_store_dword v1, off, s[8:11], 0
+        S_ENDPGM,
+    ];
+    let wl_code: Vec<u8> = writelane_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let wl_p = ir::build(&wl_code, false, 8).unwrap();
+    ir::with_gone(true, || {
+        ir::with_loops_open(true, || {
+            assert!(
+                ir::without_skips(&wl_p, false).is_none()
+                    && ir::without_skips(&wl_p, true).is_none(),
+                "v_writelane_b32 skip guard must stay intact even with gone+loops_open"
+            );
+        });
+    });
+
+    // 2. Under `with_gone(true)`, stripping an `s_cbranch_execz` around a buffer load+store
+    // leaves an `ir::Left` mark that `Lower::gone` lowers with `waveAnyTrue` + spanned load.
+    let words = [
+        0xBE85_0380u32, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000,    // s_load_dwordx4 s[8:11], s[4:5], 0 (UAV)
+        0x7D84_0080,    // v_cmp_eq_u32 vcc_lo, 0, v0
+        0xBE8C_3C6A,    // s_and_saveexec_b32 s12, vcc_lo
+        0xBF88_0004,    // s_cbranch_execz +4 (skip load+store)
+        0xE030_0000,
+        0x8002_0100,    // buffer_load_dword v1, off, s[8:11], 0
+        0xE070_0000,
+        0x8002_0100,    // buffer_store_dword v1, off, s[8:11], 0
+        0xBEFE_030C,    // s_mov_b32 exec_lo, s12
+        0xE070_0004,
+        0x8002_0000,    // buffer_store_dword v0, off, s[8:11], 4
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![
+            RootParam {
+                sgprs: 4,
+                ..root(RootType::Constants, 0, 0)
+            },
+            root(RootType::Table, 4, 1),
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1,
+            threads: [64, 1, 1],
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, false, 8).unwrap();
+    ir::with_gone(true, || {
+        let stripped = ir::without_skips(&p, false).expect("skip should be stripped with mark");
+        assert!(!ir::left(&stripped).is_empty(), "stripped program must record ir::Left mark");
+        let st = structure::structure(&stripped).expect("structure");
+        assert!(!st.left.is_empty(), "structure must carry st.left mask");
+        let res = resource::track(&stripped, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&stripped, &native).unwrap();
+        INSPECT_OFFSETS.set(Some(|m| {
+            assert!(
+                m.has_function("dx.op.waveAnyTrue"),
+                "Lower::gone must test waveAnyTrue for inert wave behind stripped branch"
+            );
+        }));
+        lower(&Parts {
+            native: &native,
+            p: &stripped,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .expect("Lower::gone lowers cleanly");
         assert!(INSPECT_OFFSETS.get().is_none());
     });
 }

@@ -85,6 +85,15 @@ pub(in crate::emit) fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<b
     control_regions(st, true)
 }
 
+/// Per-lane branch regions; with `include_wide`, wave-wide branches (`Structured::wide`)
+/// are included too so callers can detect barriers inside a widened branch's region.
+pub(in crate::emit) fn branch_regions(
+    st: &Structured,
+    include_wide: bool,
+) -> Option<Vec<(usize, Vec<bool>)>> {
+    control_regions(st, !include_wide)
+}
+
 /// [`lane_regions`]; with `group`, the wave-wide branches too ([`all_lane_blocks_of`]).
 /// A branch that closes a loop (the code leads back to it) is in its own region: a lane
 /// that left the loop does not run it again.

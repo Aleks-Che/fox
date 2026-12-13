@@ -849,6 +849,13 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         (4, 2),
     ];
     let (coords, grads) = DIMS[usize::from(dim & 7)];
+    // LOD queries use spatial coordinates only. Drop the array slice
+    // before packing a16 pairs or deciding how many NSA registers to read.
+    let coords = if name == "image_get_lod" && matches!(dim, 4 | 5) {
+        coords - 1
+    } else {
+        coords
+    };
     match name {
         "image_bvh_intersect_ray" => return if a16 { 8 } else { 11 },
         "image_bvh64_intersect_ray" => return if a16 { 9 } else { 12 },
@@ -875,5 +882,25 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
     } else {
         whole + 2 * derivs + packed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::image_addr_dwords;
+
+    #[test]
+    fn image_get_lod_drops_array_slice_for_1d_and_2d_arrays() {
+        // dim 4 = 1D_ARRAY (spatial 1), dim 5 = 2D_ARRAY (spatial 2).
+        assert_eq!(image_addr_dwords("image_get_lod", 4, false), 1);
+        assert_eq!(image_addr_dwords("image_get_lod", 4, true), 1);
+        assert_eq!(image_addr_dwords("image_get_lod", 5, false), 2);
+        assert_eq!(image_addr_dwords("image_get_lod", 5, true), 1);
+        // Non-array dims and regular samples keep full coordinate counts.
+        assert_eq!(image_addr_dwords("image_get_lod", 1, false), 2);
+        assert_eq!(image_addr_dwords("image_get_lod", 3, false), 3);
+        assert_eq!(image_addr_dwords("image_sample", 4, false), 2);
+        assert_eq!(image_addr_dwords("image_sample", 5, false), 3);
+        assert_eq!(image_addr_dwords("image_sample", 5, true), 2);
     }
 }

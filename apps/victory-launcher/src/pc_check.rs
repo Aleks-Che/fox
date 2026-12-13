@@ -413,6 +413,95 @@ pub fn find_running<'a>(list: &[(&str, &'a str)], procs: &[String]) -> Vec<&'a s
     found
 }
 
+/// Windows GraphicsDrivers TDR values (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`);
+/// `None` means unset (Windows default: Level=3, Delay=2s, DdiDelay=5s).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TdrSettings {
+    pub level: Option<u32>,
+    pub delay: Option<u32>,
+    pub ddi_delay: Option<u32>,
+}
+
+/// Evaluates Windows TDR registry settings for GPU hang recovery safety.
+pub fn assess_tdr(tdr: TdrSettings) -> CheckItem {
+    const TITLE: &str = "TDR (таймаут GPU)";
+    let delay_str = tdr
+        .delay
+        .map_or_else(|| "2с (по умолч.)".to_owned(), |d| format!("{d}с"));
+    let ddi_str = tdr
+        .ddi_delay
+        .map_or_else(|| "5с (по умолч.)".to_owned(), |d| format!("{d}с"));
+
+    match tdr.level {
+        Some(0) => CheckItem {
+            title: TITLE,
+            status: CheckStatus::Warn,
+            detail: format!(
+                "TdrLevel=0 (отключён — зависание GPU заморозит ПК вместо сброса; TdrDelay={delay_str}, TdrDdiDelay={ddi_str}). Удалите TdrLevel и нажмите «TDR 10с»."
+            ),
+        },
+        Some(1) => CheckItem {
+            title: TITLE,
+            status: CheckStatus::Warn,
+            detail: format!(
+                "TdrLevel=1 (BSOD при таймауте GPU; TdrDelay={delay_str}, TdrDdiDelay={ddi_str}). Удалите TdrLevel и нажмите «TDR 10с»."
+            ),
+        },
+        _ if tdr.delay.unwrap_or(2) < 10 => CheckItem {
+            title: TITLE,
+            status: CheckStatus::Warn,
+            detail: format!(
+                "TdrDelay={delay_str}, TdrDdiDelay={ddi_str} — короткий таймаут GPU; рекомендуется 10с (кнопка «TDR 10с» + перезагрузка)."
+            ),
+        },
+        _ => CheckItem {
+            title: TITLE,
+            status: CheckStatus::Ok,
+            detail: format!("TdrDelay={delay_str}, TdrDdiDelay={ddi_str} (OK)."),
+        },
+    }
+}
+
+/// Detects missing x86-64-v3 CPU instruction extensions required by VIctory.
+#[cfg(target_arch = "x86_64")]
+pub fn missing_x86_64_v3_features() -> Vec<&'static str> {
+    macro_rules! detect {
+        ($($feature:tt),+) => {
+            [$(($feature, std::is_x86_feature_detected!($feature))),+]
+        };
+    }
+    detect!("avx2", "fma", "bmi1", "bmi2", "f16c")
+        .into_iter()
+        .filter_map(|(name, present)| (!present).then_some(name))
+        .collect()
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn missing_x86_64_v3_features() -> Vec<&'static str> {
+    Vec::new()
+}
+
+/// Evaluates whether the host CPU satisfies the x86-64-v3 baseline.
+pub fn assess_cpu_baseline(missing: &[&str]) -> CheckItem {
+    const TITLE: &str = "Процессор (x86-64-v3)";
+    if missing.is_empty() {
+        CheckItem {
+            title: TITLE,
+            status: CheckStatus::Ok,
+            detail: "Поддерживает x86-64-v3 (AVX2, FMA, BMI1, BMI2, F16C).".to_owned(),
+        }
+    } else {
+        CheckItem {
+            title: TITLE,
+            status: CheckStatus::Bad,
+            detail: format!(
+                "Отсутствуют инструкции x86-64-v3: {} — возможен вылет 0xC000001D.",
+                missing.join(", ").to_ascii_uppercase()
+            ),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Direct Win32 API queries (zero child-process spawning for read-only checks)
 // ---------------------------------------------------------------------------
@@ -535,6 +624,47 @@ fn read_hkcu_sz(subkey: &str, value_name: &str) -> Option<String> {
 #[cfg(not(windows))]
 fn read_hkcu_sz(_subkey: &str, _value_name: &str) -> Option<String> {
     None
+}
+
+#[cfg(windows)]
+fn read_hklm_dword(subkey: &str, value_name: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW,
+    };
+
+    let sub = wide(subkey);
+    let val = wide(value_name);
+    let mut data: u32 = 0;
+    let mut size: u32 = size_of::<u32>() as u32;
+    // SAFETY: NUL-terminated UTF-16 names and properly sized DWORD output buffer.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            sub.as_ptr(),
+            val.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            std::ptr::from_mut(&mut data).cast(),
+            &mut size,
+        )
+    };
+    (rc == 0 && size == size_of::<u32>() as u32).then_some(data)
+}
+
+#[cfg(not(windows))]
+fn read_hklm_dword(_subkey: &str, _value_name: &str) -> Option<u32> {
+    None
+}
+
+/// Reads `TdrLevel`, `TdrDelay`, and `TdrDdiDelay` natively from
+/// `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers`.
+pub fn read_tdr_settings() -> TdrSettings {
+    const SUBKEY: &str = r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
+    TdrSettings {
+        level: read_hklm_dword(SUBKEY, "TdrLevel"),
+        delay: read_hklm_dword(SUBKEY, "TdrDelay"),
+        ddi_delay: read_hklm_dword(SUBKEY, "TdrDdiDelay"),
+    }
 }
 
 /// Queries available free space in GiB for `path` via `GetDiskFreeSpaceExW`.
@@ -759,7 +889,10 @@ pub fn run_pc_health_report(cfg: &LauncherConfig, launcher_dir: &Path) -> PcHeal
         });
     }
 
-    // 2. Multi-GPU UserGpuPreferences (when >= 2 adapters)
+    // 2. CPU x86-64-v3 (AVX2 / FMA / BMI1 / BMI2 / F16C) baseline
+    items.push(assess_cpu_baseline(&missing_x86_64_v3_features()));
+
+    // 3. Multi-GPU UserGpuPreferences (when >= 2 adapters)
     if facts.adapter_count >= 2
         && let Some(exe) = find_victory_exe(launcher_dir)
     {
@@ -855,6 +988,9 @@ pub fn run_pc_health_report(cfg: &LauncherConfig, launcher_dir: &Path) -> PcHeal
         status: hags_status,
         detail: hags_detail,
     });
+
+    // 4b. Windows GPU TDR timeout (`GraphicsDrivers\TdrLevel|TdrDelay|TdrDdiDelay`)
+    items.push(assess_tdr(read_tdr_settings()));
 
     // 5. NVIDIA shader heap (`victory.exe nv-profile --check`)
     if facts.vendor_id == 0x10de {
@@ -1131,6 +1267,57 @@ mod tests {
         assert_eq!(
             find_running(OVERLAYS, &procs),
             vec!["RivaTuner Statistics Server"]
+        );
+    }
+
+    #[test]
+    fn tdr_and_cpu_baseline_assessments_flag_risks_and_accept_good_configs() {
+        let def = assess_tdr(TdrSettings::default());
+        assert_eq!(def.status, CheckStatus::Warn);
+        assert!(def.detail.contains("2с") && def.detail.contains("TDR 10с"), "{}", def.detail);
+
+        let lvl0 = assess_tdr(TdrSettings {
+            level: Some(0),
+            delay: Some(10),
+            ddi_delay: None,
+        });
+        assert_eq!(lvl0.status, CheckStatus::Warn);
+        assert!(lvl0.detail.contains("TdrLevel=0"), "{}", lvl0.detail);
+
+        let lvl1 = assess_tdr(TdrSettings {
+            level: Some(1),
+            delay: Some(10),
+            ddi_delay: Some(10),
+        });
+        assert_eq!(lvl1.status, CheckStatus::Warn);
+        assert!(lvl1.detail.contains("TdrLevel=1"), "{}", lvl1.detail);
+
+        let short = assess_tdr(TdrSettings {
+            level: Some(3),
+            delay: Some(5),
+            ddi_delay: Some(10),
+        });
+        assert_eq!(short.status, CheckStatus::Warn);
+        assert!(short.detail.contains("TdrDelay=5с"), "{}", short.detail);
+
+        let good = assess_tdr(TdrSettings {
+            level: Some(3),
+            delay: Some(10),
+            ddi_delay: Some(10),
+        });
+        assert_eq!(good.status, CheckStatus::Ok);
+        assert!(good.detail.contains("TdrDelay=10с"), "{}", good.detail);
+
+        let cpu_ok = assess_cpu_baseline(&[]);
+        assert_eq!(cpu_ok.status, CheckStatus::Ok);
+        assert!(cpu_ok.detail.contains("AVX2"), "{}", cpu_ok.detail);
+
+        let cpu_bad = assess_cpu_baseline(&["avx2", "fma"]);
+        assert_eq!(cpu_bad.status, CheckStatus::Bad);
+        assert!(
+            cpu_bad.detail.contains("AVX2, FMA") && cpu_bad.detail.contains("0xC000001D"),
+            "{}",
+            cpu_bad.detail
         );
     }
 }

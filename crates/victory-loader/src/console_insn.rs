@@ -11,6 +11,7 @@
 
 #[path = "console_insn_decode.rs"]
 mod decode;
+mod insertq_thunk;
 
 use decode::{Field, FieldOp, Found, Insn};
 use std::cell::Cell;
@@ -20,6 +21,11 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 
 const CONTINUE_EXECUTION: i32 = -1;
+
+/// Reads one-time console instruction patching switches before title code runs.
+pub(crate) fn configure() {
+    insertq_thunk::configure();
+}
 
 /// Whether what Windows said about memory is remembered per thread (the regions it found
 /// writable, the code bytes it found readable) and not asked again at every emulated
@@ -143,8 +149,9 @@ fn clzero_stub(at: usize, stub: usize, cmp: [u8; 3]) -> Option<Vec<u8>> {
     Some(code)
 }
 
-/// Whether SSE4a `extrq` / `insertq` with immediate length and index are replaced the first
-/// time they fault by a jump to the same operation in SSE2 ([`sse4a_stub`]).
+/// Whether SSE4a `extrq` with immediate length and index is replaced the first
+/// time it faults by a jump to the same operation in SSE2 ([`sse4a_stub`]).
+/// (`insertq` with immediates uses [`insertq_thunk`] instead, on by default.)
 ///
 /// Off by default (`VICTORY_PATCH_SSE4A=1` turns it on): on Intel, a second thread that
 /// reaches the instruction while the first is replacing it can still race; emulating each time
@@ -167,21 +174,11 @@ fn xmm_rr(prefix: u8, op: &[u8], reg: u8, rm: u8) -> Vec<u8> {
     code
 }
 
-/// `op xmm(reg), [rsp]` with `prefix`.
-fn xmm_rsp(prefix: u8, op: u8, reg: u8) -> Vec<u8> {
-    let mut code = vec![prefix];
-    if reg >= 8 {
-        code.push(0x44);
-    }
-    code.extend([0x0f, op, 0x04 | (reg & 7) << 3, 0x24]);
-    code
-}
-
-/// SSE4a `extrq` / `insertq` with immediate length and index as SSE2 code at `stub`, then a
+/// SSE4a `extrq` with immediate length and index as SSE2 code at `stub`, then a
 /// jump back past the `len` bytes of the instruction at `at`: the low quadword as
-/// [`decode::extrq`] / [`decode::insertq`] give it, the high one zeroed, as the emulation does.
-/// Registers other than the destination and the flags come out unchanged (`insertq` borrows a
-/// third XMM register, kept on the stack meanwhile).
+/// [`decode::extrq`] gives it, the high one zeroed, as the emulation does.
+/// Registers other than the destination and the flags come out unchanged.
+/// (`insertq` with immediates is handled by [`insertq_thunk`] with SEH unwind data.)
 fn sse4a_stub(at: usize, len: usize, what: Insn, stub: usize) -> Option<Vec<u8>> {
     let ones = |l: u8| match l & 63 {
         0 => u64::MAX,
@@ -209,27 +206,6 @@ fn sse4a_stub(at: usize, len: usize, what: Insn, stub: usize) -> Option<Vec<u8>>
             code.extend(shift);
             pand_const(&mut code, &mut fix, dst, 0);
             vec![ones(l)]
-        }
-        Insn::Sse4a {
-            op: FieldOp::Insert { from: src },
-            xmm: dst,
-            field: Field::Imm { len: l, idx },
-        } => {
-            let idx = idx & 63;
-            let field = ones(l) << idx;
-            let t = (0..16).find(|&r| r != dst && r != src)?;
-            code.extend([0x48, 0x8d, 0x64, 0x24, 0xf0]); // lea rsp, [rsp - 16]
-            code.extend(xmm_rsp(0xf3, 0x7f, t)); // movdqu [rsp], t
-            code.extend(xmm_rr(0x66, &[0x6f], t, src)); // movdqa t, src
-            pand_const(&mut code, &mut fix, t, 0);
-            let mut shift = xmm_rr(0x66, &[0x73], 6, t); // psllq t, idx
-            shift.push(idx);
-            code.extend(shift);
-            pand_const(&mut code, &mut fix, dst, 1);
-            code.extend(xmm_rr(0x66, &[0xeb], dst, t)); // por dst, t
-            code.extend(xmm_rsp(0xf3, 0x6f, t)); // movdqu t, [rsp]
-            code.extend([0x48, 0x8d, 0x64, 0x24, 0x10]); // lea rsp, [rsp + 16]
-            vec![ones(l), !field]
         }
         _ => return None,
     };
@@ -731,6 +707,11 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         }
     }
     let Some(Found { insn: what, len }) = decode::decode(code) else {
+        // An `insertq` this thread faulted on became a `call rel32` to its
+        // native thunk meanwhile: resume at the same address to run it.
+        if insertq_thunk::resumes(rip as u64) {
+            return CONTINUE_EXECUTION;
+        }
         return 0;
     };
     told_once(what, rip);
@@ -853,13 +834,33 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             set_register(ctx, reg, u64::from(cpu));
         }
         Insn::Sse4a { op, xmm, field } => {
-            if matches!(field, Field::Imm { .. })
-                && patches_sse4a()
-                // SAFETY: the title's code, where the instruction just faulted.
-                && unsafe { patch_sse4a(rip, &code[..len], what) }
-            {
-                #[cfg(feature = "diagnostics")]
-                sites::patched();
+            match (op, field) {
+                (FieldOp::Insert { from }, Field::Imm { len: flen, idx }) => {
+                    // SAFETY: the instruction the processor ran, ending at `rip + len`.
+                    if unsafe {
+                        insertq_thunk::patch(
+                            rip as u64,
+                            (rip + len) as u64,
+                            usize::from(xmm),
+                            usize::from(from),
+                            flen,
+                            idx,
+                        )
+                    } {
+                        #[cfg(feature = "diagnostics")]
+                        sites::patched();
+                    }
+                }
+                (FieldOp::Extract, Field::Imm { .. }) => {
+                    if patches_sse4a()
+                        // SAFETY: the title's code, where the instruction just faulted.
+                        && unsafe { patch_sse4a(rip, &code[..len], what) }
+                    {
+                        #[cfg(feature = "diagnostics")]
+                        sites::patched();
+                    }
+                }
+                _ => {}
             }
             bit_field(ctx, op, xmm, field);
         }
@@ -1429,7 +1430,6 @@ mod tests {
             return;
         }
         let cases: &[(&[u8], bool, bool)] = &[
-            (&[0xf2, 0x0f, 0x78, 0xc2, 3, 5], true, patches_sse4a()),
             (&[0x66, 0x0f, 0x78, 0xc3, 7, 9], true, patches_sse4a()),
             (&[0x0f, 0x01, 0xfa], false, patches_waits()),
             (&[0x0f, 0x01, 0xfb], false, patches_waits()),
@@ -1912,7 +1912,7 @@ mod tests {
                 context.Rip = page as u64 + 16;
                 assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
                 assert_eq!(context.Rip, page as u64 + 22);
-                if patches_sse4a() {
+                if patches_sse4a() && insn[0] == 0x66 {
                     assert_eq!(*((page + 16) as *const u8), 0xe9, "a jump");
                     let (mut x0, mut x1, mut x2) = (a, b, c);
                     let run: extern "system" fn(*mut [u64; 2], *mut [u64; 2], *mut [u64; 2]) =

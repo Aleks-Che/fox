@@ -123,6 +123,12 @@ impl Title {
     pub fn saves(&self) -> PathBuf {
         self.storage.with_file_name("saves")
     }
+
+    /// The achievement progress the title reported (`crate::achievements`):
+    /// beside persistent local storage and settings.
+    pub fn achievements_file(&self) -> PathBuf {
+        self.storage.with_file_name(crate::achievements::FILE)
+    }
 }
 
 /// The trimmed text of one element: comments inside it are skipped, not

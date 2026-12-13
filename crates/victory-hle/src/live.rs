@@ -11,6 +11,15 @@
 //! - `frame_rate`: u32 `1..=1000` (e.g. `20|30|40|60`) or `0`/`default` (`crate::settings::set_frame_rate`)
 //! - `motion_blur`: `0|1|off|on|false|true|default` (`crate::settings::set_motion_blur`)
 //! - `motion_blur_scale`: float `0.25..=2.0` or `default` (`crate::settings::set_motion_blur_scale`)
+//! - `fov_third_on_foot`: `0|default` or `80..=120` horizontal 16:9 degrees (`crate::fov::set_view`)
+//! - `fov_third_vehicle`: `0|default` or `80..=120` (`crate::fov::set_view`)
+//! - `fov_first_on_foot`: `0|default` or `80..=120` (`crate::fov::set_view`)
+//! - `fov_first_vehicle`: `0|default` or `80..=120` (`crate::fov::set_view`)
+//! - `vignette`: `0|1|off|on|false|true|default` (`crate::screenfx::set_vignette`)
+//! - `film_grain`: `0|1|off|on|false|true|default` (`crate::screenfx::set_film_grain`)
+//! - `lens_flares`: `0|1|off|on|false|true|default` (`crate::screenfx::set_lens_flares`)
+//! - `panel_scale`: overlay panel scale percentage (`victory_gpu::overlay::ask_panel_scale`)
+//! - `smooth_steering_ms`: `0|off` or `1|on` (120 ms) or `30..=500` ms (`crate::modules::gameinput::set_smooth_steering_ms`)
 //!
 //! Anything else is reported once and ignored, rather than silently pretending
 //! to apply it. `VICTORY_LIVE=0` turns the channel off; without the file
@@ -104,6 +113,44 @@ fn apply(pairs: &[(String, String)], unknown: &mut HashSet<String>) {
                     tracing::warn!(value, "live: motion_blur_scale is invalid; ignored");
                 }
             }
+            "fov_third_on_foot" => match crate::fov::parse_degrees(value) {
+                Some(deg) => crate::fov::set_view(crate::fov::View::ThirdOnFoot, deg),
+                None => tracing::warn!(value, "live: fov_third_on_foot is invalid; ignored"),
+            },
+            "fov_third_vehicle" => match crate::fov::parse_degrees(value) {
+                Some(deg) => crate::fov::set_view(crate::fov::View::ThirdVehicle, deg),
+                None => tracing::warn!(value, "live: fov_third_vehicle is invalid; ignored"),
+            },
+            "fov_first_on_foot" => match crate::fov::parse_degrees(value) {
+                Some(deg) => crate::fov::set_view(crate::fov::View::FirstOnFoot, deg),
+                None => tracing::warn!(value, "live: fov_first_on_foot is invalid; ignored"),
+            },
+            "fov_first_vehicle" => match crate::fov::parse_degrees(value) {
+                Some(deg) => crate::fov::set_view(crate::fov::View::FirstVehicle, deg),
+                None => tracing::warn!(value, "live: fov_first_vehicle is invalid; ignored"),
+            },
+            "vignette" => match crate::settings::parse_bool_setting(value) {
+                Some(on) => crate::screenfx::set_vignette(on.unwrap_or(true)),
+                None => tracing::warn!(value, "live: vignette is invalid; ignored"),
+            },
+            "film_grain" => match crate::settings::parse_bool_setting(value) {
+                Some(on) => crate::screenfx::set_film_grain(on.unwrap_or(true)),
+                None => tracing::warn!(value, "live: film_grain is invalid; ignored"),
+            },
+            "lens_flares" => match crate::settings::parse_bool_setting(value) {
+                Some(on) => crate::screenfx::set_lens_flares(on.unwrap_or(true)),
+                None => tracing::warn!(value, "live: lens_flares is invalid; ignored"),
+            },
+            "panel_scale" => match victory_gpu::overlay::parse_panel_scale(value) {
+                Some(pct) => victory_gpu::overlay::ask_panel_scale(pct),
+                None => tracing::warn!(value, "live: panel_scale is invalid; ignored"),
+            },
+            "smooth_steering_ms" => {
+                match crate::modules::gameinput::parse_smooth_steering_ms(value) {
+                    Some(ms) => crate::modules::gameinput::set_smooth_steering_ms(ms),
+                    None => tracing::warn!(value, "live: smooth_steering_ms is invalid; ignored"),
+                }
+            }
             other => {
                 if unknown.insert(other.to_owned()) {
                     tracing::warn!(key = other, "live: no such live setting; ignored");
@@ -175,12 +222,29 @@ mod tests {
              traffic_density = 50%\n\
              frame_rate = 60\n\
              motion_blur = 0\n\
-             motion_blur_scale = 0.5\n",
+             motion_blur_scale = 0.5\n\
+             fov_third_on_foot = 100\n\
+             fov_third_vehicle = 110\n\
+             fov_first_on_foot = 95\n\
+             fov_first_vehicle = 90\n\
+             vignette = 0\n\
+             film_grain = off\n\
+             lens_flares = false\n\
+             panel_scale = 125\n\
+             smooth_steering_ms = 140\n",
         );
         apply(&pairs, &mut unknown);
         assert!(unknown.is_empty(), "unexpected unknown keys: {unknown:?}");
         assert!((crate::population::crowd() - 0.75).abs() < 1e-6);
         assert!((crate::population::traffic() - 0.50).abs() < 1e-6);
+        assert_eq!(crate::fov::view(crate::fov::View::ThirdOnFoot), 100);
+        assert_eq!(crate::fov::view(crate::fov::View::ThirdVehicle), 110);
+        assert_eq!(crate::fov::view(crate::fov::View::FirstOnFoot), 95);
+        assert_eq!(crate::fov::view(crate::fov::View::FirstVehicle), 90);
+        assert!(!crate::screenfx::vignette());
+        assert!(!crate::screenfx::film_grain());
+        assert!(!crate::screenfx::lens_flares());
+        assert_eq!(crate::modules::gameinput::smooth_steering_ms(), 140);
         // Restore defaults so other tests observe clean state.
         crate::population::set_crowd(None);
         crate::population::set_traffic(None);
@@ -188,5 +252,18 @@ mod tests {
         crate::settings::set_frame_rate(None);
         crate::settings::set_motion_blur(None);
         crate::settings::set_motion_blur_scale(None);
+        for v in [
+            crate::fov::View::ThirdOnFoot,
+            crate::fov::View::ThirdVehicle,
+            crate::fov::View::FirstOnFoot,
+            crate::fov::View::FirstVehicle,
+        ] {
+            crate::fov::set_view(v, 0);
+        }
+        crate::screenfx::set_vignette(true);
+        crate::screenfx::set_film_grain(true);
+        crate::screenfx::set_lens_flares(true);
+        victory_gpu::overlay::ask_panel_scale(100);
+        crate::modules::gameinput::set_smooth_steering_ms(0);
     }
 }

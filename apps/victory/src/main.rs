@@ -15,7 +15,11 @@ mod nvprofile;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
+mod safe_mode;
 mod shader;
+mod startup_report;
+#[cfg(windows)]
+mod tdr_cmd;
 mod translate;
 #[cfg(windows)]
 mod warm;
@@ -160,9 +164,17 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
-        /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
-        console: Console,
+        /// The console model the title sees (device type, memory). Defaults to
+        /// Series X (or Series S in Safe Mode).
+        #[arg(long, value_enum)]
+        console: Option<Console>,
+        /// Crash recovery: no mods, no frame generation, windowed, a separate
+        /// pipeline cache, and Series S memory profile. Also `VICTORY_SAFE_MODE=1`.
+        #[arg(long)]
+        safe: bool,
+        /// `--safe` plus DLSS/FSR upscaling off. Also `VICTORY_SAFE_STRICT=1`.
+        #[arg(long)]
+        safe_strict: bool,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -189,6 +201,29 @@ enum Command {
     ZipLogs {
         /// Where to write the archive.
         out: Option<PathBuf>,
+        /// The active play log when the launcher writes it outside the package.
+        #[arg(long, value_name = "PATH")]
+        play_log: Option<PathBuf>,
+    },
+    /// Report startup timings from the latest runtime or launcher log without
+    /// starting the game.
+    StartupReport {
+        /// Use a specific log instead of looking beside victory.exe or in logs/.
+        #[arg(long, value_name = "FILE")]
+        log: Option<PathBuf>,
+    },
+    /// Show or set Windows' GPU timeout (`TdrDelay`, `TdrDdiDelay`) so slow
+    /// frames are not reset as a hung GPU. Setting needs Administrator and a
+    /// restart of Windows.
+    #[cfg(windows)]
+    Tdr {
+        /// Seconds the GPU may take before Windows resets it (5 to 60). Only
+        /// raises: a value already at or above it is kept.
+        #[arg(long, value_name = "SECONDS")]
+        delay: Option<u32>,
+        /// Delete both values, back to Windows' defaults.
+        #[arg(long, conflicts_with = "delay")]
+        reset: bool,
     },
     /// Probe NVIDIA Streamline (DLSS Super Resolution and Frame Generation).
     /// With --device, makes the host device and runs DLSS once on stand-in
@@ -211,6 +246,7 @@ enum Command {
     /// Lost crashes after the loading screen on NVIDIA. Without arguments,
     /// only shows the current value (no Administrator needed).
     #[cfg(windows)]
+    #[command(visible_alias = "nvprofile")]
     NvProfile {
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
@@ -235,7 +271,7 @@ enum Unimplemented {
     Zero,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Console {
     SeriesX,
     SeriesS,
@@ -321,9 +357,40 @@ fn main() -> Result<()> {
             strict,
             execute,
             console,
+            safe,
+            safe_strict,
             title_args,
         } => {
             victory_hle::runtime::set_title_args(title_args);
+            let cache_dir = victory_core::Config::load()?.cache_dir;
+            #[cfg(windows)]
+            let marker_target = run::title_executable(&exe).unwrap_or_else(|_| exe.clone());
+            #[cfg(not(windows))]
+            let marker_target = exe.clone();
+            let marker = execute
+                .then(|| safe_mode::CrashMarker::new(&cache_dir, &marker_target))
+                .flatten();
+            let previous_crash = marker
+                .as_ref()
+                .is_some_and(safe_mode::CrashMarker::take_previous);
+            let (env_safe, env_strict) = safe_mode::from_env();
+            let safe_requested = safe || safe_strict || env_safe || env_strict || previous_crash;
+            let strict_requested = safe_strict || env_strict;
+            let console = if safe_requested {
+                let mut plan = safe_mode::plan(
+                    safe_requested,
+                    strict_requested,
+                    &cache_dir,
+                    safe_mode::Given { console },
+                );
+                if previous_crash {
+                    plan = plan.from_previous_crash();
+                }
+                safe_mode::apply(&plan);
+                plan.console.unwrap_or(Console::SeriesX)
+            } else {
+                console.unwrap_or(Console::SeriesX)
+            };
             if execute {
                 #[cfg(windows)]
                 advisor::check(nvprofile::current_heap_mb());
@@ -331,14 +398,24 @@ fn main() -> Result<()> {
                 advisor::check(None);
                 load_mods();
             }
-            run::run(&exe, unimplemented, strict, execute, console)
+            if let Some(marker) = &marker {
+                marker.arm_for_run();
+            }
+            let result = run::run(&exe, unimplemented, strict, execute, console);
+            if let Some(marker) = &marker {
+                marker.clear();
+            }
+            result
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
         #[cfg(windows)]
         Command::Caches { delete } => caches::run(delete),
-        Command::ZipLogs { out } => ziplogs::run(out),
+        Command::ZipLogs { out, play_log } => ziplogs::run(out, play_log),
+        Command::StartupReport { log } => startup_report::run(log),
+        #[cfg(windows)]
+        Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
         #[cfg(windows)]
         Command::UpscalerCheck {
             output,
@@ -464,3 +541,118 @@ fn load_mods() {
 
 #[cfg(not(windows))]
 fn load_mods() {}
+
+#[cfg(test)]
+mod cli_tests {
+    use std::path::Path;
+
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn nvprofile_alias_matches_nv_profile_subcommand() {
+        for sub in ["nv-profile", "nvprofile"] {
+            let cli = Cli::try_parse_from(["victory", sub, "--check"]).expect(sub);
+            assert!(matches!(
+                cli.command,
+                Command::NvProfile {
+                    check: true,
+                    mb: None,
+                    remove: false,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tdr_subcommand_parses_status_delay_and_reset() {
+        assert!(matches!(
+            Cli::try_parse_from(["victory", "tdr"]).unwrap().command,
+            Command::Tdr {
+                delay: None,
+                reset: false
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["victory", "tdr", "--delay", "10"])
+                .unwrap()
+                .command,
+            Command::Tdr {
+                delay: Some(10),
+                reset: false
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["victory", "tdr", "--reset"])
+                .unwrap()
+                .command,
+            Command::Tdr {
+                delay: None,
+                reset: true
+            }
+        ));
+        assert!(Cli::try_parse_from(["victory", "tdr", "--delay", "10", "--reset"]).is_err());
+    }
+
+    #[test]
+    fn run_parses_safe_flags_and_optional_console() {
+        let cli = Cli::try_parse_from(["victory", "run", "game.exe", "--execute", "--safe"])
+            .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Run {
+                execute: true,
+                safe: true,
+                safe_strict: false,
+                console: None,
+                ..
+            }
+        ));
+        let strict_cli = Cli::try_parse_from([
+            "victory",
+            "run",
+            "game.exe",
+            "--execute",
+            "--safe-strict",
+            "--console",
+            "series-x",
+        ])
+        .unwrap();
+        assert!(matches!(
+            strict_cli.command,
+            Command::Run {
+                execute: true,
+                safe: false,
+                safe_strict: true,
+                console: Some(Console::SeriesX),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn startup_report_and_zip_logs_play_log_parse() {
+        let sr = Cli::try_parse_from(["victory", "startup-report", "--log", "my.log"]).unwrap();
+        assert!(matches!(
+            sr.command,
+            Command::StartupReport { log: Some(ref p) } if p == Path::new("my.log")
+        ));
+        let zl = Cli::try_parse_from([
+            "victory",
+            "zip-logs",
+            "out-dir",
+            "--play-log",
+            "logs/play.log",
+        ])
+        .unwrap();
+        assert!(matches!(
+            zl.command,
+            Command::ZipLogs {
+                out: Some(ref out),
+                play_log: Some(ref play),
+            } if out == Path::new("out-dir") && play == Path::new("logs/play.log")
+        ));
+    }
+}

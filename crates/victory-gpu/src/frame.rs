@@ -112,6 +112,49 @@ struct Clock {
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// When the last frame began, for even pacing ([`even_pacing`]).
+static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn parse_even_pacing(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+}
+
+/// `VICTORY_EVEN_PACING=1`: frames begin at least one interval apart, never
+/// sooner to catch up (see [`wait`]). Off unless set.
+fn even_pacing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_even_pacing(std::env::var("VICTORY_EVEN_PACING").ok().as_deref());
+        if on {
+            tracing::info!(
+                "frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)"
+            );
+        }
+        on
+    })
+}
+
+fn even_wait(begun: Option<Instant>, interval: Duration, now: Instant) -> Duration {
+    begun.map_or(Duration::ZERO, |b| (b + interval).saturating_duration_since(now))
+}
+
+fn next_even_anchor(begun: Option<Instant>, interval: Duration, now: Instant) -> Instant {
+    let target = begun.map_or(now, |b| b + interval);
+    if now.saturating_duration_since(target) < Duration::from_millis(2) {
+        target
+    } else {
+        now
+    }
+}
+
+fn clock_interval() -> Duration {
+    clock().as_ref().map_or(SIXTIETH, |c| c.interval)
+}
 /// Live `frame_rate` override (`apply_live_fps`, issue #219): `(interval_us,
 /// until_frame)`. When the title commits a live `frame_rate` change, its
 /// `frame_settings_apply_display_q` reads the previous value and calls
@@ -151,6 +194,7 @@ fn set_clock_interval(interval: Duration) {
         interval,
         first,
     });
+    *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn effective_interval_us(asked_us: u32) -> Duration {
@@ -279,19 +323,30 @@ pub(crate) extern "system" fn wait(
     let origin = kind == ORIGIN;
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    // A blocking wait for an event that has happened since the last wait
-    // for it ended (a frame took longer than a tick) ends at once, on the
-    // tick that passed: sleeping on to the next one cost 17 ms of every
-    // 730 ms frame (run 58: "2.0 frame waits sleeping 16.8 ms"). Polls (a
-    // time-out shorter than a tick) answer as before.
-    // `VICTORY_LATE_WAITS=1` sleeps to the next tick, as before.
-    static SLEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*SLEEP.get_or_init(|| std::env::var_os("VICTORY_LATE_WAITS").is_some_and(|v| v == "1"))
-        && limit >= wait
-        && tick > last(kind).load(Ordering::Relaxed) + 1
-    {
-        tick -= 1;
-        wait = Duration::ZERO;
+    let interval = clock_interval();
+    let even = origin && even_pacing() && !interval.is_zero() && limit >= interval;
+    if even {
+        // Even pacing (`VICTORY_EVEN_PACING=1`): a frame begins one interval after the last one
+        // began, or at once if it is late, but never sooner to catch up (avoiding short/long
+        // present alternation that frame generation shows as judder).
+        let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        wait = even_wait(begun, interval, now);
+    } else {
+        // A blocking wait for an event that has happened since the last wait
+        // for it ended (a frame took longer than a tick) ends at once, on the
+        // tick that passed: sleeping on to the next one cost 17 ms of every
+        // 730 ms frame (run 58: "2.0 frame waits sleeping 16.8 ms"). Polls (a
+        // time-out shorter than a tick) answer as before.
+        // `VICTORY_LATE_WAITS=1` sleeps to the next tick, as before.
+        static SLEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*SLEEP.get_or_init(|| std::env::var_os("VICTORY_LATE_WAITS").is_some_and(|v| v == "1"))
+            && limit >= wait
+            && tick > last(kind).load(Ordering::Relaxed) + 1
+        {
+            tick -= 1;
+            wait = Duration::ZERO;
+        }
     }
     let _called = crate::timeline::span("the title's frame wait");
     let wait_t0 = Instant::now();
@@ -301,6 +356,13 @@ pub(crate) extern "system" fn wait(
     } else {
         sleep_then_spin(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
+        if even {
+            // Keep the begin on the even schedule when on time (absorbing < 2 ms wake jitter),
+            // or re-anchor to now when late.
+            let now = Instant::now();
+            let mut begun = LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
+            *begun = Some(next_even_anchor(*begun, interval, now));
+        }
         S_OK
     };
     #[cfg(windows)]
@@ -550,5 +612,42 @@ mod tests {
 
         apply_live_fps(None);
         FRAME.store(saved_frame, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn even_pacing_parses_env_tracks_anchors_and_resets_on_interval_change() {
+        assert!(!parse_even_pacing(None));
+        assert!(!parse_even_pacing(Some("0")));
+        assert!(!parse_even_pacing(Some("off")));
+        assert!(parse_even_pacing(Some("1")));
+        assert!(parse_even_pacing(Some(" ON ")));
+        assert!(parse_even_pacing(Some("true")));
+
+        let interval = Duration::from_millis(33);
+        let t0 = Instant::now();
+        assert_eq!(even_wait(None, interval, t0), Duration::ZERO);
+        // 10 ms after t0: must wait the remaining 23 ms rather than catching up early.
+        assert_eq!(
+            even_wait(Some(t0), interval, t0 + Duration::from_millis(10)),
+            Duration::from_millis(23)
+        );
+        // Late (45 ms after t0): starts at once.
+        assert_eq!(
+            even_wait(Some(t0), interval, t0 + Duration::from_millis(45)),
+            Duration::ZERO
+        );
+        // Slight wake overshoot (< 2 ms) keeps schedule anchored on target.
+        let target = t0 + interval;
+        assert_eq!(
+            next_even_anchor(Some(t0), interval, target + Duration::from_micros(500)),
+            target
+        );
+        // Late wakeup (>= 2 ms past target) re-anchors to now.
+        let late = target + Duration::from_millis(5);
+        assert_eq!(next_even_anchor(Some(t0), interval, late), late);
+
+        *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()) = Some(t0);
+        set_clock_interval(SIXTIETH);
+        assert!(LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner()).is_none());
     }
 }

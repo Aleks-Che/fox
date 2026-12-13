@@ -348,7 +348,7 @@ pub(super) mod devices {
     };
     use windows_sys::Win32::System::Threading::CreateEventW;
 
-    use super::super::{playstation, touchpad};
+    use super::super::{Motors, playstation, touchpad};
     use super::{
         Kind, PadState, bluetooth_path, claim_slot, dongle_empty, kind, mac_from_pairing, parse,
         serial_mac,
@@ -368,7 +368,7 @@ pub(super) mod devices {
     struct PadShared {
         state: Option<(PadState, Instant)>,
         touch_pulse: Option<(u32, Instant)>,
-        rumble: (u16, u16),
+        rumble: Motors,
         slot: Option<usize>,
     }
 
@@ -458,7 +458,7 @@ pub(super) mod devices {
                     .shared
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .rumble = (0, 0);
+                    .rumble = Motors::default();
                 if !entry.releasing {
                     // SAFETY: `entry.handle` remains open until its reader removes it under this lock.
                     unsafe { CancelIoEx(entry.handle as HANDLE, std::ptr::null()) };
@@ -563,20 +563,74 @@ pub(super) mod devices {
             for shared in shareds {
                 let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
                 s.slot = None;
-                s.rumble = (0, 0);
+                s.rumble = Motors::default();
             }
         }
 
         /// Motor speeds (`low` = heavy left, `high` = light right, 0..=65535) to
         /// the pad in `slot`; the pad's reader thread writes the report asynchronously.
-        pub(in crate::modules::gameinput) fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            rumble_slot(slot, low, high);
+        pub(in crate::modules::gameinput) fn rumble(&mut self, slot: usize, motors: Motors) {
+            rumble_slot(slot, motors);
+        }
+    }
+
+    /// Reads every currently active, non-stale Sony HID pad into `out` as
+    /// `(pad_id, state)` without blocking on device enumeration or HID I/O.
+    /// Assigns sequential slot indices (`0..`) so DualSense 5-LED player
+    /// indicators track each connected controller accurately.
+    pub(in crate::modules::gameinput) fn pads_into(out: &mut Vec<(u64, PadState)>) {
+        ensure_scan_thread();
+        out.clear();
+        let snapshot: Vec<(u64, Arc<Mutex<PadShared>>)> = {
+            let handles = active_handles();
+            handles
+                .iter()
+                .filter(|h| h.alive.load(Ordering::Relaxed))
+                .map(|h| (h.id, Arc::clone(&h.shared)))
+                .collect()
+        };
+        let now = Instant::now();
+        for (idx, (id, shared)) in snapshot.into_iter().enumerate() {
+            let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if s.slot.is_none() {
+                s.slot = Some(idx);
+            }
+            let Some((mut state, at)) = s.state else {
+                continue;
+            };
+            if at.elapsed().as_millis() > STALE_MS {
+                continue;
+            }
+            if let Some((buttons, expires)) = s.touch_pulse
+                && now < expires
+            {
+                state.buttons |= buttons;
+            }
+            out.push((id, state));
+        }
+    }
+
+    /// Sets generation-tagged motor speeds on the active Sony HID pad identified
+    /// by `id` (used by single-controller `MotorTarget::PlayStation` routing).
+    pub(in crate::modules::gameinput) fn rumble_id(id: u64, motors: Motors) {
+        let shared = {
+            let handles = active_handles();
+            handles
+                .iter()
+                .find(|h| h.id == id && h.alive.load(Ordering::Relaxed))
+                .map(|h| Arc::clone(&h.shared))
+        };
+        if let Some(shared) = shared {
+            shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .rumble = motors;
         }
     }
 
     /// Sets motor speeds on the active Sony HID pad currently mapped to `slot`
     /// without needing to lock the GameInput `Source`.
-    pub(in crate::modules::gameinput) fn rumble_slot(slot: usize, low: u16, high: u16) {
+    pub(in crate::modules::gameinput) fn rumble_slot(slot: usize, motors: Motors) {
         let shared = {
             let handles = active_handles();
             handles
@@ -588,7 +642,7 @@ pub(super) mod devices {
             shared
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .rumble = (low, high);
+                .rumble = motors;
         }
     }
 
@@ -1007,7 +1061,7 @@ pub(super) mod devices {
             }
             let (wanted_rumble, slot) = {
                 let s = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                (s.rumble, s.slot)
+                (s.rumble.speeds(), s.slot)
             };
             let wanted_triggers = playstation::triggers();
             let wanted_lightbar = playstation::lightbar();

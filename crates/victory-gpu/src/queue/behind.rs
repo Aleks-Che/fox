@@ -79,6 +79,12 @@ pub(super) trait Work: Send {
     }
     /// Waits until a folded one is free to go.
     fn settle(_: &Self::Ask) {}
+    /// Promotes and optionally steals one queued piece of a folded wait inline
+    /// before the lane thread sleeps. Returns `true` if work was completed inline
+    /// so the lane should re-check immediately.
+    fn help_wait(_: &Self::Ask) -> bool {
+        false
+    }
     /// Takes `next`, what its queue was given behind it, along to be done with
     /// it; or gives it back. Whether it is a submission that was taken.
     fn take_along(&mut self, next: Self) -> Result<bool, Self>
@@ -281,10 +287,30 @@ impl<W: Work> Lane<W> {
                     } else {
                         let kind = state.items.front().map_or(0, |e| e.what.wait_kind());
                         let has_folded = kind == 2 && state.items.iter().any(|e| e.what.folded());
+                        if kind == 3 || has_folded {
+                            let help_ask = state
+                                .items
+                                .iter()
+                                .find(|e| e.what.folded())
+                                .and_then(|e| e.what.ask());
+                            if let Some(ask) = help_ask {
+                                drop(state);
+                                if W::help_wait(&ask) {
+                                    state = self.lock();
+                                    break;
+                                }
+                                state = self.lock();
+                                if state.asked != state.served || state.items.is_empty() {
+                                    continue;
+                                }
+                            }
+                        }
+                        let _sub = (kind == 3 || has_folded).then(crate::list::thin::Submission::begin);
                         // It stands at something the CPU may write without
                         // a call of ours.
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
+                        drop(_sub);
                         let timed_out = out.timed_out();
                         let us = slept.elapsed().as_micros() as u64;
                         let bucket = match kind {
@@ -538,7 +564,14 @@ impl Work for Job {
 
     fn settle(ask: &Ask) {
         if let Ask::Lists(recordings) = ask {
-            recordings.iter().for_each(|r| r.wait());
+            crate::list::thin::drain_batch(recordings);
+        }
+    }
+
+    fn help_wait(ask: &Ask) -> bool {
+        match ask {
+            Ask::Lists(recordings) => crate::list::thin::help_batch(recordings),
+            _ => false,
         }
     }
 

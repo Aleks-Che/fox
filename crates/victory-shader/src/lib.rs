@@ -16,6 +16,7 @@ pub mod io;
 pub mod ir;
 pub mod native;
 pub mod resource;
+pub(crate) mod scope;
 pub mod spill;
 pub mod structure;
 
@@ -48,6 +49,8 @@ pub(crate) const SCOPED_RAYQUERY: &str = include_str!("emit/rayquery.rs");
 pub(crate) const SCOPED_SITES_PLAN: &str = include_str!("emit/sites/plan.rs");
 pub(crate) const SCOPED_MESHEXACT: &str = include_str!("emit/meshexact.rs");
 pub(crate) const SCOPED_MESHCOUNTS: &str = include_str!("emit/meshcounts.rs");
+pub(crate) const SCOPED_PERM: &str = include_str!("emit/lower/perm.rs");
+pub(crate) const SCOPED_REFLECTION_FULLRES: &str = include_str!("emit/reflection_fullres.rs");
 /// Scoped source of `emit/postfx.rs`, hashed per-program inside [`emit::postfx_key`]
 /// only when at least one post-processing strip is active (0% invalidation when all
 /// effects remain ON).
@@ -72,6 +75,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/census.rs"),
         include_str!("emit/bitcode/opt.rs"),
+        include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/cost.rs"),
@@ -98,6 +102,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("lib.rs"),
         include_str!("native.rs"),
         include_str!("resource.rs"),
+        include_str!("scope.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
     ]
@@ -120,6 +125,8 @@ pub fn scoped_sources() -> &'static [&'static str] {
         SCOPED_SITES_PLAN,
         SCOPED_MESHEXACT,
         SCOPED_MESHCOUNTS,
+        SCOPED_PERM,
+        SCOPED_REFLECTION_FULLRES,
         SCOPED_POSTFX,
     ]
 }
