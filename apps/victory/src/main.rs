@@ -19,6 +19,8 @@ mod shader;
 mod translate;
 #[cfg(windows)]
 mod warm;
+#[cfg(windows)]
+mod weather;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -214,8 +216,13 @@ enum Command {
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
         /// Remove the "VIctory (shader heap)" profile (requires Administrator).
-        #[arg(long, conflicts_with_all = ["mb", "exes"])]
+        #[arg(long, conflicts_with_all = ["mb", "exes", "check"])]
         remove: bool,
+        /// Check whether the NVIDIA shader heap is already >= 1024 MiB without
+        /// Administrator rights (exit codes: 0 ok, 2 needs setup, 3 non-NVIDIA,
+        /// 1 error).
+        #[arg(long, conflicts_with_all = ["mb", "remove"])]
+        check: bool,
         /// Extra executable names to include alongside `victory.exe`.
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
@@ -348,9 +355,16 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
+        Command::NvProfile {
+            mb,
+            remove,
+            check,
+            exes,
+        } => {
             let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
-            if remove {
+            if check {
+                std::process::exit(nvprofile::check(&names));
+            } else if remove {
                 nvprofile::remove()
             } else if let Some(mb) = mb {
                 nvprofile::install(mb, &names)

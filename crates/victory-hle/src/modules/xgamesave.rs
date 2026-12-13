@@ -202,36 +202,53 @@ fn load(dir: &Path) -> std::io::Result<Option<(String, String, Vec<String>)>> {
     Ok(Some((name, display, blobs)))
 }
 
-/// The container's newest readable committed version, if any. Removes what
-/// a crash left: unfinished versions, and versions older than that one.
-/// An unreadable newer folder (a stray, or a broken manifest) is neither
-/// taken nor removed, and never costs the version below it.
+/// The container's newest complete committed version, if any. Removes what
+/// a crash left: canonical unfinished `v<N>.new` versions, and versions older
+/// than the newest complete one. An unreadable, incomplete, or mismatched
+/// newer folder is neither taken nor removed, and never costs the version
+/// below it (upstream VODKA d522834 / 4a13f4b, GPL-3.0-or-later).
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
-    for entry in std::fs::read_dir(dir)?.flatten() {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
         let file = entry.file_name();
         let file = file.to_string_lossy();
-        if file.ends_with(".new") {
-            std::fs::remove_dir_all(entry.path())?;
-        } else if let Some(n) = version_number(&file) {
+        if let Some(n) = version_number(&file) {
             highest = highest.max(n);
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if entry.file_type()?.is_dir() {
                 committed.push(n);
             }
+        } else if file.strip_suffix(".new").and_then(version_number).is_some() {
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
     committed.sort_unstable_by(|a, b| b.cmp(a));
-    if committed.is_empty() {
-        return Ok(None);
-    }
     for (at, &number) in committed.iter().enumerate() {
         let version = dir.join(format!("v{number}"));
         let Some((name, display, blobs)) = load(&version)? else {
             continue;
         };
+        let expected = container_dir(Path::new(""), &name);
+        if !dir
+            .file_name()
+            .zip(expected.file_name())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            continue;
+        }
+        let complete = (0..blobs.len()).try_fold(true, |ok, b| -> std::io::Result<bool> {
+            match std::fs::metadata(version.join(b.to_string())) {
+                Ok(m) => Ok(ok && m.is_file()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
+        })?;
+        if !complete {
+            continue;
+        }
         for old in &committed[at + 1..] {
-            std::fs::remove_dir_all(dir.join(format!("v{old}")))?;
+            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
         }
         return Ok(Some(Version {
             dir: version,
@@ -241,11 +258,15 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
             blobs,
         }));
     }
-    // Versions exist but none reads: keep them all, and refuse.
-    Err(std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        "no save version has a readable manifest",
-    ))
+    if highest == 0 {
+        Ok(None)
+    } else {
+        // Versions exist but none is complete and matching: keep them all, and refuse.
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "no complete committed save version",
+        ))
+    }
 }
 
 /// The version of container `name` in `dir`; none for a missing container
@@ -508,7 +529,12 @@ impl Update {
         }
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
-        let number = current.as_ref().map_or(1, |v| v.highest + 1);
+        let Some(number) = current
+            .as_ref()
+            .map_or(Some(1), |v| v.highest.checked_add(1))
+        else {
+            return NO_ACCESS;
+        };
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
@@ -1488,5 +1514,52 @@ mod tests {
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), NO_ACCESS);
         assert!(slot.join("v1").join("0").is_file());
         assert!(!slot.join("v2").exists());
+    }
+
+    /// Newer versions that are torn, missing blob files, or carry another
+    /// container's manifest name never displace or prune the last complete
+    /// save, and non-canonical folders (`v09`) / non-canonical `.new` names
+    /// are left untouched.
+    #[test]
+    fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = container_dir(tmp.path(), "test");
+        commit(&dir, 1, "test", "", &[("checkpoint", Source::Data(b"last good"))]).unwrap();
+        std::fs::create_dir(dir.join("v2")).unwrap();
+        std::fs::write(dir.join("v2").join(MANIFEST), b"torn").unwrap();
+        std::fs::create_dir(dir.join("v3")).unwrap();
+        std::fs::write(dir.join("v3").join(MANIFEST), manifest("test", "", &["missing"])).unwrap();
+        commit(
+            &dir,
+            4,
+            "another slot",
+            "",
+            &[("checkpoint", Source::Data(b"wrong slot"))],
+        )
+        .unwrap();
+        std::fs::create_dir(dir.join("v09")).unwrap();
+        std::fs::create_dir(dir.join("notes.new")).unwrap();
+        std::fs::create_dir(dir.join("v99.new")).unwrap();
+
+        let c = Container {
+            dir: dir.clone(),
+            name: "test".into(),
+        };
+        assert_eq!(read(&c, None).unwrap()[0].1, b"last good");
+        assert!(dir.join("v1").is_dir());
+        assert!(dir.join("notes.new").is_dir());
+        assert!(!dir.join("v99.new").exists());
+
+        let update = Update {
+            dir: dir.clone(),
+            name: "test".into(),
+            display: None,
+            changes: vec![("checkpoint".into(), Some(b"next".to_vec()))],
+        };
+        assert_eq!(update.submit(), S_OK);
+        assert!(dir.join("v5").join(MANIFEST).is_file());
+        assert_eq!(read(&c, None).unwrap()[0].1, b"next");
+        assert!(dir.join("v09").is_dir());
+        assert!(dir.join("notes.new").is_dir());
     }
 }

@@ -726,6 +726,7 @@ dependencies = [
  "memchr",
  "mimalloc",
  "tempfile",
+ "tracing",
  "victory-core",
  "victory-formats",
  "victory-game",
@@ -734,6 +735,7 @@ dependencies = [
  "victory-loader",
  "victory-pe",
  "victory-shader",
+ "victory-ultrawide",
  "walkdir",
  "windows-sys",
 ]
@@ -868,6 +870,14 @@ dependencies = [
  "tracy-client",
  "tracy-client-sys",
  "windows-sys",
+]
+
+[[package]]
+name = "victory-ultrawide"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "zlib-rs",
 ]
 
 [[package]]

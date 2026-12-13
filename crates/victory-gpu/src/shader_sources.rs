@@ -1315,8 +1315,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 /// Mirrors `rt.rs::DECODE` byte-for-byte.
 pub(crate) const RT_DECODE: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), UAV(u0)"
-cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint unused; };
+#define RS "RootConstants(num32BitConstants=5, b0), SRV(t0), UAV(u0)"
+cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint vertex_count; uint ib_bytes; };
 ByteAddressBuffer ib : register(t0);
 RWByteAddressBuffer outb : register(u0);
 uint u16at(uint o) {
@@ -1324,17 +1324,26 @@ uint u16at(uint o) {
     uint w = ib.Load(a & ~3u);
     return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
 }
-uint3 corners(uint t, uint first, uint words) {
+uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {
     if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
     uint tri = ib.Load(bias + first + 4u * t);
-    uint2 rec = ib.Load2(bias + 12u + 16u * (tri >> 21));
+    uint id = tri >> 21;
+    if (id >= blocks) return uint3(0u, 0u, 0u);
+    uint2 rec = ib.Load2(bias + 12u + 16u * id);
     uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
-    uint at = first + 4u * words;
     uint c0 = tri & 0x7Fu;
     uint c1 = (tri >> 7) & 0x7Fu;
     uint c2 = (tri >> 14) & 0x7Fu;
     if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
-    return uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    uint max_c = max(c0, max(c1, c2));
+    uint max_off = 2u * (base + max_c);
+    uint stream_bytes = ib_bytes - at;
+    if (stream_bytes < 4u || (max_off & ~3u) > stream_bytes - 4u) return uint3(0u, 0u, 0u);
+    uint3 v = uint3(u16at(at + 2u * (base + c0)), u16at(at + 2u * (base + c1)), u16at(at + 2u * (base + c2)));
+    if (v.x >= vertex_count || v.y >= vertex_count || v.z >= vertex_count) {
+        return uint3(0u, 0u, 0u);
+    }
+    return v;
 }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
@@ -1344,8 +1353,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint blocks = ib.Load(bias) & 0x1FFFFu;
     uint words = ib.Load(bias + 4u);
     uint first = 12u + 16u * blocks;
-    uint3 a = corners(2u * p, first, words);
-    uint3 b = corners(2u * p + 1u, first, words);
+    if (vertex_count == 0u || first > ib_bytes || words > ((ib_bytes - first) >> 2)) {
+        outb.Store3(12u * p, uint3(0u, 0u, 0u));
+        return;
+    }
+    uint at = first + 4u * words;
+    uint3 a = corners(2u * p, first, words, blocks, at);
+    uint3 b = corners(2u * p + 1u, first, words, blocks, at);
     outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
 }
 "#;
@@ -1368,7 +1382,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
     float3 p = q * scale + offset;
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
-    outb.Store3(12u * v, asuint(o));
+    uint3 u = asuint(o);
+    uint3 m = u & 0x7FFFFFFFu;
+    // Map NaN, +/-Inf, or |coord| > 1e10 (0x501502F9) to quiet NaN (DXR inactive triangle).
+    if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
+        u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+    }
+    outb.Store3(12u * v, u);
 }
 "#;
 
@@ -1402,12 +1422,14 @@ void main(uint3 id : SV_DispatchThreadID) {
             if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
         }
         bool found = false;
+        uint2 found_gpu = uint2(0u, 0u);
         if (lo < entries) {
-            uint2 k = table.Load2(16u * lo);
-            found = k.x == blas.x && k.y == blas.y;
+            uint4 entry = table.Load4(16u * lo);
+            found = entry.x == blas.x && entry.y == blas.y;
+            found_gpu = entry.zw;
         }
         if (found) {
-            d3.zw = table.Load2(16u * lo + 8u);
+            d3.zw = found_gpu;
         } else {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
@@ -1421,6 +1443,296 @@ void main(uint3 id : SV_DispatchThreadID) {
     outb.Store4(64u * i + 48u, d3);
 }
 "#;
+
+/// Mirrors `sharpen.rs::SHADER_BODY` byte-for-byte.
+pub(crate) const SHARPEN_BODY: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0), UAV(u0))"
+cbuffer Params : register(b0) {
+    uint g_width;
+    uint g_height;
+    float g_strength;
+    uint g_pad;
+};
+
+Texture2D<float4> g_src : register(t0);
+RWTexture2D<float4> g_dst : register(u0);
+
+float3 sanitize(float3 c) {
+    return float3(
+        (c.r > 0.0) ? min(c.r, 65000.0) : 0.0,
+        (c.g > 0.0) ? min(c.g, 65000.0) : 0.0,
+        (c.b > 0.0) ? min(c.b, 65000.0) : 0.0
+    );
+}
+
+float4 load_clamped(int2 p) {
+    int2 q = clamp(p, int2(0, 0), int2((int)g_width - 1, (int)g_height - 1));
+    return g_src.Load(int3(q, 0));
+}
+
+float3 to_work(float3 c) {
+    c = sanitize(c);
+#if SHARPEN_HDR
+    // Hue-preserving perceptual Reinhard: maps linear [0, +inf) -> [0, 1)
+    // with ~gamma-2 perceptual spacing in shadows/midtones and smooth roll-off
+    // on bright specular highlights.
+    float m = max(c.r, max(c.g, c.b));
+    float tm = sqrt(m / (1.0 + m));
+    return (m > 1e-6) ? c * (tm / m) : float3(0.0, 0.0, 0.0);
+#else
+    return saturate(c);
+#endif
+}
+
+float3 from_work(float3 t, float max_linear) {
+#if SHARPEN_HDR
+    t = max(t, 0.0);
+    float tm = max(t.r, max(t.g, t.b));
+    if (tm <= 1e-6) {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float u = min(tm, 0.9999);
+    float u2 = u * u;
+    float m = u2 / max(1.0 - u2, 1e-4);
+    // Bound linear peak relative to local neighborhood so highlights never
+    // spike near the Reinhard asymptote into bloom blowups or fireflies.
+    m = min(m, max_linear * 1.25 + 0.25);
+    return t * (m / tm);
+#else
+    return saturate(t);
+#endif
+}
+
+float fast_luma(float3 c) {
+    return 0.25 * c.r + 0.5 * c.g + 0.25 * c.b;
+}
+
+float max3(float3 v) {
+    return max(v.r, max(v.g, v.b));
+}
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= g_width || tid.y >= g_height) {
+        return;
+    }
+    int2 pos = int2(tid.xy);
+    float4 center = load_clamped(pos);
+    float3 b_lin = sanitize(load_clamped(pos + int2( 0, -1)).rgb);
+    float3 d_lin = sanitize(load_clamped(pos + int2(-1,  0)).rgb);
+    float3 e_lin = sanitize(center.rgb);
+    float3 f_lin = sanitize(load_clamped(pos + int2( 1,  0)).rgb);
+    float3 h_lin = sanitize(load_clamped(pos + int2( 0,  1)).rgb);
+
+    float3 b = to_work(b_lin);
+    float3 d = to_work(d_lin);
+    float3 e = to_work(e_lin);
+    float3 f = to_work(f_lin);
+    float3 h = to_work(h_lin);
+
+    float max_lin = max(max(max(max3(b_lin), max3(d_lin)), max(max3(f_lin), max3(h_lin))), max3(e_lin));
+    float s = saturate(g_strength);
+
+#if SHARPEN_CAS
+    // AMD FidelityFX CAS (Contrast Adaptive Sharpening) with 3x3 soft min/max.
+    float3 a_lin = sanitize(load_clamped(pos + int2(-1, -1)).rgb);
+    float3 c_lin = sanitize(load_clamped(pos + int2( 1, -1)).rgb);
+    float3 g_lin = sanitize(load_clamped(pos + int2(-1,  1)).rgb);
+    float3 i_lin = sanitize(load_clamped(pos + int2( 1,  1)).rgb);
+    float3 a = to_work(a_lin);
+    float3 c = to_work(c_lin);
+    float3 g = to_work(g_lin);
+    float3 i = to_work(i_lin);
+    max_lin = max(max_lin, max(max(max3(a_lin), max3(c_lin)), max(max3(g_lin), max3(i_lin))));
+
+    float3 mnRGB = min(min(min(d, e), min(f, b)), h);
+    float3 mnRGB2 = min(mnRGB, min(min(a, c), min(g, i)));
+    mnRGB += mnRGB2;
+
+    float3 mxRGB = max(max(max(d, e), max(f, b)), h);
+    float3 mxRGB2 = max(mxRGB, max(max(a, c), max(g, i)));
+    mxRGB += mxRGB2;
+
+    float3 rcpMRGB = rcp(max(mxRGB, 1e-5));
+    float3 ampRGB = sqrt(saturate(min(mnRGB, 2.0 - mxRGB) * rcpMRGB));
+
+    // Scale linearly from 0.0 (off) to 1.0 (full official CAS peak -1/5) so
+    // low values (0.1..0.3) are genuinely subtle instead of jumping straight
+    // to -1/8.
+    float3 wRGB = ampRGB * (-0.2 * s);
+    float3 rcpWeightRGB = rcp(1.0 + 4.0 * wRGB);
+    float3 outRGB = (b * wRGB + d * wRGB + f * wRGB + h * wRGB + e) * rcpWeightRGB;
+#else
+    // AMD FidelityFX RCAS (Robust Contrast Adaptive Sharpening) with single-
+    // pixel denoise damping and analytical anti-ringing lobe bounds.
+    float bL = fast_luma(b);
+    float dL = fast_luma(d);
+    float eL = fast_luma(e);
+    float fL = fast_luma(f);
+    float hL = fast_luma(h);
+
+    float nz = 0.25 * (bL + dL + fL + hL) - eL;
+    float maxL = max(max(max(bL, dL), max(fL, hL)), eL);
+    float minL = min(min(min(bL, dL), min(fL, hL)), eL);
+    nz = saturate(abs(nz) * rcp(max(maxL - minL, 1e-5)));
+    nz = -0.5 * nz + 1.0;
+
+    float3 mn4 = min(min(b, d), min(f, h));
+    float3 mx4 = max(max(b, d), max(f, h));
+
+    float3 hitMin = min(mn4, e) * rcp(max(4.0 * mx4, 1e-5));
+    float3 hitMax = (1.0 - max(mx4, e)) * rcp(min(4.0 * mn4 - 4.0, -1e-5));
+    float3 lobeRGB = max(-hitMin, hitMax);
+
+    // RCAS limit: 0.25 - 1/16 = 0.1875.
+    float lobe = max(-0.1875, min(max3(lobeRGB), 0.0)) * s * nz;
+    float3 outRGB = (lobe * (b + d + f + h) + e) * rcp(4.0 * lobe + 1.0);
+#endif
+
+    g_dst[pos] = float4(from_work(outRGB, max_lin), center.a);
+}
+"#;
+
+/// [`SHARPEN_BODY`] with `SHARPEN_HDR` and `SHARPEN_CAS` defines (`sharpen.rs`).
+#[allow(dead_code)]
+pub(crate) fn sharpen_source(cas: bool, hdr: bool) -> String {
+    format!(
+        "#define SHARPEN_HDR {}\n#define SHARPEN_CAS {}\n{SHARPEN_BODY}",
+        u8::from(hdr),
+        u8::from(cas),
+    )
+}
+
+/// Mirrors `rr/convert.rs::SOURCE` byte-for-byte.
+/// Ported from VODKA (`crates/larp-gpu/src/rr/convert.rs`, GPL-3.0-or-later).
+pub(crate) const RR_CONVERT: &str = r#"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
+cbuffer Constants : register(b0) {
+    uint width;
+    uint height;
+    float nov;
+    uint camera;
+    float3 right;
+    float scale_x;
+    float3 up;
+    float scale_y;
+    float3 back;
+    uint flags;
+};
+Texture2D<float4> albedo_in : register(t0);
+Texture2D<float4> normals_in : register(t1);
+Texture2D<float4> rough_in : register(t2);
+Texture2D<float4> specular_in : register(t3);
+Texture2D<float> hit_in : register(t4);
+Texture2D<float4> color_in : register(t5);
+RWTexture2D<float4> albedo_out : register(u0);
+RWTexture2D<float4> specular_out : register(u1);
+RWTexture2D<float4> normals_out : register(u2);
+RWTexture2D<float> hit_out : register(u3);
+RWTexture2D<unorm float> reactive_out : register(u4);
+
+float3 oct24(float3 gba) {
+    uint3 b = (uint3)round(saturate(gba) * 255.0);
+    uint p = b.x | (b.y << 8) | (b.z << 16);
+    float2 e = float2((float)(p & 0xfff), (float)((p >> 12) & 0xfff)) / 2047.5 - 1.0;
+    float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
+    float t = saturate(-n.z);
+    n.x -= n.x >= 0.0 ? t : -t;
+    n.y -= n.y >= 0.0 ? t : -t;
+    return n;
+}
+
+float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
+    NoV = saturate(abs(NoV));
+    float4 X;
+    X.x = 1.f;
+    X.y = NoV;
+    X.z = NoV * NoV;
+    X.w = NoV * X.z;
+    float4 Y;
+    Y.x = 1.f;
+    Y.y = alpha;
+    Y.z = alpha * alpha;
+    Y.w = alpha * Y.z;
+    float2x2 M1 = float2x2(0.99044f, -1.28514f, 1.29678f, -0.755907f);
+    float3x3 M2 = float3x3(1.f, 2.92338f, 59.4188f, 20.3225f, -27.0302f, 222.592f, 121.563f, 626.13f, 316.627f);
+    float2x2 M3 = float2x2(0.0365463f, 3.32707f, 9.0632f, -9.04756f);
+    float3x3 M4 = float3x3(1.f, 3.59685f, -1.36772f, 9.04401f, -16.3174f, 9.22949f, 5.56589f, 19.7886f, -20.2123f);
+    float bias = dot(mul(M1, X.xy), Y.xy) * rcp(dot(mul(M2, X.xyw), Y.xyw));
+    float scale = dot(mul(M3, X.xy), Y.xy) * rcp(dot(mul(M4, X.xzw), Y.xyw));
+    bias *= saturate(SpecularColor.g * 50);
+    return mad(SpecularColor, max(0, scale), max(0, bias));
+}
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height) {
+        return;
+    }
+    if ((flags & 1u) != 0u) {
+        uint2 hit_size;
+        hit_in.GetDimensions(hit_size.x, hit_size.y);
+        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+    }
+    if ((flags & 2u) != 0u) {
+        float3 c = color_in[id.xy].rgb;
+        float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
+        float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
+        reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
+    }
+    float4 normal_texel = normals_in[id.xy];
+    float3 albedo = albedo_in[id.xy].rgb;
+    float3 specular = specular_in[id.xy].rgb;
+    if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
+        albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
+        specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+#if OCT24
+    float3 n = oct24(normal_texel.gba);
+#else
+    float3 n = normal_texel.rgb;
+#endif
+    float length_squared = dot(n, n);
+    n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
+    float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
+#if GLOSS
+    roughness = 1.0 - roughness;
+#endif
+#if SPECULAR == 2
+    float3 x2 = specular * specular;
+    specular = x2 * (2.0 - x2);
+#endif
+    float n_dot_v = nov;
+    if (camera != 0) {
+        float2 ndc = float2(((float)id.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)id.y + 0.5) / height * 2.0);
+        float3 ray = normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
+        n_dot_v = dot(n, -ray);
+    }
+#if SPECULAR != 0
+    specular = EnvBRDFApprox2(specular, roughness * roughness, n_dot_v);
+#endif
+    albedo_out[id.xy] = float4(albedo, 1.0);
+    specular_out[id.xy] = float4(specular, 1.0);
+    normals_out[id.xy] = float4(n, roughness);
+}
+"#;
+
+/// [`RR_CONVERT`] with its `#define` prefix (`rr/convert.rs`).
+#[allow(dead_code)]
+pub(crate) fn rr_convert_source(oct24: bool, rough_channel: u32, gloss: bool, specular: u32) -> String {
+    format!(
+        "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n{RR_CONVERT}",
+        u32::from(oct24),
+        rough_channel,
+        u32::from(gloss),
+        specular,
+        0.5_f32,
+    )
+}
 
 /// The ambient passes: the `#define` that selects a pass's part of [`AMBIENT`], and its entry.
 #[allow(dead_code)]
@@ -1495,6 +1807,13 @@ pub(crate) fn forms() -> Vec<(String, &'static str, &'static str)> {
             }
         }
     }
+    for cas in [false, true] {
+        for hdr in [false, true] {
+            out.push((sharpen_source(cas, hdr), "main", "cs_5_1"));
+        }
+    }
+    // Built-in DLSS Ray Reconstruction G-buffer conversion pass (`rr::BUILT_IN`).
+    out.push((rr_convert_source(true, 0, true, 2), "main", "cs_5_1"));
     out
 }
 

@@ -218,6 +218,42 @@ fn scoped_sites_plan() -> &'static [u8; 32] {
     scoped_digest(&DIGEST, crate::SCOPED_SITES_PLAN)
 }
 
+fn scoped_meshexact() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_MESHEXACT)
+}
+
+fn scoped_meshcounts() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_MESHCOUNTS)
+}
+
+fn scoped_postfx() -> &'static [u8; 32] {
+    static DIGEST: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    scoped_digest(&DIGEST, crate::SCOPED_POSTFX)
+}
+
+/// Combines a program's base [`rules_for`] digest with any active post-processing
+/// strips (`emit/postfx.rs`). Returns `rules` unchanged when `!strips.any()` so
+/// keeping all post-processing effects ON incurs 0% cache invalidation; when any
+/// strip is active, mixes in the strip mask and `SCOPED_POSTFX`'s digest.
+pub fn postfx_key(rules: [u8; 32], strips: super::postfx::Strips) -> [u8; 32] {
+    if !strips.any() {
+        return rules;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&rules);
+    hasher.update(b"postfx strips");
+    hasher.update(&[
+        u8::from(strips.vignette),
+        u8::from(strips.gradient),
+        u8::from(strips.dof),
+        u8::from(strips.heat_haze),
+    ]);
+    hasher.update(scoped_postfx());
+    *hasher.finalize().as_bytes()
+}
+
 /// The program `translate` builds from a container: its first vertex, pixel,
 /// compute or mesh program (`emit::translate_plain`), or none.
 fn translated_program(c: &Container) -> Option<NativeProgram> {
@@ -448,8 +484,38 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if feed_hw_rt(&mut f, self::hash(&c), super::sites::hw_rt(), scoped_rayquery(), scoped_sites_plan()) {
         any = true;
     }
+    // B1-scoped exact mesh output counts (`emit/meshexact.rs` + `emit/meshcounts.rs`,
+    // tag 22), keyed ONLY for mesh shaders (`HwStage::Ms`) — 0% invalidation on VS/PS/CS.
+    if feed_mesh_exact(
+        &mut f,
+        program.as_ref().map(|p| p.stage),
+        super::meshexact::mesh_exact(),
+        scoped_meshexact(),
+        scoped_meshcounts(),
+    ) {
+        any = true;
+    }
 
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+/// Feeds the B1-scoped exact mesh output counts digests and mode (tag 22) ONLY
+/// for mesh shaders (`HwStage::Ms`). Returns whether anything was fed.
+fn feed_mesh_exact(
+    f: &mut Feed,
+    stage: Option<HwStage>,
+    mode: super::meshexact::MeshExact,
+    meshexact_digest: &[u8; 32],
+    meshcounts_digest: &[u8; 32],
+) -> bool {
+    if stage != Some(HwStage::Ms) {
+        return false;
+    }
+    f.u64(22);
+    f.u64(u64::from(mode == super::meshexact::MeshExact::Live));
+    f.bytes(meshexact_digest);
+    f.bytes(meshcounts_digest);
+    true
 }
 
 /// Feeds the C2 HWRT per-program site data (tag 8) and scoped subsystem
@@ -670,5 +736,42 @@ mod tests {
         let base = digest(listed, true, &rq, &plan).expect("listed hash must feed");
         assert_ne!(base, digest(listed, true, &rq_flipped, &plan).expect("rq flip"));
         assert_ne!(base, digest(listed, true, &rq, &plan_flipped).expect("plan flip"));
+    }
+
+    #[test]
+    fn mesh_exact_rules_key_only_mesh_stage() {
+        use super::super::meshexact::MeshExact;
+        let me = *scoped_meshexact();
+        let mc = *scoped_meshcounts();
+        let mut me_flipped = me;
+        me_flipped[0] ^= 0xff;
+        let digest = |stage: Option<HwStage>, mode: MeshExact, a: &[u8; 32], b: &[u8; 32]| {
+            let mut f = Feed(blake3::Hasher::new());
+            feed_mesh_exact(&mut f, stage, mode, a, b).then(|| *f.0.finalize().as_bytes())
+        };
+        for stage in [None, Some(HwStage::Vs), Some(HwStage::Ps), Some(HwStage::Cs)] {
+            assert_eq!(digest(stage, MeshExact::Live, &me, &mc), None);
+            assert_eq!(digest(stage, MeshExact::Off, &me, &mc), None);
+        }
+        let live = digest(Some(HwStage::Ms), MeshExact::Live, &me, &mc).expect("Ms feeds");
+        let off = digest(Some(HwStage::Ms), MeshExact::Off, &me, &mc).expect("Ms feeds");
+        let flipped = digest(Some(HwStage::Ms), MeshExact::Live, &me_flipped, &mc).expect("Ms feeds");
+        assert_ne!(live, off);
+        assert_ne!(live, flipped);
+    }
+
+    #[test]
+    fn postfx_key_is_identity_when_default_and_distinct_when_stripped() {
+        use super::super::postfx::Strips;
+        let rules = [0x5Au8; 32];
+        assert_eq!(postfx_key(rules, Strips::default()), rules);
+        let vig = postfx_key(rules, Strips { vignette: true, ..Strips::default() });
+        let dof = postfx_key(rules, Strips { dof: true, ..Strips::default() });
+        let both = postfx_key(rules, Strips { vignette: true, dof: true, ..Strips::default() });
+        assert_ne!(vig, rules);
+        assert_ne!(dof, rules);
+        assert_ne!(vig, dof);
+        assert_ne!(both, vig);
+        assert_ne!(both, dof);
     }
 }

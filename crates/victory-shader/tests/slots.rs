@@ -14,7 +14,7 @@ use victory_shader::emit::{
     SLOT_PAIR_MISSES, SLOT_RT_COUNTS, SLOT_RTAS, SLOT_SAMPLED, SLOT_STRIDES, SLOT_TABLE_STRIDES,
     SLOT_VIEW_ADDRESSES, SLOT_WAVE_SCRATCH, USER_DISPATCH_THREADS_X, USER_GROUPS_X, USER_GROUPS_Y,
     USER_MEMORY_BASE, USER_PIXEL_MASK, USER_ROOT_ADDRESS, USER_RTAS, USER_VIEW_ADDRESS,
-    USER_VIEW_BIAS, is_rtas_slot,
+    USER_VIEW_BIAS, USER_ZERO, is_rtas_slot,
 };
 
 /// Our root SRVs, `t<n>` in [`ROOT_CBV_SPACE`].
@@ -59,6 +59,7 @@ const OURS_USER: &[(&str, u32)] = &[
     ("USER_RTAS+1", USER_RTAS + 1),
     ("USER_RTAS+2", USER_RTAS + 2),
     ("USER_RTAS+3", USER_RTAS + 3),
+    ("USER_ZERO", USER_ZERO),
 ];
 
 fn assert_disjoint(class: &str, slots: &[(&str, u32)]) {

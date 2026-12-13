@@ -1,0 +1,19 @@
+[package]
+name = "victory-ultrawide"
+description = "Ultrawide and any-resolution support: VI-Ultrawide v0.1.9 by outcome (github.com/outcome/VI-Ultrawide) via VODKA"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tracing.workspace = true
+# The title's shaders are zlib packed (tiles.rs); reuse workspace zlib-rs.
+zlib-rs.workspace = true
+
+[features]
+sitex = []
+
+[lints]
+workspace = true

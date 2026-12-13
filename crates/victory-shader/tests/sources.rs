@@ -66,7 +66,10 @@ const SCOPED: &[&str] = &[
     "emit/lower/minmax.rs",
     "emit/lower/pair.rs",
     "emit/lower/round16.rs",
+    "emit/meshcounts.rs",
+    "emit/meshexact.rs",
     "emit/own_bits.rs",
+    "emit/postfx.rs",
     "emit/rayquery.rs",
     "emit/sites/plan.rs",
     "emit/water_tile_append.rs",
@@ -208,6 +211,16 @@ fn core_reaches_scoped_only_at_known_sites() {
         "mod plan;",
         "plan::",
         "use cube_array::cube_arrays;",
+        "meshexact::",
+        "meshcounts::",
+        "mod meshexact;",
+        "mod meshcounts;",
+        "self.mesh_exact_live(",
+        "self.mesh_counts_at(",
+        "self.mesh_check_primitive(",
+        "self.mesh_exact_guard(",
+        "mod postfx;",
+        "postfx::",
     ];
 
     let mut actual_refs: Vec<(String, String)> = Vec::new();
@@ -238,8 +251,15 @@ fn core_reaches_scoped_only_at_known_sites() {
     }
 
     let expected_refs: Vec<(String, String)> = vec![
+        ("emit/by_hash.rs", "pub fn postfx_key(rules: [u8; 32], strips: super::postfx::Strips) -> [u8; 32] {"),
+        ("emit/by_hash.rs", "super::meshexact::mesh_exact(),"),
+        ("emit/by_hash.rs", "mode: super::meshexact::MeshExact,"),
+        ("emit/by_hash.rs", "f.u64(u64::from(mode == super::meshexact::MeshExact::Live));"),
+        ("emit/by_hash.rs", "use super::super::meshexact::MeshExact;"),
+        ("emit/by_hash.rs", "use super::super::postfx::Strips;"),
         ("emit/lower.rs", "pub(super) mod intersect;"),
         ("emit/lower.rs", "pub(super) mod rayquery;"),
+        ("emit/lower.rs", "mod meshcounts;"),
         ("emit/lower.rs", "mod round16;"),
         ("emit/lower.rs", "mod buffer_store;"),
         ("emit/lower.rs", "mod memory;"),
@@ -248,9 +268,15 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "mod cube_array;"),
         ("emit/lower.rs", "use cube_array::cube_arrays;"),
         ("emit/lower.rs", "ray_queries: HashMap<u32, rayquery::OpenQuery>,"),
+        ("emit/lower.rs", "mesh_mode: super::meshexact::MeshExact,"),
+        ("emit/lower.rs", "mesh_plan: Option<super::meshexact::Plan>,"),
         ("emit/lower.rs", "own_bits: super::own_bits::OwnBits,"),
         ("emit/lower.rs", "mode16: round16::Mode,"),
         ("emit/lower.rs", "s.lds_dwords += (9 + pair::AREA_DWORDS) * pair_waves;"),
+        ("emit/lower.rs", "let (mut mesh_mode, mut mesh_plan, mut mesh_class) = (super::meshexact::MeshExact::Off, None, None);"),
+        ("emit/lower.rs", "mesh_mode = super::meshexact::mesh_exact();"),
+        ("emit/lower.rs", "if mesh_mode != super::meshexact::MeshExact::Off {"),
+        ("emit/lower.rs", "match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {"),
         ("emit/lower.rs", "super::own_bits::find(p, x.st, std::env::var_os(\"VICTORY_WAVE_WHY\").is_some())"),
         ("emit/lower.rs", "mode16: round16::Mode::Default,"),
         ("emit/lower.rs", "cube_arrays: cube_arrays(p, x.res),"),
@@ -258,8 +284,11 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "self.mode16 = round_modes.as_ref().map_or(round16::Mode::Default, |modes| modes[b]);"),
         ("emit/lower.rs", "self.mode16 = round16::after(&p.blocks[b].insts[i], self.mode16);"),
         ("emit/lower.rs", "self.mode16 = round16::after(&p.blocks[b].insts[j], self.mode16);"),
+        ("emit/lower.rs", "self.mesh_counts_at().map_err(|w| unsupported(0, w))?;"),
+        ("emit/lower.rs", "super::meshexact::tally(class);"),
         ("emit/lower.rs", "round16::Mode::Explicit(0) => self.f16_nearest(f),"),
         ("emit/lower.rs", "round16::Mode::Explicit(3) => self.f16_toward_zero(f),"),
+        ("emit/lower.rs", "if self.mesh_exact_live() {"),
         ("emit/lower.rs", "None if op == \"sub_u32\" => self.lds_sub(p, v0),"),
         ("emit/lower.rs", "return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));"),
         ("emit/lower.rs", "\"v_max_f32\" => self.max_min(true, a, bb),"),
@@ -279,7 +308,14 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/lower.rs", "\"min_f16\" => self.max_min(false, xs[0], xs[1]),"),
         ("emit/lower.rs", "\"max_f16\" => self.max_min(true, xs[0], xs[1]),"),
         ("emit/lower.rs", ".partial_typed_buffer_store(site, src, u, h, element, &vals, count, guard);"),
+        ("emit/lower.rs", "let mesh_guard = self.mesh_exact_guard(mesh_guard, flat, primitive);"),
+        ("emit/lower.rs", "let guard = self.mesh_exact_guard(guard, flat, true);"),
+        ("emit/lower.rs", "let culled = self.mesh_check_primitive(culled, indices);"),
+        ("emit/mod.rs", "mod meshexact;"),
         ("emit/mod.rs", "mod own_bits;"),
+        ("emit/mod.rs", "mod postfx;"),
+        ("emit/mod.rs", "pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};"),
+        ("emit/mod.rs", "pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};"),
         ("emit/mod.rs", "pub use lower::intersect::shadow_rays_lit;"),
         ("emit/mod.rs", "lower::intersect::bvh_miss()"),
         ("emit/mod.rs", "lower::pair::PROGRAM_KEY.set(program_key(container));"),
@@ -288,6 +324,8 @@ fn core_reaches_scoped_only_at_known_sites() {
         ("emit/mod.rs", "mod water_tile_append;"),
         ("emit/mod.rs", "if lower::host_max_wave() == 32 && c.digest == water_tile_append::CONTAINER_ID {"),
         ("emit/mod.rs", "water_tile_append::rewrite(&mut native)?;"),
+        ("emit/mod.rs", "} else if c.digest != water_tile_append::CONTAINER_ID {"),
+        ("emit/mod.rs", "postfx::apply(&mut native);"),
         ("emit/mod.rs", "if several && !wide_on && !wide_off && lower::pair::pair_allowed() {"),
         ("emit/mod.rs", "if groups && lower::pair::pair_allowed() && cs.threads.iter().product::<u32>() % 64 == 0"),
         ("emit/sites.rs", "mod plan;"),
@@ -317,13 +355,16 @@ fn core_reaches_scoped_only_at_known_sites() {
         "SCOPED_MEMORY",
         "SCOPED_RAYQUERY",
         "SCOPED_SITES_PLAN",
+        "SCOPED_MESHEXACT",
+        "SCOPED_MESHCOUNTS",
+        "SCOPED_POSTFX",
     ] {
         assert!(
             rules.contains(name),
             "{name} is not fed in `rules_for`: its programs would keep stale translations"
         );
     }
-    assert_eq!(victory_shader::scoped_sources().len(), 11);
+    assert_eq!(victory_shader::scoped_sources().len(), 14);
 }
 
 /// Only a module its parent declares for tests (or a submodule of one) is

@@ -57,6 +57,11 @@ impl Object {
             refs: AtomicU32::new(0),
         }
     }
+
+    #[inline]
+    pub(crate) fn table(&self) -> *const *const () {
+        self.functions
+    }
 }
 
 pub(crate) type This = *const Object;
@@ -182,6 +187,17 @@ pub(crate) fn hand_out<T>(
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
+    release_boxed_held::<T, ()>(this, || ())
+}
+
+/// [`release_boxed`] for an object that others find by its address in a
+/// list of their own: at the last reference, and only then, `hold` is
+/// called before the object is freed and what it returns is dropped after
+/// (the locks under which those others read the object, the object taken
+/// off their list under them).
+///
+/// Ported from VODKA (`larp-gpu/src/object.rs`, GPL-3.0-or-later).
+pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
@@ -194,7 +210,9 @@ pub(crate) fn release_boxed<T>(this: This) -> u32 {
                     return 0;
                 }
             }
+            let held = hold();
             free_boxed::<T>(this);
+            drop(held);
             0
         }
         Ok(n) => n - 1,

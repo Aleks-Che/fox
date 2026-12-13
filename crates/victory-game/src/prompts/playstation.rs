@@ -787,7 +787,7 @@ pub(crate) fn playstation(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::pad::PadControl;
     use victory_formats::gfx::{self, Contour, Edge, Movie, Point, ShapeLook};
 
@@ -843,7 +843,7 @@ mod tests {
     /// The fixture icons drawn like the title's: a frame filling the
     /// 1280-twip cell, a shape, then the letter. A trigger's last two shapes
     /// are its two letters, the left one first.
-    fn title_like() -> Vec<u8> {
+    pub(crate) fn title_like() -> Vec<u8> {
         let fixture = icon_movie(&known_icons());
         let movie = Movie::parse(&fixture).unwrap();
         let bodies: Vec<_> = known_icons()

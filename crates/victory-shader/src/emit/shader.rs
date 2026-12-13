@@ -205,6 +205,13 @@ pub const USER_GROUPS_X: u32 = 0x109;
 /// `RootType::Other` code of a user-data dword the host sets for dispatches of
 /// shaders binding [`SLOT_WAVE_SCRATCH`]: dispatch Y group count.
 pub const USER_GROUPS_Y: u32 = 0x10a;
+/// `RootType::Other` code of a user-data dword the host sets to 0: on NVIDIA,
+/// graphics stages add it to every user-data buffer row index so the driver's
+/// DXIL->SASS backend cannot fold the constant row and read stale root
+/// constants across mesh-shader draws (ported from VODKA / LarpCity #2811,
+/// GPL-3.0-or-later; assigned 0x110 in VIctory because 0x10a is `USER_GROUPS_Y`
+/// and 0x107 / 0x10f remain reserved free in `tests/slots.rs`).
+pub const USER_ZERO: u32 = 0x110;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

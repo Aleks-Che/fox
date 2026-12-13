@@ -50,7 +50,7 @@ const NV_HEAP_PARAMS_VER1: u32 = (size_of::<NvHeapParams>() as u32) | (1 << 16);
 const _: () = assert!(size_of::<NvHeapParams>() == 8);
 const _: () = assert!(NV_HEAP_PARAMS_VER1 == 0x0001_0008);
 
-type QueryInterfaceFn = unsafe extern "C" fn(u32) -> *mut c_void;
+pub(crate) type QueryInterfaceFn = unsafe extern "C" fn(u32) -> *mut c_void;
 type InitializeFn = unsafe extern "C" fn() -> i32;
 type QueryCvvFn = unsafe extern "C" fn(*mut c_void, *mut u64, *mut u64) -> i32;
 type CreateHeap2Fn = unsafe extern "C" fn(
@@ -72,35 +72,56 @@ pub(crate) fn asked() -> bool {
     *ASKED.get_or_init(|| crate::switch::on("VICTORY_CVV"))
 }
 
-/// Dynamically load `nvapi64.dll` from `System32`, initialise NVAPI once, and resolve the CVV
-/// entry points. The module handle is intentionally kept loaded for the lifetime of the process.
+/// Dynamically load `nvapi64.dll` from `System32`, call `NvAPI_Initialize` once,
+/// and return `nvapi_QueryInterface`. Shared by both CVV heaps and standalone
+/// NVAPI Reflex (`crate::reflex`). The module handle is kept loaded for the
+/// lifetime of the process.
+pub(crate) fn query_interface() -> Result<QueryInterfaceFn, String> {
+    static QUERY: OnceLock<Result<QueryInterfaceFn, String>> = OnceLock::new();
+    QUERY
+        .get_or_init(|| {
+            // SAFETY: `LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_SYSTEM32` and a NUL-terminated static
+            // wide literal; `GetProcAddress` with a NUL-terminated ASCII literal. Function pointers are
+            // checked for null before transmuting to the exact signatures published in `nvapi.h`.
+            unsafe {
+                let dll = LoadLibraryExW(w!("nvapi64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                    .map_err(|_| "no nvapi64.dll: the card's driver is not NVIDIA's".to_owned())?;
+                let qi_raw = GetProcAddress(
+                    dll,
+                    PCSTR::from_raw(c"nvapi_QueryInterface".as_ptr().cast()),
+                )
+                .ok_or_else(|| "nvapi64.dll has no nvapi_QueryInterface".to_owned())?;
+                let qi = std::mem::transmute::<unsafe extern "system" fn() -> isize, QueryInterfaceFn>(
+                    qi_raw,
+                );
+                let init_raw = qi(ID_INITIALIZE);
+                if init_raw.is_null() {
+                    return Err("NVAPI has no NvAPI_Initialize".to_owned());
+                }
+                let init = std::mem::transmute::<*mut c_void, InitializeFn>(init_raw);
+                let init_status = init();
+                if init_status != 0 {
+                    tracing::warn!(status = init_status, "NvAPI_Initialize failed");
+                    return Err(format!("NvAPI_Initialize: status {init_status}"));
+                }
+                Ok(qi)
+            }
+        })
+        .clone()
+}
+
+/// Resolve the CVV entry points via the shared initialized [`query_interface`].
 fn api() -> Option<&'static NvApi> {
     static API: OnceLock<Option<NvApi>> = OnceLock::new();
     API.get_or_init(|| {
-        // SAFETY: `LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_SYSTEM32` and a NUL-terminated static
-        // wide literal; `GetProcAddress` with a NUL-terminated ASCII literal. Function pointers are
+        let qi = query_interface().ok()?;
+        // SAFETY: `qi` is an initialized `nvapi_QueryInterface`; returned function pointers are
         // checked for null before transmuting to the exact signatures published in `nvapi.h`.
         unsafe {
-            let dll = LoadLibraryExW(w!("nvapi64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
-            let qi_raw = GetProcAddress(
-                dll,
-                PCSTR::from_raw(c"nvapi_QueryInterface".as_ptr().cast()),
-            )?;
-            let qi = std::mem::transmute::<unsafe extern "system" fn() -> isize, QueryInterfaceFn>(
-                qi_raw,
-            );
-
-            let init_raw = qi(ID_INITIALIZE);
             let query_raw = qi(ID_QUERY_CPU_VISIBLE_VIDMEM);
             let heap2_raw = qi(ID_CREATE_HEAP2);
-            if init_raw.is_null() || query_raw.is_null() || heap2_raw.is_null() {
+            if query_raw.is_null() || heap2_raw.is_null() {
                 tracing::warn!("nvapi64.dll is missing required CVV entry points");
-                return None;
-            }
-            let init = std::mem::transmute::<*mut c_void, InitializeFn>(init_raw);
-            let init_status = init();
-            if init_status != 0 {
-                tracing::warn!(status = init_status, "NvAPI_Initialize failed");
                 return None;
             }
             Some(NvApi {

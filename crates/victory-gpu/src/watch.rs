@@ -4348,12 +4348,23 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     opened: Mutex::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new())),
 });
 
+/// Non-blocking snapshot of `(guards_held, journal_held)` for `crate::stall::say`.
+pub(crate) fn locks_state() -> (bool, bool) {
+    let guards_held = GUARDS.try_write().is_err();
+    let journal_held = JOURNAL.try_write().is_err();
+    (guards_held, journal_held)
+}
+
 /// The guards, alone.
 fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
     if let Ok(g) = GUARDS.try_write() {
+        crate::stall::took(0);
         return g;
     }
-    waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+    let _noted = crate::stall::doing(crate::stall::Doing::GuardsLock, 0);
+    let g = waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()));
+    crate::stall::took(0);
+    g
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
@@ -4362,6 +4373,7 @@ fn guards_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
     if let Ok(g) = GUARDS.try_read() {
         return g;
     }
+    let _noted = crate::stall::doing(crate::stall::Doing::GuardsLock, 0);
     waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner()))
 }
 

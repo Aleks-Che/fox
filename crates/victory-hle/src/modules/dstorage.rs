@@ -38,6 +38,16 @@ use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
 
+mod inflate_cache;
+mod store;
+
+/// Enables the persistent BCPack decoded-result store in `dir` when
+/// `VICTORY_DSTORAGE_CACHE_GB` is configured to a positive cap (default `0`
+/// = disabled).
+pub fn use_cache(dir: std::path::PathBuf) {
+    store::open(dir);
+}
+
 /// `IDStorageFactoryX2`, the factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
     0x6295_9d11,
@@ -206,9 +216,18 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let id = store::FileId::of(&kept, &file);
     let files = Files::new(file, Io::chosen());
     let path = kept.encode_utf16().collect();
-    let file = File { files, name: kept.clone(), path };
+    static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
+    let generation = NEXT_GEN.fetch_add(1, Ordering::Relaxed);
+    let file = File {
+        files,
+        generation,
+        id,
+        name: kept.clone(),
+        path,
+    };
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -370,15 +389,21 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
     S_OK
 }
 
-/// `VICTORY_DSTORAGE_STAGING_NEXT=1` (off by default): a head read that
-/// does not fit in staging lets the next lane by weight whose head fits
-/// start instead of holding every worker back, and a request gives its
-/// staging back once its source is read, not when it is done.
+/// `VICTORY_DSTORAGE_STAGING_NEXT` (default ON; set `0` to disable): when the
+/// winning lane's head read exceeds remaining staging, allow up to
+/// [`MAX_HOL_BYPASS`] smaller requests from other lanes to bypass so workers
+/// stay fed without starving large assets, and release staging once the
+/// compressed source is read.
 fn staging_next() -> bool {
     static NEXT: OnceLock<bool> = OnceLock::new();
     *NEXT.get_or_init(|| {
-        let on = std::env::var("VICTORY_DSTORAGE_STAGING_NEXT").is_ok_and(|v| v.trim() == "1");
-        tracing::info!(on, "dstorage: other lanes past a full staging (VICTORY_DSTORAGE_STAGING_NEXT)");
+        let on = std::env::var("VICTORY_DSTORAGE_STAGING_NEXT")
+            .map_or(true, |v| v.trim() != "0");
+        tracing::info!(
+            on,
+            max_hol_bypass = MAX_HOL_BYPASS,
+            "dstorage: HoL staging bypass (VICTORY_DSTORAGE_STAGING_NEXT)"
+        );
         on
     })
 }
@@ -416,11 +441,27 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    /// Monotonic identifier per `OpenFile`, used by [`inflate_cache`] so
+    /// reopening the same path always invalidates prior cache keys.
+    generation: u64,
+    /// Path + size + mtime identity for [`store`].
+    id: Option<store::FileId>,
     /// The path the title opened it by, for what is said of a request of
     /// it that fails ([`source_path`]).
     name: String,
     /// The path as the title named it, for error records.
     path: Vec<u16>,
+}
+
+fn file_id(request: &Request) -> Option<&store::FileId> {
+    if request.options & MEMORY_SOURCE != 0 || request.source.is_null() {
+        return None;
+    }
+    // SAFETY: a file object we created; held alive by `HeldFile` while queued/running.
+    unsafe { &*request.source.cast::<Instance<File>>() }
+        .state
+        .id
+        .as_ref()
 }
 
 /// The path of the file `request` reads from; empty for a request whose
@@ -873,11 +914,21 @@ struct Scheduler {
     finished: Condvar,
 }
 
-/// Priority weights per class (low, normal, high and real-time), as the
-/// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
+/// Priority weights per class (`Low=-1`, `Normal=0`, `High=1`, `Realtime=2`,
+/// `#4014`): about 10x per level, counted against request sizes.
+const COST: [u64; 4] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
+/// Maximum smaller requests that may bypass a blocked minimum-virtual-time
+/// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
+const MAX_HOL_BYPASS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct BlockedWinner {
+    lane: u64,
+    seq: u64,
+    bypasses: usize,
+}
 
 struct Lanes {
     lanes: HashMap<u64, Lane>,
@@ -891,12 +942,14 @@ struct Lanes {
     starved: bool,
     /// [`staging_next`].
     next: bool,
+    /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
+    blocked: Option<BlockedWinner>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
-    clock: [u64; 3],
+    clock: [u64; 4],
     now: u64,
-    lane_now: [u64; 3],
+    lane_now: [u64; 4],
     /// Since the last debug summary: requests, bytes written, time spent
     /// running them.
     done: (u64, u64, std::time::Duration),
@@ -951,6 +1004,46 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+fn total_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `dwLength` is initialized to the struct size and Windows fills the buffer.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullTotalPhys >> 30)
+}
+
+/// Physical-RAM worker ceiling so DirectStorage workers don't blow working-set
+/// RAM on 16-24 GiB machines while scaling up to 24 workers on >64 GiB hosts.
+fn memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 32 => 12,
+        Some(gb) if gb <= 64 => 16,
+        Some(_) => 24,
+        None => 8,
+    }
+}
+
+fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
+    parallelism.max(1).min(memory_cap(ram_gib))
+}
+
+/// Caps streaming workers to 2 on `<= 12T` CPUs without dedicated E-cores so
+/// decompression bursts don't starve title/render threads, or to the available
+/// E-core count on hybrid CPUs with `>= 4` E-cores.
+fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
+    if ecores >= 4 {
+        base.min(ecores)
+    } else if parallelism <= 12 {
+        base.min(2)
+    } else {
+        base
+    }
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -965,9 +1058,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             staging: STAGING,
             starved: false,
             next: staging_next(),
-            clock: [0; 3],
+            blocked: None,
+            clock: [0; 4],
             now: 0,
-            lane_now: [0; 3],
+            lane_now: [0; 4],
             done: Default::default(),
             refused: 0,
             bcpack: Default::default(),
@@ -978,17 +1072,19 @@ fn scheduler() -> Option<&'static Scheduler> {
         finished: Condvar::new(),
     });
     let started = STARTED.get_or_init(|| {
-        // Default worker pool capped at 16 (`VICTORY_DSTORAGE_WORKERS=<n>`: override),
-        // running below normal priority (`VICTORY_DSTORAGE_PRIORITY=<-2..2>`, default -1;
-        // 0: normal). While a scene streams in, decompression workers otherwise preempt
-        // listing and submit threads; below normal they use idle cores without starving
-        // the frame critical path.
-        // PHASE2_HOOK: once `victory_gpu::off_the_frames_cores` / `keep_off_the_frames_cores`
-        // exist, consider wiring worker count & affinity placement here.
+        // Default worker pool capped by physical RAM (`<=16G->4, <=24G->6,
+        // <=32G->12, <=64G->16, >64G->24`) and <=12T without E-cores (->2),
+        // overrideable via `VICTORY_DSTORAGE_WORKERS=<n>`, running at
+        // `VICTORY_DSTORAGE_PRIORITY=<-2..2>` (default -1).
         let number = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<i32>().ok());
+        let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let ecores = super::kernel::background_ecores_count();
         let workers = match number("VICTORY_DSTORAGE_WORKERS") {
-            Some(n) if n > 0 => n as usize,
-            _ => std::thread::available_parallelism().map_or(4, |n| n.get().min(16)),
+            Some(n) if n > 0 => (n as usize).clamp(1, 64),
+            _ => {
+                let base = dstorage_workers_for(total_ram_gib(), parallelism);
+                streaming_workers(base, parallelism, ecores)
+            }
         };
         let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
         let started = (0..workers)
@@ -996,7 +1092,6 @@ fn scheduler() -> Option<&'static Scheduler> {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
-                        #[cfg(windows)]
                         if priority != 0 {
                             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
                             // SAFETY: sets this worker thread's own scheduling priority.
@@ -1014,6 +1109,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         tracing::info!(
             workers = started,
             priority,
+            ecores,
+            ram_gib = ?total_ram_gib(),
             "dstorage: workers (VICTORY_DSTORAGE_WORKERS, VICTORY_DSTORAGE_PRIORITY)"
         );
         stuck::watch(scheduler);
@@ -1359,9 +1456,16 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
+        // Snapshot the error record while `job.file` still pins the COM file
+        // object, then release `HeldFile` BEFORE taking `scheduler.lock()` so
+        // `Release()`/`CloseHandle` never runs under the scheduler mutex (#5461).
+        let error = result
+            .err()
+            .map(|hr| (hr, Box::new(ErrorRecord::of(&job.request, hr))));
+        job.file = HeldFile::empty();
         lanes = scheduler.lock();
         lanes.count(&job, started);
-        lanes.finish(job, result);
+        lanes.finish_with_error(job, error);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
@@ -1405,35 +1509,93 @@ impl Lanes {
 
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// has room for it (or nothing else holds any). When `self.next` is on
+    /// (default) and the winning lane's head exceeds remaining staging, allows
+    /// up to [`MAX_HOL_BYPASS`] smaller front requests from other lanes to
+    /// bypass, then pauses bypasses until in-flight staging drains so the
+    /// blocked winner cannot starve.
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, mut id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        if self.next
-            && !self.fits(id)
-            && let Some(other) = self.fitting()
-        {
-            // The head left behind is tried again at the next finish.
-            self.starved = true;
-            id = other;
+        if let Some(blocked) = self.blocked {
+            let still_front = self
+                .lanes
+                .get(&blocked.lane)
+                .and_then(|l| l.reads.front())
+                .is_some_and(|(seq, _)| *seq == blocked.seq);
+            if !still_front {
+                self.blocked = None;
+            }
         }
-        let lane = self.lanes.get_mut(&id)?;
-        let class = lane.class;
-        let (_, read) = lane.reads.front()?;
-        let staging = staging_bytes(&read.request);
-        if self.staged > 0 && self.staged + staging > self.staging {
+
+        let clock = self.clock;
+        let staged = self.staged;
+        let staging_limit = self.staging;
+        let key = |l: &Lane, seq: u64| (clock[l.class], std::cmp::Reverse(l.class), l.clock, seq);
+        let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging_limit;
+
+        let (_, winner_id, winner_seq, winner_staging) = self
+            .lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let (seq, read) = l.reads.front()?;
+                Some((key(l, *seq), id, *seq, staging_bytes(&read.request)))
+            })
+            .min_by_key(|&(k, _, _, _)| k)?;
+
+        let id = if fits(winner_staging) {
+            if self.blocked.is_some_and(|b| b.seq == winner_seq) {
+                self.blocked = None;
+            }
+            winner_id
+        } else if !self.next {
             self.starved = true;
             self.refused += 1;
             return None;
-        }
+        } else {
+            // Preserve accumulated bypasses if another blocked leader takes
+            // over while `staged > 0` so alternating leaders cannot starve.
+            let bypasses = self.blocked.map_or(0, |b| b.bypasses);
+            if self.blocked.is_none_or(|b| b.seq != winner_seq) {
+                self.blocked = Some(BlockedWinner {
+                    lane: winner_id,
+                    seq: winner_seq,
+                    bypasses,
+                });
+            }
+            if bypasses >= MAX_HOL_BYPASS {
+                self.starved = true;
+                self.refused += 1;
+                return None;
+            }
+            let Some(bypass_id) = self
+                .lanes
+                .iter()
+                .filter_map(|(&id, l)| {
+                    let (seq, read) = l.reads.front()?;
+                    fits(staging_bytes(&read.request)).then_some((key(l, *seq), id))
+                })
+                .min_by_key(|&(k, _)| k)
+                .map(|(_, id)| id)
+            else {
+                self.starved = true;
+                self.refused += 1;
+                return None;
+            };
+            if let Some(blocked) = &mut self.blocked {
+                blocked.bypasses += 1;
+            }
+            // The head left behind is tried again at the next finish.
+            self.starved = true;
+            bypass_id
+        };
+
+        let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
         let (seq, Read { request, note, file }) = lane.reads.pop_front()?;
+        let staging = staging_bytes(&request);
         lane.running.insert(seq);
         if stuck::on() {
-            self.running_since.insert((id, seq), stuck::Started::new(&request));
+            self.running_since
+                .insert((id, seq), stuck::Started::new(&request));
         }
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -1451,38 +1613,23 @@ impl Lanes {
         })
     }
 
-    /// Whether a lane's head read has room in staging.
-    fn fits(&self, id: u64) -> bool {
-        let Some((_, read)) = self.lanes.get(&id).and_then(|l| l.reads.front()) else {
-            return false;
-        };
-        self.staged == 0 || self.staged + staging_bytes(&read.request) <= self.staging
+    #[cfg(test)]
+    fn finish(&mut self, mut job: Job, result: Result<(), HRESULT>) {
+        let error = result
+            .err()
+            .map(|hr| (hr, Box::new(ErrorRecord::of(&job.request, hr))));
+        job.file = HeldFile::empty();
+        self.finish_with_error(job, error);
     }
 
-    /// The lane `start` would pick among those whose head fits.
-    fn fitting(&self) -> Option<u64> {
-        self.lanes
-            .iter()
-            .filter_map(|(&id, l)| Some(((self.clock[l.class], l.class, l.clock, l.reads.front()?.0), id)))
-            .filter(|&(_, id)| self.fits(id))
-            .min()
-            .map(|(_, id)| id)
-    }
-
-    fn finish(&mut self, job: Job, result: Result<(), HRESULT>) {
+    fn finish_with_error(&mut self, job: Job, error: Option<(HRESULT, Box<ErrorRecord>)>) {
         let Job {
             lane: id,
             seq,
-            request,
             file,
             staging,
             ..
         } = job;
-        let error = result
-            .err()
-            .map(|hr| (hr, Box::new(ErrorRecord::of(&request, hr))));
-        // Release the file before publishing completion, signalling the error
-        // event, or waking close.
         drop(file);
         self.running_since.remove(&(id, seq));
         self.staged -= staging;
@@ -1538,7 +1685,8 @@ impl Lanes {
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            // 4 priority classes: -1=Low(0), 0=Normal(1), 1=High(2), 2=Realtime(3) (#4014).
+            class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
@@ -1775,6 +1923,10 @@ impl Drop for Signal {
 struct HeldFile(Option<NonNull<Instance<File>>>);
 
 impl HeldFile {
+    const fn empty() -> Self {
+        Self(None)
+    }
+
     fn new(request: &Request) -> Self {
         let file = if request.options & MEMORY_SOURCE == 0 {
             NonNull::new(request.source.cast_mut().cast::<Instance<File>>())
@@ -2272,25 +2424,29 @@ extern "system" fn query1(this: QueueRef, out: *mut u8) {
     }
 }
 
+/// Logs why a request failed and returns `hr`.
+fn fail_request(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
+    tracing::warn!(
+        options = format_args!("{:#x}", request.options),
+        offset = request.offset,
+        source_size = request.source_size,
+        destination_size = request.destination_size,
+        intermediate_size = request.intermediate_size,
+        tag = request.tag,
+        name = text(request.name),
+        path = source_path(request),
+        hr = format_args!("{:#010x}", hr as u32),
+        "dstorage: request failed: {why}"
+    );
+    hr
+}
+
 /// Reads, inflates and/or unpacks, and writes one request.
-/// `landed` is called once the source of a decoded read is read.
+/// `landed` is called once the source of a decoded read is read (or skipped on
+/// a cache hit).
 fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     let options = request.options;
-    let fail = |hr: HRESULT, why: &str| {
-        tracing::warn!(
-            options = format_args!("{options:#x}"),
-            offset = request.offset,
-            source_size = request.source_size,
-            destination_size = request.destination_size,
-            intermediate_size = request.intermediate_size,
-            tag = request.tag,
-            name = text(request.name),
-            path = source_path(request),
-            hr = format_args!("{:#010x}", hr as u32),
-            "dstorage: request failed: {why}"
-        );
-        hr
-    };
+    let fail = |hr: HRESULT, why: &str| fail_request(request, hr, why);
     if options & !(ZLIB | BCPACK | PAGE_DESTINATION | MEMORY_SOURCE) != 0 {
         return Err(fail(E_NOTIMPL, "unsupported options"));
     }
@@ -2307,9 +2463,64 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
+    // Wrap `landed` in an `Option` so it is invoked at most once regardless of
+    // which path (inflate cache hit/miss, disk store hit, or direct decode) runs.
+    let mut landed = Some(landed);
+    let mut notify_landed = || {
+        if let Some(f) = landed.take() {
+            f();
+        }
+    };
+    // 16-sharded CLOCK RAM zlib cache (serves both memory and PAGE_DESTINATION).
+    if let Some(result) = inflate_cache::serve(request, &mut notify_landed) {
+        let data = result?;
+        into_destination(request, size, |out| {
+            let n = data.len().min(out.len());
+            out[..n].copy_from_slice(&data[..n]);
+            Ok(n)
+        })?;
+        return Ok(());
+    }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    // Optional persistent BCPack disk store (opt-in via VICTORY_DSTORAGE_CACHE_GB).
+    let wanted = store::wanted(request, file_id(request));
+    if let Some(stored) = wanted.as_ref().and_then(store::Wanted::get) {
+        notify_landed();
+        let bytes = stored.bytes();
+        if store::check()
+            && let Some(wanted_ref) = &wanted
+        {
+            let mut decoded = vec![0u8; size];
+            let checked = (|| -> Result<usize, HRESULT> {
+                let raw = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+                let packed = if bc != 0 && options & ZLIB != 0 {
+                    let mut mid = Scratch::zeroed(request.intermediate_size as usize);
+                    let n = inflate(&raw, &mut mid).map_err(|hr| fail(hr, "zlib"))?;
+                    mid.truncate(n);
+                    Held::Scratch(mid)
+                } else {
+                    raw
+                };
+                match tables {
+                    Some(t) => bcpack::decode(bc, &packed, &mut decoded, t)
+                        .map(|()| decoded.len())
+                        .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+                    None => inflate(&packed, &mut decoded).map_err(|hr| fail(hr, "zlib")),
+                }
+            })()
+            .ok();
+            wanted_ref.checked(request, bytes, checked.map(|n| &decoded[..n]));
+        }
+        let n = bytes.len().min(size);
+        into_destination(request, size, |out| {
+            let take = n.min(out.len());
+            out[..take].copy_from_slice(&bytes[..take]);
+            Ok(take)
+        })?;
+        return Ok(());
+    }
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
-    landed();
+    notify_landed();
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = Scratch::zeroed(request.intermediate_size as usize);
@@ -2319,12 +2530,24 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    let mut kept = None;
+    into_destination(request, size, |out| {
+        let n = match tables {
+            Some(tables) => bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string()))?,
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib"))?,
+        };
+        if kept.is_none()
+            && let Some(wanted) = &wanted
+        {
+            kept = wanted.keep(&out[..n]);
+        }
+        Ok(n)
     })?;
+    if let (Some(wanted), Some(kept)) = (wanted, kept) {
+        wanted.put(kept);
+    }
     #[cfg(feature = "diagnostics")]
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -3327,9 +3550,10 @@ mod tests {
             staging,
             starved: false,
             next: false,
-            clock: [0; 3],
+            blocked: None,
+            clock: [0; 4],
             now: 0,
-            lane_now: [0; 3],
+            lane_now: [0; 4],
             done: Default::default(),
             refused: 0,
             bcpack: Default::default(),
@@ -3349,25 +3573,81 @@ mod tests {
     #[test]
     fn priorities_share_by_bytes_about_tenfold() {
         let mut l = lanes(STAGING);
-        l.lanes.insert(0, Lane::new(0, 4096));
-        l.lanes.insert(1, Lane::new(1, 4096));
-        l.lanes.insert(2, Lane::new(2, 4096)); // real-time: as high
-        for _ in 0..400 {
-            for id in 0..3 {
+        // 4 priority classes: Low (-1), Normal (0), High (1), Realtime (2).
+        l.lanes.insert(0, Lane::new(-1, 4096));
+        l.lanes.insert(1, Lane::new(0, 4096));
+        l.lanes.insert(2, Lane::new(1, 4096));
+        l.lanes.insert(3, Lane::new(2, 4096));
+        for _ in 0..1200 {
+            for id in 0..4 {
                 read(&mut l, id, 0, 4096);
             }
         }
-        (0..3).for_each(|id| l.submit(id, false));
-        let mut started = [0u32; 3];
-        for _ in 0..330 {
+        (0..4).for_each(|id| l.submit(id, false));
+        let mut started = [0u32; 4];
+        for _ in 0..1111 {
             let job = l.start().unwrap();
             started[job.lane as usize] += 1;
             l.finish(job, Ok(()));
         }
-        // Normal gets about a tenth of what high and real-time get together.
-        assert_eq!(started[1] + started[2], 300, "{started:?}");
-        assert_eq!(started[0], 30, "{started:?}");
-        assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+        // Each tier gets ~10x the bytes of the tier below: 1 : 10 : 100 : 1000.
+        assert_eq!(started[0], 1, "{started:?}");
+        assert_eq!(started[1], 10, "{started:?}");
+        assert_eq!(started[2], 100, "{started:?}");
+        assert_eq!(started[3], 1000, "{started:?}");
+    }
+
+    #[test]
+    fn hol_bypass_is_capped_so_large_winner_never_starves() {
+        let mut l = lanes(100);
+        l.next = true;
+        l.lanes.insert(0, Lane::new(2, 64)); // Realtime large asset
+        l.lanes.insert(1, Lane::new(0, 64)); // Normal tiny assets
+        // Advance Normal's virtual clock ahead of Realtime so Realtime stays the
+        // scheduler winner throughout the bypass sequence.
+        read(&mut l, 1, ZLIB, 10);
+        l.submit(1, false);
+        let warmup = l.start().unwrap();
+        l.finish(warmup, Ok(()));
+
+        read(&mut l, 0, ZLIB, 50);
+        read(&mut l, 0, ZLIB, 80); // Needs staging to drain below 20
+        for _ in 0..(MAX_HOL_BYPASS + 2) {
+            read(&mut l, 1, ZLIB, 10);
+        }
+        l.submit(0, false);
+        l.submit(1, false);
+        let first = l.start().unwrap();
+        assert_eq!((first.lane, l.staged), (0, 50));
+
+        // Up to MAX_HOL_BYPASS (4) smaller requests from lane 1 may bypass.
+        for _ in 0..MAX_HOL_BYPASS {
+            let bypass = l.start().expect("bypass allowed under MAX_HOL_BYPASS");
+            assert_eq!(bypass.lane, 1);
+            l.finish(bypass, Ok(()));
+        }
+        // Further bypasses pause so in-flight staging drains for the blocked winner.
+        assert!(l.start().is_none(), "bypass cap must stop starvation");
+        assert!(l.starved && l.refused == 1);
+
+        // Once `first` finishes, the large winner runs immediately.
+        l.finish(first, Ok(()));
+        let winner = l.start().unwrap();
+        assert_eq!((winner.lane, winner.staging), (0, 80));
+        assert!(l.blocked.is_none());
+    }
+
+    #[test]
+    fn worker_caps_respect_ram_and_low_thread_cpus() {
+        assert_eq!(memory_cap(Some(16)), 4);
+        assert_eq!(memory_cap(Some(24)), 6);
+        assert_eq!(memory_cap(Some(32)), 12);
+        assert_eq!(memory_cap(Some(64)), 16);
+        assert_eq!(memory_cap(Some(128)), 24);
+        assert_eq!(memory_cap(None), 8);
+        assert_eq!(streaming_workers(4, 12, 0), 2);
+        assert_eq!(streaming_workers(12, 20, 8), 8);
+        assert_eq!(streaming_workers(12, 16, 0), 12);
     }
 
     #[test]

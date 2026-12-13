@@ -32,6 +32,7 @@
 
 use std::borrow::Cow;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1531,39 +1532,108 @@ impl Layout {
             body.iter()
                 .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
         });
+        let copy_one_row = |dst: &mut [u8], dst_at: usize, base: u64, inner: u32, z: u32, y: u32| {
+            let linear_row = z as usize * depth_pitch + y as usize * row_pitch - dst_at;
+            if linear {
+                let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
+                copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
+            } else {
+                let tiled_row = (base + self.row(m, y, inner)) as usize;
+                if let Some((run_bytes, offsets)) = &regular {
+                    match *run_bytes {
+                        8 => regular_row::<8, DETILE>(src, dst, tiled_row, linear_row, bytes, offsets),
+                        16 => regular_row::<16, DETILE>(src, dst, tiled_row, linear_row, bytes, offsets),
+                        32 => regular_row::<32, DETILE>(src, dst, tiled_row, linear_row, bytes, offsets),
+                        _ => unreachable!(),
+                    }
+                    return;
+                }
+                match chunk_size {
+                    Some(8) if tiled_row.is_multiple_of(8) => {
+                        copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
+                    }
+                    Some(16) if tiled_row.is_multiple_of(16) => {
+                        copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
+                    }
+                    Some(32) if tiled_row.is_multiple_of(32) => {
+                        copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
+                    }
+                    _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
+                }
+                copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+            }
+        };
+
+        // Multi-threaded row-band detile for large (>= 16 MiB) single-slice 2D mips
+        // (ported from VODKA / LarpCity #3635, GPL-3.0-or-later).
+        const PARALLEL_MIN_BYTES: usize = 16 << 20;
+        let bh = (self.block[1] as usize).max(1);
+        let tile_rows = (m.height as usize).div_ceil(bh);
+        let total = m.height as usize * row_pitch;
+        let eligible = DETILE
+            && self.desc.dimension != Dimension::Tex3d
+            && m.tail.is_none()
+            && self.desc.samples == 1
+            && depth == 1
+            && m.height >= 64
+            && tile_rows >= 8
+            && total >= PARALLEL_MIN_BYTES;
+        let wanted = if eligible {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(4)
+                .min(total / (2 << 20))
+                .min(tile_rows)
+        } else {
+            1
+        };
+        let helpers = Helpers::take(&DETILE_HELPERS_BUSY, wanted.saturating_sub(1));
+        let workers = 1 + helpers.0;
+        if workers > 1 {
+            let (s, inner) = self.split(first);
+            let base = u64::from(s) * self.slice_size + m.offset;
+            let per_band = tile_rows.div_ceil(workers);
+            let copy_one_row = &copy_one_row;
+            std::thread::scope(|scope| {
+                let mut rest = &mut dst[..need];
+                let mut at = 0usize;
+                let mut u0 = 0usize;
+                while u0 < tile_rows {
+                    let u1 = (u0 + per_band).min(tile_rows);
+                    let band_end = if u1 < tile_rows {
+                        u1 * bh * row_pitch
+                    } else {
+                        need
+                    };
+                    let (band, tail) = std::mem::take(&mut rest).split_at_mut(band_end - at);
+                    rest = tail;
+                    let band_start = at;
+                    at = band_end;
+                    let y0 = (u0 * bh) as u32;
+                    let y1 = (u1 * bh).min(m.height as usize) as u32;
+                    let mut run = move || {
+                        for y in y0..y1 {
+                            copy_one_row(band, band_start, base, inner, 0, y);
+                        }
+                    };
+                    if u1 < tile_rows {
+                        scope.spawn(run);
+                    } else {
+                        run();
+                    }
+                    u0 = u1;
+                }
+            });
+            drop(helpers);
+            return Ok(());
+        }
+        drop(helpers);
+
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
             for y in 0..m.height {
-                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
-                if linear {
-                    let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
-                    copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
-                } else {
-                    let tiled_row = (base + self.row(m, y, inner)) as usize;
-                    if let Some((run_bytes, offsets)) = &regular {
-                        match *run_bytes {
-                            8 => regular_row::<8, DETILE>(src, dst, tiled_row, linear_row, bytes, offsets),
-                            16 => regular_row::<16, DETILE>(src, dst, tiled_row, linear_row, bytes, offsets),
-                            32 => regular_row::<32, DETILE>(src, dst, tiled_row, linear_row, bytes, offsets),
-                            _ => unreachable!(),
-                        }
-                        continue;
-                    }
-                    match chunk_size {
-                        Some(8) if tiled_row.is_multiple_of(8) => {
-                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(16) if tiled_row.is_multiple_of(16) => {
-                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(32) if tiled_row.is_multiple_of(32) => {
-                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
-                    }
-                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
-                }
+                copy_one_row(dst, 0, base, inner, z, y);
             }
         }
         Ok(())
@@ -1674,6 +1744,39 @@ impl Layout {
                     x += len;
                 }
             }
+        }
+    }
+}
+
+/// Process-wide budget of helper threads across concurrent large detiles.
+const DETILE_HELPERS: usize = 3;
+static DETILE_HELPERS_BUSY: AtomicUsize = AtomicUsize::new(0);
+
+struct Helpers<'a>(usize, &'a AtomicUsize);
+
+impl<'a> Helpers<'a> {
+    fn take(busy: &'a AtomicUsize, want: usize) -> Self {
+        if want == 0 {
+            return Helpers(0, busy);
+        }
+        let mut now = busy.load(Ordering::Relaxed);
+        loop {
+            let n = want.min(DETILE_HELPERS.saturating_sub(now));
+            if n == 0 {
+                return Helpers(0, busy);
+            }
+            match busy.compare_exchange_weak(now, now + n, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Helpers(n, busy),
+                Err(seen) => now = seen,
+            }
+        }
+    }
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            self.1.fetch_sub(self.0, Ordering::AcqRel);
         }
     }
 }
@@ -3224,5 +3327,43 @@ mod tests {
         assert_eq!(xor.detile_params(0, 0), None);
         xor.configure_xor(PipeConfig::Pipes32Packers8);
         assert_eq!(xor.detile_params(0, 0), None);
+    }
+
+    #[test]
+    fn parallel_detile_matches_single_threaded_on_large_mip() {
+        // Test both exact swizzle-block height (4096x4096 BC7 = 16 MiB) and
+        // non-multiple height with padded row_pitch (2048x2052 RGBA8 > 16 MiB).
+        let cases = [
+            (
+                Desc {
+                    block: 4,
+                    ..desc(4096, 4096, 1, 16, Swizzle::SW_64KB_S)
+                },
+                0usize,
+            ),
+            (desc(2048, 2052, 1, 4, Swizzle::SW_64KB_D), 256usize),
+        ];
+        for (d, pad) in cases {
+            let l = Layout::new(&d).unwrap();
+            let m = &l.mips[0];
+            let row_bytes = m.width as usize * d.element_bytes as usize;
+            let row_pitch = row_bytes + pad;
+            let linear_len = (m.height as usize - 1) * row_pitch + row_bytes;
+            let mut tiled = vec![0u8; l.size as usize];
+            for (i, b) in tiled.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(131)) ^ (i >> 7)) as u8;
+            }
+            let mut parallel = vec![0xA5u8; linear_len];
+            let mut serial = vec![0xA5u8; linear_len];
+
+            l.detile(&tiled, 0, 0, &mut parallel, row_pitch, 0).unwrap();
+            // Exhaust DETILE_HELPERS so the second call runs single-threaded.
+            let _busy = Helpers::take(&DETILE_HELPERS_BUSY, DETILE_HELPERS);
+            l.detile(&tiled, 0, 0, &mut serial, row_pitch, 0).unwrap();
+            drop(_busy);
+
+            assert_eq!(parallel, serial, "mismatch for {d:?} pad {pad}");
+        }
+        assert_eq!(DETILE_HELPERS_BUSY.load(Ordering::Acquire), 0);
     }
 }

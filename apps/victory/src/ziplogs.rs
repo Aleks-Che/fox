@@ -447,6 +447,76 @@ fn add_dir(entries: &mut Vec<(String, Vec<u8>)>, dir: &Path) {
     }
 }
 
+/// Adds `stalls.log` and `crashes.log` from a data directory root and its
+/// per-title subdirectories (such as `<data_dir>\7952987A\`).
+fn add_data_logs(entries: &mut Vec<(String, Vec<u8>)>, data_dir: &Path) {
+    let add_named = |entries: &mut Vec<(String, Vec<u8>)>, prefix: Option<&str>, file: &str, path: &Path| {
+        if !path.is_file() {
+            return;
+        }
+        let primary = format!("logs/{file}");
+        let zip_name = if !entries.iter().any(|(n, _)| *n == primary) {
+            primary
+        } else if let Some(tag) = prefix {
+            format!("logs/{tag}-{file}")
+        } else {
+            return;
+        };
+        add_text_file(entries, zip_name, path);
+    };
+
+    for file in ["stalls.log", "crashes.log"] {
+        add_named(entries, None, file, &data_dir.join(file));
+    }
+
+    // Prefer the known title folder (`7952987A`) first, then any other title
+    // subdirectories under `data_dir` in deterministic sorted order.
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    let known = data_dir.join("7952987A");
+    if known.is_dir() {
+        subdirs.push(known);
+    }
+    if let Ok(listed) = fs::read_dir(data_dir) {
+        let mut others: Vec<PathBuf> = listed
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && !subdirs.contains(p))
+            .collect();
+        others.sort();
+        subdirs.extend(others);
+    }
+    for sub in subdirs {
+        let tag = sub.file_name().and_then(|n| n.to_str());
+        for file in ["stalls.log", "crashes.log"] {
+            add_named(entries, tag, file, &sub.join(file));
+        }
+    }
+}
+
+/// Data directories that may hold `stalls.log` and `crashes.log` (root or
+/// under a `<title_id>` folder like `7952987A`).
+fn candidate_data_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    if let Ok(cfg) = victory_core::Config::load() {
+        push(cfg.data_dir);
+    }
+    if let Some(dir) = std::env::var_os("VICTORY_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        push(dir);
+    }
+    for base in candidate_dirs() {
+        push(base.join("data"));
+    }
+    dirs
+}
+
 /// A short run summary: what we are, and which switches were set (names only).
 fn summary(stamp: u64) -> String {
     let mut text = format!(
@@ -477,6 +547,9 @@ pub fn run(out: Option<PathBuf>) -> Result<()> {
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for dir in candidate_dirs() {
         add_dir(&mut entries, &dir);
+    }
+    for data_dir in candidate_data_dirs() {
+        add_data_logs(&mut entries, &data_dir);
     }
     if let Some(path) = std::env::var_os("VICTORY_CONTROLS_FILE").map(PathBuf::from) {
         add_text_file(&mut entries, "config/controls.txt".to_owned(), &path);
@@ -608,6 +681,62 @@ mod tests {
         // A second archive never replaces the first.
         let again = write_zip_unique(&dir, 42, &entries).unwrap();
         assert_ne!(path, again);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_data_logs_bundles_stalls_and_crashes_from_root_and_title_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "victory-ziplogs-stalls-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let title_dir = dir.join("7952987A");
+        fs::create_dir_all(&title_dir).unwrap();
+        fs::write(
+            dir.join("stalls.log"),
+            r"stall in C:\Users\Example\AppData\Local\victory",
+        )
+        .unwrap();
+        fs::write(
+            title_dir.join("stalls.log"),
+            r"title stall in C:\Users\Example\data\7952987A",
+        )
+        .unwrap();
+        fs::write(
+            title_dir.join("crashes.log"),
+            r"crash in C:\Users\Example\data\7952987A",
+        )
+        .unwrap();
+
+        let mut entries = Vec::new();
+        add_data_logs(&mut entries, &dir);
+
+        let find = |name: &str| {
+            entries
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, b)| String::from_utf8(b.clone()).unwrap())
+        };
+        assert_eq!(
+            find("logs/stalls.log").as_deref(),
+            Some(r"stall in C:\Users\<user>\AppData\Local\victory")
+        );
+        assert_eq!(
+            find("logs/7952987A-stalls.log").as_deref(),
+            Some(r"title stall in C:\Users\<user>\data\7952987A")
+        );
+        assert_eq!(
+            find("logs/crashes.log").as_deref(),
+            Some(r"crash in C:\Users\<user>\data\7952987A")
+        );
+
+        // When only `<data_dir>\7952987A\stalls.log` exists, it is stored as `logs/stalls.log`.
+        fs::remove_file(dir.join("stalls.log")).unwrap();
+        let mut only_title = Vec::new();
+        add_data_logs(&mut only_title, &dir);
+        assert!(only_title.iter().any(|(n, _)| n == "logs/stalls.log"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

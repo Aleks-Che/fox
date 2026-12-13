@@ -23,16 +23,64 @@ pub(super) enum Kind {
 }
 
 /// The pads we know, by their USB ids (Sony `0x054c`): DualShock 4 v1
-/// (`0x05c4`) and v2 (`0x09cc`), DualSense (`0x0ce6`) and Edge (`0x0df2`).
+/// (`0x05c4`), v2 (`0x09cc`), DS4 wireless USB adapter (`0x0ba0`), DualSense
+/// (`0x0ce6`) and Edge (`0x0df2`).
 pub(super) fn kind(vid: u16, pid: u16) -> Option<Kind> {
     if vid != 0x054c {
         return None;
     }
     match pid {
-        0x05c4 | 0x09cc => Some(Kind::Ds4),
+        0x05c4 | 0x09cc | 0x0ba0 => Some(Kind::Ds4),
         0x0ce6 | 0x0df2 => Some(Kind::DualSense),
         _ => None,
     }
+}
+
+impl Kind {
+    /// Feature report carrying the pad's Bluetooth MAC address: `0x09` on
+    /// DualSense (USB & BT), `0x12` on DualShock 4 (USB).
+    #[cfg(any(windows, test))]
+    pub(super) const fn pairing_feature(self) -> u8 {
+        match self {
+            Kind::DualSense => 0x09,
+            Kind::Ds4 => 0x12,
+        }
+    }
+}
+
+/// The Bluetooth MAC address in a pairing feature report (`0x09` / `0x12`,
+/// bytes `1..7`), `None` when too short or all zeros.
+#[cfg(any(windows, test))]
+fn mac_from_pairing(pairing: &[u8]) -> Option<[u8; 6]> {
+    let mac: [u8; 6] = pairing.get(1..7)?.try_into().ok()?;
+    (mac != [0; 6]).then_some(mac)
+}
+
+/// The Bluetooth MAC address from the serial string Windows gives a Bluetooth
+/// HID device (12 hex digits, MSB first, separators allowed), returned in
+/// pairing-report byte order (LSB first).
+#[cfg(any(windows, test))]
+fn serial_mac(serial: &str) -> Option<[u8; 6]> {
+    let digits: Vec<u8> = serial
+        .bytes()
+        .filter(|c| !matches!(c, b':' | b'-'))
+        .map(|c| char::from(c).to_digit(16).map(|d| d as u8))
+        .collect::<Option<_>>()?;
+    if digits.len() != 12 {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    for (byte, pair) in mac.iter_mut().rev().zip(digits.chunks(2)) {
+        *byte = (pair[0] << 4) | pair[1];
+    }
+    (mac != [0; 6]).then_some(mac)
+}
+
+/// The DualShock 4 wireless USB adapter's report while no pad is paired with
+/// it: bit 2 of byte 31 of its 64-byte USB report (`hid-sony`).
+#[cfg(any(windows, test))]
+fn dongle_empty(report: &[u8]) -> bool {
+    report.len() >= 64 && report[0] == 0x01 && report[31] & 0x04 != 0
 }
 
 /// Windows can expose Bluetooth HID interfaces under the HID service UUID
@@ -267,12 +315,14 @@ fn claim_slot<'a>(
     Some(index)
 }
 
-/// The pads' device side: enumeration, one reader thread per pad, rumble,
-/// DualSense/DS4 adaptive triggers, light bar, player LEDs, and touchpad gestures.
+/// The pads' device side: background HID scan thread, USB+BT MAC twin
+/// deduplication, asleep BT rejection, one reader thread per pad, rumble,
+/// DualSense/DS4 adaptive triggers, light bar, 5-LED player indicators, and
+/// touchpad gestures (including world-map pan/pinch).
 #[cfg(windows)]
 pub(super) mod devices {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
     use std::time::{Duration, Instant};
 
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -283,7 +333,7 @@ pub(super) mod devices {
     use windows_sys::Win32::Devices::HumanInterfaceDevice::{
         GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_CAPS, HIDP_STATUS_SUCCESS,
         HidD_FreePreparsedData, HidD_GetAttributes, HidD_GetFeature, HidD_GetPreparsedData,
-        HidD_SetOutputReport, HidP_GetCaps,
+        HidD_GetSerialNumberString, HidD_SetOutputReport, HidP_GetCaps,
     };
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
@@ -299,9 +349,12 @@ pub(super) mod devices {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::super::{playstation, touchpad};
-    use super::{Kind, PadState, bluetooth_path, claim_slot, kind, parse};
+    use super::{
+        Kind, PadState, bluetooth_path, claim_slot, dongle_empty, kind, mac_from_pairing, parse,
+        serial_mac,
+    };
 
-    /// How often to look for pads plugged in or taken out.
+    /// How often the background HID scan thread checks for new/removed Sony pads.
     const ENUM_EVERY: Duration = Duration::from_secs(1);
     /// A reading older than this is a pad that stopped reporting (asleep or
     /// gone): the slot reads empty until a fresh one arrives.
@@ -322,13 +375,21 @@ pub(super) mod devices {
     struct ActiveHandle {
         id: u64,
         handle: usize,
+        path: String,
+        mac: Option<[u8; 6]>,
+        slot: Option<usize>,
         shared: Arc<Mutex<PadShared>>,
+        alive: Arc<AtomicBool>,
         releasing: bool,
     }
 
-    /// Open HID handles whose reader threads are still running, tracked globally
-    /// so [`stop_all`] can cancel reads and wait for exit trigger-release reports.
+    /// Open HID handles whose reader threads are still running, owned by the
+    /// background scan thread and queried non-blockingly by `Pads`.
     static ACTIVE_HANDLES: Mutex<Vec<ActiveHandle>> = Mutex::new(Vec::new());
+    /// Device paths already recognized as a second transport (USB vs BT) for an
+    /// open MAC address so we don't re-open and probe them every second; pruned
+    /// automatically when the path leaves or the primary transport disconnects.
+    static TWINS: Mutex<Vec<(String, [u8; 6])>> = Mutex::new(Vec::new());
     static RELEASED: Condvar = Condvar::new();
     static NEXT_PAD_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -338,26 +399,12 @@ pub(super) mod devices {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// One pad: its reader thread's latest reading and shared output targets.
-    /// The reader thread exclusively owns closing the HID handle after removing
-    /// itself from [`ACTIVE_HANDLES`].
-    struct Pad {
-        id: u64,
-        slot: Option<usize>,
-        kind: Kind,
-        bt: bool,
-        path: String,
-        shared: Arc<Mutex<PadShared>>,
-        alive: Arc<AtomicBool>,
-        reader: Option<std::thread::JoinHandle<()>>,
+    fn twins() -> std::sync::MutexGuard<'static, Vec<(String, [u8; 6])>> {
+        TWINS.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The lengths Windows gives this device's input, feature and output
-    /// reports (its top-level collection's), 0 for one that could not be
-    /// read. Over Bluetooth they are longer than the pad's own reports (547
-    /// bytes for a DualShock 4), and Windows refuses a read into a shorter
-    /// buffer: with a fixed 128-byte buffer the reader left at its first read
-    /// and the pad was found anew every second without giving a reading.
+    /// reports (its top-level collection's), 0 for one that could not be read.
     fn report_lengths(handle: HANDLE) -> (usize, usize, usize) {
         let mut data = 0;
         // SAFETY: our open handle and a writable out value.
@@ -379,32 +426,19 @@ pub(super) mod devices {
         )
     }
 
-    /// Whether a pad is connected over Bluetooth: its device path says so
-    /// (`bluetooth_path`: `BTHENUM` or the Bluetooth HID service's GUID), or
-    /// its input reports are longer than the 64 bytes these pads send over
-    /// USB, which catches a Bluetooth path of another form. Only for the Sony
-    /// pads `open` keeps (their USB reports are 64 bytes): another device with
-    /// longer reports is never asked.
+    /// Whether a pad is connected over Bluetooth.
     pub(super) fn bluetooth(path: &str, input_len: usize) -> bool {
         bluetooth_path(path) || input_len > 64
     }
 
     /// `report` as long as Windows wants an output report to be (zeros
     /// after the pad's own bytes, the Bluetooth CRC stays where it is).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn padded(mut report: Vec<u8>, output_len: usize) -> Vec<u8> {
         if report.len() < output_len {
             report.resize(output_len, 0);
         }
         report
-    }
-
-    /// Cancels pending I/O on one pad if its reader has not started its final release write.
-    fn cancel_pad(id: u64) {
-        let handles = active_handles();
-        if let Some(entry) = handles.iter().find(|e| e.id == id && !e.releasing) {
-            // SAFETY: `entry.handle` stays open until the reader removes itself from `ACTIVE_HANDLES`.
-            unsafe { CancelIoEx(entry.handle as HANDLE, std::ptr::null()) };
-        }
     }
 
     /// Stops rumble motors and releases DualSense adaptive triggers (`0x05`) on
@@ -419,6 +453,7 @@ pub(super) mod devices {
         }
         let cancel_waiting = |handles: &mut Vec<ActiveHandle>| {
             for entry in handles.iter_mut() {
+                entry.alive.store(false, Ordering::Relaxed);
                 entry
                     .shared
                     .lock()
@@ -447,36 +482,44 @@ pub(super) mod devices {
         true
     }
 
-    impl Drop for Pad {
-        fn drop(&mut self) {
-            self.alive.store(false, Ordering::Relaxed);
-            cancel_pad(self.id);
-            if let Some(reader) = self.reader.take() {
-                let _ = reader.join();
-            }
-        }
+    /// Starts the dedicated background Sony HID scanner thread once so `SetupDi`
+    /// enumeration, `CreateFileW`, and feature report probes never stall the
+    /// 8 ms GameInput poll thread.
+    fn ensure_scan_thread() {
+        static STARTED: OnceLock<()> = OnceLock::new();
+        STARTED.get_or_init(|| {
+            let _ = std::thread::Builder::new()
+                .name("victory-hid-scan".into())
+                .spawn(|| {
+                    while !playstation::is_releasing() {
+                        scan_once();
+                        std::thread::sleep(ENUM_EVERY);
+                    }
+                });
+        });
     }
 
     #[derive(Default)]
-    pub(in crate::modules::gameinput) struct Pads {
-        pads: Vec<Pad>,
-        enumerated: Option<Instant>,
-    }
+    pub(in crate::modules::gameinput) struct Pads;
 
     impl Pads {
-        /// The pad in `slot`, `None` while the slot is empty. Sony pads
-        /// take the slots XInput leaves free, in enumeration order.
+        /// The pad in `slot`, `None` while the slot is empty. Reads purely from
+        /// shared memory updated by the background reader threads (zero HID I/O
+        /// or device enumeration on the poll thread).
         pub(in crate::modules::gameinput) fn pad(&mut self, slot: usize) -> Option<PadState> {
-            self.enumerate();
-            let index = claim_slot(self.pads.iter_mut().map(|pad| &mut pad.slot), slot)?;
-            let pad = &self.pads[index];
-            let mut shared = pad.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            shared.slot = Some(slot);
-            let (mut state, at) = shared.state?;
+            ensure_scan_thread();
+            let shared = {
+                let mut handles = active_handles();
+                let index = claim_slot(handles.iter_mut().map(|h| &mut h.slot), slot)?;
+                Arc::clone(&handles[index].shared)
+            };
+            let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            s.slot = Some(slot);
+            let (mut state, at) = s.state?;
             if at.elapsed().as_millis() > STALE_MS {
                 return None;
             }
-            if let Some((buttons, expires)) = shared.touch_pulse
+            if let Some((buttons, expires)) = s.touch_pulse
                 && Instant::now() < expires
             {
                 state.buttons |= buttons;
@@ -486,99 +529,148 @@ pub(super) mod devices {
 
         /// An XInput device has taken this slot; the HID device can move to a free one.
         pub(in crate::modules::gameinput) fn release_slot(&mut self, slot: usize) {
-            if let Some(pad) = self.pads.iter_mut().find(|pad| pad.slot == Some(slot)) {
-                pad.slot = None;
-                pad.shared
+            let shared = {
+                let mut handles = active_handles();
+                handles
+                    .iter_mut()
+                    .find(|h| h.slot == Some(slot))
+                    .map(|h| {
+                        h.slot = None;
+                        Arc::clone(&h.shared)
+                    })
+            };
+            if let Some(shared) = shared {
+                shared
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .slot = None;
             }
         }
 
+        /// Releases every claimed HID slot (e.g. when `HidPadsMode::Auto` stands
+        /// aside for an active XInput remapper) and zeroes their pending rumble.
+        pub(in crate::modules::gameinput) fn release_all_slots(&mut self) {
+            let shareds: Vec<Arc<Mutex<PadShared>>> = {
+                let mut handles = active_handles();
+                handles
+                    .iter_mut()
+                    .filter_map(|h| {
+                        h.slot.take()?;
+                        Some(Arc::clone(&h.shared))
+                    })
+                    .collect()
+            };
+            for shared in shareds {
+                let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                s.slot = None;
+                s.rumble = (0, 0);
+            }
+        }
+
         /// Motor speeds (`low` = heavy left, `high` = light right, 0..=65535) to
         /// the pad in `slot`; the pad's reader thread writes the report asynchronously.
         pub(in crate::modules::gameinput) fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            let Some(pad) = self.pads.iter_mut().find(|pad| pad.slot == Some(slot)) else {
-                return;
-            };
-            if !pad.alive.load(Ordering::Relaxed) {
-                return;
-            }
-            pad.shared
+            rumble_slot(slot, low, high);
+        }
+    }
+
+    /// Sets motor speeds on the active Sony HID pad currently mapped to `slot`
+    /// without needing to lock the GameInput `Source`.
+    pub(in crate::modules::gameinput) fn rumble_slot(slot: usize, low: u16, high: u16) {
+        let shared = {
+            let handles = active_handles();
+            handles
+                .iter()
+                .find(|h| h.slot == Some(slot) && h.alive.load(Ordering::Relaxed))
+                .map(|h| Arc::clone(&h.shared))
+        };
+        if let Some(shared) = shared {
+            shared
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .rumble = (low, high);
         }
+    }
 
-        /// Look for new pads, drop the ones whose reader has left.
-        fn enumerate(&mut self) {
-            self.pads.retain(|p| p.alive.load(Ordering::Relaxed));
+    /// Returns `true` if `slot` is currently claimed by an active Sony HID pad.
+    pub(in crate::modules::gameinput) fn slot_is_playstation(slot: usize) -> bool {
+        active_handles()
+            .iter()
+            .any(|h| h.slot == Some(slot) && h.alive.load(Ordering::Relaxed))
+    }
+
+    fn enumerate_sony_paths() -> Vec<String> {
+        let mut paths = Vec::new();
+        // SAFETY: the HID interface class, present devices only.
+        let set = unsafe {
+            SetupDiGetClassDevsW(
+                &GUID_DEVINTERFACE_HID,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+            )
+        };
+        if set == INVALID_HANDLE_VALUE as isize {
+            return paths;
+        }
+        for index in 0.. {
+            let mut iface = SP_DEVICE_INTERFACE_DATA {
+                cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: the set and a sized interface datum.
+            if unsafe {
+                SetupDiEnumDeviceInterfaces(
+                    set,
+                    std::ptr::null(),
+                    &GUID_DEVINTERFACE_HID,
+                    index,
+                    &mut iface,
+                )
+            } == 0
+            {
+                break;
+            }
+            let Some(path) = path_of(set, &iface) else {
+                continue;
+            };
+            if path.to_ascii_lowercase().contains("054c") {
+                paths.push(path);
+            }
+        }
+        // SAFETY: the set we made.
+        unsafe { SetupDiDestroyDeviceInfoList(set) };
+        paths
+    }
+
+    /// Background scan pass: prunes stale twin entries, opens newly awake Sony
+    /// pads with USB+BT MAC deduplication, and keeps `CONNECTED_NOW` synced.
+    fn scan_once() {
+        if playstation::is_releasing() {
+            return;
+        }
+        let paths = enumerate_sony_paths();
+        {
+            let handles = active_handles();
+            // A twin whose primary transport went away can now open seamlessly.
+            twins().retain(|(path, mac)| {
+                paths.contains(path) && handles.iter().any(|h| h.mac == Some(*mac))
+            });
+        }
+        for path in paths {
             if playstation::is_releasing() {
                 return;
             }
-            if self.enumerated.is_some_and(|at| at.elapsed() < ENUM_EVERY) {
-                return;
+            if active_handles().iter().any(|h| h.path == path)
+                || twins().iter().any(|(twin, _)| *twin == path)
+            {
+                continue;
             }
-            self.enumerated = Some(Instant::now());
-            // SAFETY: the HID interface class, present devices only.
-            let set = unsafe {
-                SetupDiGetClassDevsW(
-                    &GUID_DEVINTERFACE_HID,
-                    std::ptr::null(),
-                    std::ptr::null_mut(),
-                    DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
-                )
-            };
-            if set == INVALID_HANDLE_VALUE as isize {
-                return;
-            }
-            for index in 0.. {
-                let mut iface = SP_DEVICE_INTERFACE_DATA {
-                    cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
-                    ..Default::default()
-                };
-                // SAFETY: the set and a sized interface datum.
-                if unsafe {
-                    SetupDiEnumDeviceInterfaces(
-                        set,
-                        std::ptr::null(),
-                        &GUID_DEVINTERFACE_HID,
-                        index,
-                        &mut iface,
-                    )
-                } == 0
-                {
-                    break;
-                }
-                let Some(path) = path_of(set, &iface) else {
-                    continue;
-                };
-                // Sony's vendor id is in the device path (USB `vid_054c`,
-                // Bluetooth `vid&0002054c`): every other HID device (keyboards,
-                // mice, headsets) is passed over without being opened, which
-                // this once-a-second look would otherwise do to each of them.
-                if !path.to_ascii_lowercase().contains("054c") {
-                    continue;
-                }
-                if self.pads.iter().any(|p| p.path == path) {
-                    continue;
-                }
-                if let Some(pad) = open(&path) {
-                    // Said once a path a run: a pad whose reader stops is opened again at the next
-                    // look, once a second, and was logged each time.
-                    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-                    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-                    if !said.contains(&path) {
-                        said.push(path.clone());
-                        tracing::info!(path = %path, kind = ?pad.kind, bt = pad.bt, "a Sony pad on raw HID");
-                    }
-                    drop(said);
-                    self.pads.push(pad);
-                }
-            }
-            // SAFETY: the set we made.
-            unsafe { SetupDiDestroyDeviceInfoList(set) };
+            open_and_register(&path);
         }
+        // Keep `CONNECTED_NOW` strictly synced to actually open/awake pads.
+        let open_count = active_handles().len();
+        playstation::on_pad_count_changed(open_count);
     }
 
     /// Writes one HID output report using overlapped `WriteFile` (with `WRITE_MS`
@@ -637,6 +729,33 @@ pub(super) mod devices {
             }
         }
         false
+    }
+
+    /// Reads the pad's Bluetooth MAC address for USB+BT twin deduplication:
+    /// feature `0x09` on DualSense (USB/BT), feature `0x12` on DS4 USB, and
+    /// `HidD_GetSerialNumberString` on DS4 BT.
+    fn read_mac(handle: HANDLE, kind: Kind, bt: bool, feature_len: usize) -> Option<[u8; 6]> {
+        if kind == Kind::Ds4 && bt {
+            let mut serial = [0u16; 128];
+            // SAFETY: open HID handle and writable wide-string buffer of exact byte length.
+            let ok = unsafe {
+                HidD_GetSerialNumberString(
+                    handle,
+                    serial.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&serial) as u32,
+                )
+            };
+            let end = serial.iter().position(|&c| c == 0).unwrap_or(serial.len());
+            return ok
+                .then(|| serial_mac(&String::from_utf16_lossy(&serial[..end])))
+                .flatten();
+        }
+        let len = feature_len.max(16);
+        let mut buf = vec![0u8; len];
+        buf[0] = kind.pairing_feature();
+        // SAFETY: open HID handle and writable feature buffer of length `len`.
+        let ok = unsafe { HidD_GetFeature(handle, buf.as_mut_ptr().cast(), len as u32) };
+        ok.then(|| mac_from_pairing(&buf)).flatten()
     }
 
     /// The device path of one interface, `None` when it cannot be read.
@@ -699,14 +818,11 @@ pub(super) mod devices {
         playstation::on_pad_count_changed(remaining);
     }
 
-    /// Open one HID device; `None` when it is not a Sony pad we know or
-    /// cannot be opened. A Bluetooth pad is asked for its full reports (the
-    /// feature read switches the DualShock from the minimal report; the
-    /// DualSense starts reporting full `0x31` frames after calibration + output).
-    fn open(path: &str) -> Option<Pad> {
+    /// Opens one Sony HID device, probes asleep BT pads *before* registering,
+    /// deduplicates USB+BT twins by MAC address, and spawns its reader thread.
+    fn open_and_register(path: &str) {
         let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
-        // SAFETY: a null-terminated path; shared read/write, overlapped I/O so
-        // reads and writes time out cleanly and cancel promptly on exit.
+        // SAFETY: null-terminated path; overlapped I/O so reads/writes time out cleanly.
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -719,7 +835,7 @@ pub(super) mod devices {
             )
         };
         if handle == INVALID_HANDLE_VALUE {
-            return None;
+            return;
         }
         let mut attrs = HIDD_ATTRIBUTES {
             Size: std::mem::size_of::<HIDD_ATTRIBUTES>() as u32,
@@ -729,20 +845,33 @@ pub(super) mod devices {
         let ok = unsafe { HidD_GetAttributes(handle, &mut attrs) };
         let kind = ok.then(|| kind(attrs.VendorID, attrs.ProductID)).flatten();
         let Some(kind) = kind else {
-            // SAFETY: our handle, not a pad we know.
             unsafe { CloseHandle(handle) };
-            return None;
+            return;
         };
+        let dongle = attrs.ProductID == playstation::DONGLE_PID;
         let (input_len, feature_len, output_len) = report_lengths(handle);
         let bt = bluetooth(path, input_len);
         let sony = playstation::Sony::from(kind);
+
+        // P0 fix: a paired-but-asleep Bluetooth pad (or empty DS4 dongle) is still
+        // listed by SetupDi but does not answer feature probes. Close and skip it
+        // BEFORE registering or calling `playstation::on_pad_connected()` so it
+        // never flips an active Xbox pad onto PS5 curves.
+        if (bt || dongle) && !request_full_reports(handle, kind, feature_len) {
+            tracing::debug!(
+                path,
+                ?kind,
+                bt,
+                dongle,
+                "Sony HID pad listed but not answering; skipping"
+            );
+            unsafe { CloseHandle(handle) };
+            return;
+        }
+
+        // P0 fix: read Bluetooth MAC address and deduplicate USB+BT twins.
+        let mac = read_mac(handle, kind, bt, feature_len);
         if bt {
-            if !request_full_reports(handle, kind, feature_len) {
-                tracing::debug!(
-                    path,
-                    "a Sony pad gave no calibration/firmware feature; reading on"
-                );
-            }
             // One initial zero output report starts Bluetooth reporting on DualSense/DS4.
             let init = playstation::output_report(
                 sony,
@@ -758,6 +887,7 @@ pub(super) mod devices {
             // SAFETY: open handle and buffer sized to `output_len`.
             let _ = unsafe { HidD_SetOutputReport(handle, init.as_ptr().cast(), init.len() as u32) };
         }
+
         let id = NEXT_PAD_ID.fetch_add(1, Ordering::Relaxed);
         let shared = Arc::new(Mutex::new(PadShared::default()));
         let alive = Arc::new(AtomicBool::new(true));
@@ -766,63 +896,75 @@ pub(super) mod devices {
             let mut handles = active_handles();
             if playstation::is_releasing() {
                 drop(handles);
-                // SAFETY: handle was just opened and never exposed.
                 unsafe { CloseHandle(handle) };
-                return None;
+                return;
+            }
+            if let Some(m) = mac
+                && handles.iter().any(|h| h.mac == Some(m))
+            {
+                drop(handles);
+                tracing::info!(
+                    path,
+                    ?kind,
+                    bt,
+                    "Sony pad already open over its other transport (MAC match); skipping twin"
+                );
+                twins().push((path.to_string(), m));
+                unsafe { CloseHandle(handle) };
+                return;
             }
             handles.push(ActiveHandle {
                 id,
                 handle: handle_num,
+                path: path.to_string(),
+                mac,
+                slot: None,
                 shared: Arc::clone(&shared),
+                alive: Arc::clone(&alive),
                 releasing: false,
             });
         }
-        playstation::on_pad_connected();
-        let reader = {
-            let (shared, alive) = (Arc::clone(&shared), Arc::clone(&alive));
-            let spawned = std::thread::Builder::new().name("hid-pad".into()).spawn(move || {
-                run_reader(
-                    handle_num as HANDLE,
-                    id,
-                    kind,
-                    sony,
-                    bt,
-                    input_len,
-                    feature_len,
-                    output_len,
-                    shared,
-                    alive,
-                );
-            });
-            match spawned {
-                Ok(reader) => reader,
-                Err(e) => {
-                    tracing::warn!(error = %e, path, "no reader thread for a Sony pad");
-                    unregister_pad(id);
-                    // SAFETY: our handle, no reader was started.
-                    unsafe { CloseHandle(handle) };
-                    return None;
-                }
+
+        {
+            static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+            if !said.contains(&path.to_string()) {
+                said.push(path.to_string());
+                tracing::info!(path, ?kind, bt, dongle, "Sony pad connected on raw HID");
             }
-        };
-        Some(Pad {
-            id,
-            slot: None,
-            kind,
-            bt,
-            path: path.to_string(),
-            shared,
-            alive,
-            reader: Some(reader),
-        })
+        }
+        playstation::on_pad_connected();
+
+        let spawned = std::thread::Builder::new().name("hid-pad".into()).spawn(move || {
+            run_reader(
+                handle_num as HANDLE,
+                id,
+                kind,
+                sony,
+                bt,
+                dongle,
+                input_len,
+                feature_len,
+                output_len,
+                shared,
+                alive,
+            );
+        });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, path, "no reader thread for a Sony pad");
+            unregister_pad(id);
+            unsafe { CloseHandle(handle) };
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_reader(
         handle: HANDLE,
         id: u64,
         kind: Kind,
         sony: playstation::Sony,
         bt: bool,
+        dongle: bool,
         input_len: usize,
         feature_len: usize,
         output_len: usize,
@@ -841,18 +983,21 @@ pub(super) mod devices {
         let mut tracker = touchpad::TouchpadTracker::new();
         let mut seq = 0u8;
         let mut sent_rumble = (0u16, 0u16);
-        let mut sent_triggers = playstation::Triggers::default();
+        // Initialize sent_triggers as dirty (`0xFF`) so the first report always
+        // clears stale trigger resistance left behind by a prior game/crash (#1285).
+        let mut sent_triggers = playstation::Triggers {
+            left: [0xFF; 11],
+            right: [0xFF; 11],
+        };
         let mut sent_lightbar: Option<[u8; 3]> = None;
         let mut sent_leds: Option<u8> = None;
         let mut write_failed = false;
 
-        // If adaptive triggers are opted in, clear any leftover resistance from a
-        // previous crashed session before the title sets new effects.
-        if sony == playstation::Sony::DualSense
-            && output_len > 0
-            && playstation::triggers_enabled()
-        {
-            let clear = playstation::release_report(sony, bt, output_len, false, false);
+        // Unconditionally clear stale DualSense adaptive triggers (`0x05`) on open,
+        // even when `triggers_enabled()` is false (#1285).
+        if sony == playstation::Sony::DualSense && output_len > 0 {
+            let clear = playstation::release_report_with_seq(sony, bt, output_len, false, false, seq);
+            seq = (seq + 1) & 0x0F;
             let _ = write_report(handle, write_event, &clear);
         }
 
@@ -955,7 +1100,7 @@ pub(super) mod devices {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .touch_pulse = None;
-                if bt && !request_full_reports(handle, kind, feature_len) {
+                if (bt || dongle) && !request_full_reports(handle, kind, feature_len) {
                     // SAFETY: cancel and drain before leaving loop.
                     unsafe {
                         CancelIoEx(handle, &overlapped);
@@ -966,7 +1111,12 @@ pub(super) mod devices {
             }
 
             let report = &buf[..got as usize];
-            if let Some(mut parsed) = parse(kind, bt, report) {
+            if dongle && dongle_empty(report) {
+                tracker.reset();
+                let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                s.state = None;
+                s.touch_pulse = None;
+            } else if let Some(mut parsed) = parse(kind, bt, report) {
                 let now = Instant::now();
                 let mut pulse_update: Option<Option<(u32, Instant)>> = None;
                 if touchpad_mode != touchpad::TouchpadMode::Off {
@@ -1012,19 +1162,20 @@ pub(super) mod devices {
         if let Some(entry) = active_handles().iter_mut().find(|e| e.id == id) {
             entry.releasing = true;
         }
-        let had_active_output = sent_rumble != (0, 0)
-            || sent_triggers.left[0] != 0
-            || sent_triggers.right[0] != 0
+        // Unconditionally release DualSense adaptive triggers (`0x05`) on exit /
+        // disconnect even when `triggers_enabled()` is false (#1285).
+        let should_release = sony == playstation::Sony::DualSense
+            || sent_rumble != (0, 0)
             || sent_lightbar.is_some()
-            || sent_leds.is_some()
-            || (sony == playstation::Sony::DualSense && playstation::triggers_enabled());
-        if had_active_output && output_len > 0 {
-            let release = playstation::release_report(
+            || sent_leds.is_some();
+        if should_release && output_len > 0 {
+            let release = playstation::release_report_with_seq(
                 sony,
                 bt,
                 output_len,
                 sent_lightbar.is_some(),
                 sent_leds.is_some(),
+                seq,
             );
             let _ = write_report(handle, write_event, &release);
         }
@@ -1280,10 +1431,37 @@ mod tests {
     fn only_sony_pads_we_know_are_taken() {
         assert_eq!(kind(0x054c, 0x05c4), Some(Kind::Ds4));
         assert_eq!(kind(0x054c, 0x09cc), Some(Kind::Ds4));
+        assert_eq!(kind(0x054c, 0x0ba0), Some(Kind::Ds4)); // DS4 wireless USB adapter
         assert_eq!(kind(0x054c, 0x0ce6), Some(Kind::DualSense));
         assert_eq!(kind(0x054c, 0x0df2), Some(Kind::DualSense));
-        assert_eq!(kind(0x054c, 0x0ba0), None); // the wireless dongle
         assert_eq!(kind(0x045e, 0x028e), None); // an Xbox pad
+    }
+
+    #[test]
+    fn mac_and_dongle_empty_helpers_validate_bytes() {
+        assert_eq!(
+            mac_from_pairing(&[0x09, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00]),
+            Some([0x66, 0x55, 0x44, 0x33, 0x22, 0x11])
+        );
+        assert_eq!(mac_from_pairing(&[0x09, 0, 0, 0, 0, 0, 0]), None);
+        assert_eq!(mac_from_pairing(&[0x09, 1, 2, 3]), None);
+        assert_eq!(
+            serial_mac("11:22:33:44:55:66"),
+            Some([0x66, 0x55, 0x44, 0x33, 0x22, 0x11])
+        );
+        assert_eq!(
+            serial_mac("112233445566"),
+            Some([0x66, 0x55, 0x44, 0x33, 0x22, 0x11])
+        );
+        assert_eq!(serial_mac("00:00:00:00:00:00"), None);
+        assert_eq!(serial_mac("not-a-mac"), None);
+
+        let mut report = [0u8; 64];
+        report[0] = 0x01;
+        assert!(!dongle_empty(&report));
+        report[31] = 0x04;
+        assert!(dongle_empty(&report));
+        assert!(!dongle_empty(&report[..32]));
     }
 
     #[test]
@@ -1328,7 +1506,7 @@ mod tests {
     #[test]
     #[ignore = "needs a pad"]
     fn connected_sony_pads() {
-        let mut pads = devices::Pads::default();
+        let mut pads = devices::Pads;
         let mut seen = 0;
         for _ in 0..100 {
             if let Some(state) = pads.pad(0) {

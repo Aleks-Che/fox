@@ -378,6 +378,14 @@ pub(crate) struct HostHeap {
     placed: std::sync::Arc<Mutex<Spans>>,
 }
 
+impl Drop for HostHeap {
+    fn drop(&mut self) {
+        // Evict this heap's raw address from `memory::MEMORY`'s per-heap UAV cache
+        // so slab reuse cannot alias stale `(base, made)` entries (#1836).
+        crate::memory::forget_heap(self);
+    }
+}
+
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
 /// texture code, which has no heap at hand ([`next_start`],
 /// [`first_viewed`]).
@@ -6016,11 +6024,22 @@ impl HostHeap {
         out
     }
 
+    /// Makes host slot `index` from the record the title has at `handle` again
+    /// even if its normalized key matches what was previously mirrored (e.g., a
+    /// placed texture re-aliased at the same GPU address and shape).
+    pub(crate) fn remake(&self, index: u32, handle: u64) {
+        let _ = self.mirror_inner(index, handle, false, true);
+    }
+
     /// Makes host slot `index` from the record the title has at `handle`
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
+        self.mirror_inner(index, handle, for_draw, false)
+    }
+
+    fn mirror_inner(&self, index: u32, handle: u64, for_draw: bool, force: bool) -> Option<View> {
         if self.split.is_some() && index >= self.count {
             self.title_reaches(index);
             if let Some(split) = &self.split
@@ -6052,7 +6071,8 @@ impl HostHeap {
         // asks, from five recording threads, behind one lock while another
         // held it to make a descriptor (15 % of a recording thread's time in
         // the opening, profile cpu-1).
-        if tag == VIEW_TAG
+        if !force
+            && tag == VIEW_TAG
             && quick_mirror()
             && self.quick.get(index as usize).is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
             && let Some(view) = view_at(i, generation)
@@ -6076,7 +6096,7 @@ impl HostHeap {
             }
             return None;
         };
-        if shown != key {
+        if force || shown != key {
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -6190,7 +6210,7 @@ impl HostHeap {
                 None => {
                     let wanted = null_kind_for(&view);
                     let kind = self.null_kind.get(index as usize).map(|k| k.load(std::sync::atomic::Ordering::Relaxed));
-                    if null_mirror_skip(view_mirror(), index < self.count, shown, wanted, kind) {
+                    if !force && null_mirror_skip(view_mirror(), index < self.count, shown, wanted, kind) {
                         // The slot holds this very null already: neither the
                         // driver call nor the staging copy is made again.
                         skip_put = true;
@@ -6636,6 +6656,15 @@ fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
                 return None;
             }
             let host = host()?;
+            // Windows 10 inbox WARP (`d3d10warp.dll` 10.0.19041) stores a
+            // self-pointer (`slot + 0x30`) inside a CBV descriptor and
+            // `CopyDescriptorsSimple` copies it verbatim without rebasing:
+            // reusing a thread-local CPU staging slot overwrites the address
+            // of every previously copied CBV. Create views in place on software
+            // adapters unless `VICTORY_VIEW_COPY=1` was explicitly forced.
+            if host.is_software() && std::env::var_os("VICTORY_VIEW_COPY").as_deref() != Some(std::ffi::OsStr::new("1")) {
+                return None;
+            }
             let make = |kind: D3D12_DESCRIPTOR_HEAP_TYPE| -> Option<ID3D12DescriptorHeap> {
                 // SAFETY: plain heap creation.
                 unsafe {
@@ -7765,11 +7794,11 @@ fn make_twinned_ex(
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let desc = crate::mip_bias::adjust(unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
-            };
+            });
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(MadeView {
@@ -7780,7 +7809,7 @@ fn make_twinned_ex(
             })
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let desc = crate::mip_bias::adjust_console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some(MadeView {

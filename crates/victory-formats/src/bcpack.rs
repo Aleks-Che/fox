@@ -259,6 +259,13 @@ fn with_scratch<R>(f: impl FnOnce(&mut Scratch) -> R) -> R {
 /// The format's constant tables.
 pub struct Tables {
     models: Box<[ModelTable; MODELS]>,
+    /// AVX2 Phase 3 rANS lookup tables (ported from VODKA / LarpCity, GPL-3.0-or-later).
+    #[cfg(target_arch = "x86_64")]
+    simd_start_m1_bias: Box<[[u16; 8]; MODELS]>,
+    #[cfg(target_arch = "x86_64")]
+    simd_start_freq: Box<[u32; MODELS * 16]>,
+    #[cfg(target_arch = "x86_64")]
+    simd_recip: Box<[u32; MODELS * 16]>,
     /// Pre-positioned 2x2 quad masks (`bits 0..4` and `bits 8..12`) for BC1/BC3c.
     rank1_quad: [u16; 256],
     /// Pre-packed 2x3-bit pair masks (`bits 0..6`) for BC3a/BC4/BC5.
@@ -405,6 +412,12 @@ impl Tables {
         }
         let mut r = Reader(bytes);
         let mut models = alloc_boxed_array::<ModelTable, MODELS>();
+        #[cfg(target_arch = "x86_64")]
+        let mut simd_start_m1_bias = alloc_boxed_array::<[u16; 8], MODELS>();
+        #[cfg(target_arch = "x86_64")]
+        let mut simd_start_freq = alloc_boxed_array::<u32, { MODELS * 16 }>();
+        #[cfg(target_arch = "x86_64")]
+        let mut simd_recip = alloc_boxed_array::<u32, { MODELS * 16 }>();
 
         for m in 0..MODELS {
             let mut f = [0u32; BUCKETS];
@@ -455,6 +468,20 @@ impl Tables {
             for (window, b) in mt.window.iter_mut().enumerate() {
                 let first = (window as u32) << 8;
                 *b = st[1..].iter().filter(|&&s| s <= first).count() as u8;
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                for k in 0..8 {
+                    simd_start_m1_bias[m][k] = ((st[k + 1] - 1) as u16) ^ 0x8000;
+                }
+                let base = m << 4;
+                // Bucket 0: effective start = 1, effective freq = f[0] - 1, recip = 0.
+                simd_start_freq[base] = 1 | ((f[0] - 1) << 16);
+                simd_recip[base] = 0;
+                for b in 1..used {
+                    simd_start_freq[base + b] = st[b] | (f[b] << 16);
+                    simd_recip[base + b] = if f[b] == 1 { 1 } else { rec[b] as u32 };
+                }
             }
         }
 
@@ -556,6 +583,12 @@ impl Tables {
 
         Ok(Tables {
             models,
+            #[cfg(target_arch = "x86_64")]
+            simd_start_m1_bias,
+            #[cfg(target_arch = "x86_64")]
+            simd_start_freq,
+            #[cfg(target_arch = "x86_64")]
+            simd_recip,
             rank1_quad,
             rank3a_pair,
             rank3c_quad,
@@ -758,8 +791,14 @@ impl Lane {
 
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
-    use super::{Error, LOW, Lane, ModelTable, NONE, ROUND_BYTES, Tables};
+    use super::{Error, LOW, Lane, NONE, ROUND_BYTES, Tables};
     use std::arch::x86_64::*;
+
+    #[repr(C, align(64))]
+    struct Align64<T>(T);
+
+    /// Base symbol of each bucket: `[0, 1, 2, 4, 8, 16, 32, 64, 128, ...]`.
+    const BASE_SYM_LUT: [u8; 16] = [0, 1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0];
 
     /// For each 8-bit mask `m`, `SCATTER_SHUF[m][j]` is the byte index `0..popcnt(m)`
     /// for bit `j` if set, or `0x80` (zero in `pshufb`) if clear.
@@ -775,6 +814,24 @@ mod avx2 {
                     idx += 1;
                 }
                 bit += 1;
+            }
+            m += 1;
+        }
+        table
+    };
+
+    /// For each 8-bit mask `m`, `EXPAND_BLEND[m][i]` is `0xFF` when bit `i` is
+    /// set and `0x00` when clear (for `vblendvb` / byte masking).
+    const EXPAND_BLEND: [[u8; 8]; 256] = {
+        let mut table = [[0u8; 8]; 256];
+        let mut m = 0usize;
+        while m < 256 {
+            let mut i = 0usize;
+            while i < 8 {
+                if (m >> i) & 1 != 0 {
+                    table[m][i] = 0xff;
+                }
+                i += 1;
             }
             m += 1;
         }
@@ -808,10 +865,63 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     #[inline]
     unsafe fn mask16_to_epi8(m: u32) -> __m128i {
-        let shuf = _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
-        let v = _mm_shuffle_epi8(_mm_cvtsi32_si128(m as i32), shuf);
-        let bits = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
-        _mm_cmpeq_epi8(_mm_and_si128(v, bits), bits)
+        _mm_set_epi64x(
+            u64::from_le_bytes(EXPAND_BLEND[((m >> 8) & 0xff) as usize]) as i64,
+            u64::from_le_bytes(EXPAND_BLEND[(m & 0xff) as usize]) as i64,
+        )
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn mask16_to_u32_lo_hi(m: u16) -> (__m256i, __m256i) {
+        let b = unsafe { mask16_to_epi8(u32::from(m)) };
+        let lo = _mm256_cvtepi8_epi32(b);
+        let hi = _mm256_cvtepi8_epi32(_mm_srli_si128::<8>(b));
+        (lo, hi)
+    }
+
+    /// 8-wide AVX2 rANS symbol decode (ported from VODKA / LarpCity, GPL-3.0-or-later).
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn avx2_decode_half(
+        x_cur: __m256i,
+        b32: __m256i,
+        model_shl4: __m256i,
+        sf_ptr: *const i32,
+        rc_ptr: *const i32,
+        v_0xffff: __m256i,
+        v_one: __m256i,
+    ) -> (__m256i, __m256i) {
+        let idx = _mm256_or_si256(model_shl4, b32);
+        let (sf, rc) = unsafe {
+            (
+                _mm256_i32gather_epi32::<4>(sf_ptr, idx),
+                _mm256_i32gather_epi32::<4>(rc_ptr, idx),
+            )
+        };
+
+        let slot = _mm256_and_si256(x_cur, v_0xffff);
+        let eff_start = _mm256_and_si256(sf, v_0xffff);
+        let eff_freq = _mm256_srli_epi32(sf, 16);
+        let offset = _mm256_sub_epi32(slot, eff_start);
+
+        let prod_even = _mm256_mul_epu32(offset, rc);
+        let prod_odd = _mm256_mul_epu32(
+            _mm256_srli_epi64(offset, 32),
+            _mm256_srli_epi64(rc, 32),
+        );
+        let q_even = _mm256_srli_epi64(prod_even, 32);
+        let q_mul = _mm256_blend_epi32::<0xAA>(q_even, prod_odd);
+        let unit_m = _mm256_cmpeq_epi32(rc, v_one);
+        let q = _mm256_blendv_epi8(q_mul, offset, unit_m);
+
+        // Algebraic identity mod 2^32:
+        // `(x >> 16) * f + (offset - q * f) == ((x >> 16) - q) * f + offset`.
+        let x_dec = _mm256_add_epi32(
+            _mm256_mullo_epi32(_mm256_sub_epi32(_mm256_srli_epi32(x_cur, 16), q), eff_freq),
+            offset,
+        );
+        (x_dec, q)
     }
 
     /// Runs payload-only fast rounds in AVX2 SoA form while every lane has
@@ -845,21 +955,30 @@ mod avx2 {
         debug_assert_eq!(STRIDE, LANES * PER);
 
         let full = (1u32 << LANES) - 1;
-        let mut xs = [0u32; 16];
-        let mut lefts = [0u32; 16];
-        let mut remaining = [0usize; 16];
+        let mut x_arr = [0u32; 16];
+        let mut left_arr = [u32::MAX; 16];
+        let mut rem_arr = [u32::MAX; 16];
+        let mut rem_excess = [0usize; 16];
+        let mut model_arr = [0u32; 16];
+        let mut lane_s = Align64([[0x7FFFu16; 16]; 8]);
         let mut latches = [0u8; 16];
         let mut outs = [0u8; 16];
-        let mut cur_model: [&ModelTable; 16] = [&t.models[0]; 16];
         let mut latch_mask = 0u32;
         let mut out_mask = 0u32;
 
         for j in 0..LANES {
             let lane = &lanes[j];
-            xs[j] = lane.x;
-            lefts[j] = lane.left;
-            remaining[j] = lane.remaining;
-            cur_model[j] = &t.models[usize::from(lane.model)];
+            x_arr[j] = lane.x;
+            left_arr[j] = lane.left;
+            let rem_cap = lane.remaining.min(u32::MAX as usize) as u32;
+            rem_arr[j] = rem_cap;
+            rem_excess[j] = lane.remaining - rem_cap as usize;
+            let model = usize::from(lane.model);
+            model_arr[j] = (model as u32) << 4;
+            let s = &t.simd_start_m1_bias[model];
+            for k in 0..8 {
+                lane_s.0[k][j] = s[k];
+            }
             if lane.latch >= 0 {
                 latches[j] = lane.latch as u8;
                 latch_mask |= 1u32 << j;
@@ -869,6 +988,28 @@ mod avx2 {
                 out_mask |= 1u32 << j;
             }
         }
+
+        let mut x_lo = unsafe { _mm256_loadu_si256(x_arr.as_ptr().cast()) };
+        let mut x_hi = unsafe { _mm256_loadu_si256(x_arr.as_ptr().add(8).cast()) };
+        let mut left_lo = unsafe { _mm256_loadu_si256(left_arr.as_ptr().cast()) };
+        let mut left_hi = unsafe { _mm256_loadu_si256(left_arr.as_ptr().add(8).cast()) };
+        let mut rem_lo = unsafe { _mm256_loadu_si256(rem_arr.as_ptr().cast()) };
+        let mut rem_hi = unsafe { _mm256_loadu_si256(rem_arr.as_ptr().add(8).cast()) };
+        let model_lo = unsafe { _mm256_loadu_si256(model_arr.as_ptr().cast()) };
+        let model_hi = unsafe { _mm256_loadu_si256(model_arr.as_ptr().add(8).cast()) };
+        let mut latch_bytes = unsafe { _mm_loadu_si128(latches.as_ptr().cast()) };
+        let mut out_bytes = unsafe { _mm_loadu_si128(outs.as_ptr().cast()) };
+        let (full_lo, full_hi) = unsafe { mask16_to_u32_lo_hi(full as u16) };
+
+        let v_zero = _mm256_setzero_si256();
+        let v_one = _mm256_set1_epi32(1);
+        let v_sign = _mm256_set1_epi32(0x8000_0000u32 as i32);
+        let v_low_bias = _mm256_set1_epi32((LOW ^ 0x8000_0000) as i32);
+        let v_0xffff = _mm256_set1_epi32(0xffff);
+        let v_8000 = _mm256_set1_epi16(0x8000u16 as i16);
+        let base_sym_lut = unsafe { _mm_loadu_si128(BASE_SYM_LUT.as_ptr().cast()) };
+        let sf_ptr: *const i32 = t.simd_start_freq.as_ptr().cast();
+        let rc_ptr: *const i32 = t.simd_recip.as_ptr().cast();
 
         let flat = records.as_flattened_mut();
         let flat_len = flat.len();
@@ -880,10 +1021,17 @@ mod avx2 {
 
         while src.len() - cur_src >= ROUND_BYTES {
             if rounds == 0 {
-                let mut min_r = usize::MAX;
-                for j in 0..LANES {
-                    min_r = min_r.min(lefts[j] as usize).min(remaining[j]);
-                }
+                let m8 = _mm256_min_epu32(
+                    _mm256_min_epu32(left_lo, left_hi),
+                    _mm256_min_epu32(rem_lo, rem_hi),
+                );
+                let m4 = _mm_min_epu32(
+                    _mm256_castsi256_si128(m8),
+                    _mm256_extracti128_si256::<1>(m8),
+                );
+                let m2 = _mm_min_epu32(m4, _mm_srli_si128::<8>(m4));
+                let m1 = _mm_min_epu32(m2, _mm_srli_si128::<4>(m2));
+                let min_r = (_mm_cvtsi128_si32(m1) as u32) as usize;
                 rounds = min_r.saturating_sub(1);
                 if rounds == 0 {
                     break;
@@ -925,11 +1073,7 @@ mod avx2 {
                 let new_hi = _mm_shuffle_epi8(src_hi_v, shuf_hi);
                 let new_latches = _mm_unpacklo_epi64(new_lo, new_hi);
                 let take_mask_v = unsafe { mask16_to_epi8(taken_mask) };
-                let old_latches = unsafe { _mm_loadu_si128(latches.as_ptr() as *const __m128i) };
-                let merged_latches = _mm_blendv_epi8(old_latches, new_latches, take_mask_v);
-                unsafe {
-                    _mm_storeu_si128(latches.as_mut_ptr() as *mut __m128i, merged_latches);
-                }
+                latch_bytes = _mm_blendv_epi8(latch_bytes, new_latches, take_mask_v);
                 latch_mask |= taken_mask;
             } else {
                 take_n = 0;
@@ -944,26 +1088,27 @@ mod avx2 {
             if emit_mask != 0 {
                 let block_base = (cur_pos / PER) * STRIDE;
                 let sub = cur_pos % PER;
-                let outs_v = unsafe { _mm_loadu_si128(outs.as_ptr() as *const __m128i) };
                 if PER == 1 {
                     if block_base + 16 <= flat_len {
                         let ptr = unsafe { flat.as_mut_ptr().add(block_base) as *mut __m128i };
                         let old = unsafe { _mm_loadu_si128(ptr) };
                         let em_v = unsafe { mask16_to_epi8(emit_mask) };
-                        let merged = _mm_blendv_epi8(old, outs_v, em_v);
+                        let merged = _mm_blendv_epi8(old, out_bytes, em_v);
                         unsafe { _mm_storeu_si128(ptr, merged) };
                     } else {
+                        let mut tmp = [0u8; 16];
+                        unsafe { _mm_storeu_si128(tmp.as_mut_ptr().cast(), out_bytes) };
                         let mut em = emit_mask;
                         while em != 0 {
                             let j = em.trailing_zeros() as usize;
                             em &= em - 1;
-                            flat[block_base + j] = outs[j];
+                            flat[block_base + j] = tmp[j];
                         }
                     }
                 } else if block_base + 32 <= flat_len {
                     let ptr = unsafe { flat.as_mut_ptr().add(block_base) as *mut __m256i };
                     let old = unsafe { _mm256_loadu_si256(ptr) };
-                    let mut vals = _mm256_cvtepu8_epi16(outs_v);
+                    let mut vals = _mm256_cvtepu8_epi16(out_bytes);
                     let mut em_v = _mm256_cvtepu8_epi16(unsafe { mask16_to_epi8(emit_mask) });
                     if sub != 0 {
                         vals = _mm256_slli_epi16(vals, 8);
@@ -972,88 +1117,161 @@ mod avx2 {
                     let merged = _mm256_blendv_epi8(old, vals, em_v);
                     unsafe { _mm256_storeu_si256(ptr, merged) };
                 } else {
+                    let mut tmp = [0u8; 16];
+                    unsafe { _mm_storeu_si128(tmp.as_mut_ptr().cast(), out_bytes) };
                     let mut em = emit_mask;
                     while em != 0 {
                         let j = em.trailing_zeros() as usize;
                         em &= em - 1;
-                        flat[block_base + j * PER + sub] = outs[j];
+                        flat[block_base + j * PER + sub] = tmp[j];
                     }
                 }
                 out_mask &= !emit_mask;
                 cur_slots |= emit_mask;
             }
 
-            // Phase 3: 2x-unrolled rANS refill + decode across active lanes.
-            let mut active = active_mask;
-            let mut refilled = 0u32;
-            let mut decoded = 0u32;
-            while active != 0 {
-                let j0 = active.trailing_zeros() as usize;
-                let bit0 = 1u32 << j0;
-                active &= active - 1;
+            // Phase 3: 2 x 8-wide AVX2 rANS refill + symbol decode across all active lanes.
+            let active_u16 = active_mask as u16;
+            if active_u16 != 0 {
+                let lt_lo = _mm256_cmpgt_epi32(v_low_bias, _mm256_xor_si256(x_lo, v_sign));
+                let lt_hi = _mm256_cmpgt_epi32(v_low_bias, _mm256_xor_si256(x_hi, v_sign));
+                let lt_low = (_mm256_movemask_ps(_mm256_castsi256_ps(lt_lo)) as u16)
+                    | ((_mm256_movemask_ps(_mm256_castsi256_ps(lt_hi)) as u16) << 8);
 
-                let mut x0 = xs[j0];
-                let rf0 = (x0 < LOW) & ((latch_mask & bit0) != 0);
-                let r0 = u32::from(rf0);
-                lefts[j0] -= r0;
-                if rf0 {
-                    x0 = (x0 << 8) | u32::from(latches[j0]);
-                }
-                refilled |= r0 << j0;
+                let consume = active_u16 & lt_low & (latch_mask as u16);
+                let (x_cur_lo, x_cur_hi) = if consume != 0 {
+                    let (cm_lo, cm_hi) = unsafe { mask16_to_u32_lo_hi(consume) };
+                    left_lo = _mm256_add_epi32(left_lo, cm_lo); // cm is -1 where set
+                    left_hi = _mm256_add_epi32(left_hi, cm_hi);
+                    let l_lo = _mm256_cvtepu8_epi32(latch_bytes);
+                    let l_hi = _mm256_cvtepu8_epi32(_mm_srli_si128::<8>(latch_bytes));
+                    let sh_lo = _mm256_or_si256(_mm256_slli_epi32(x_lo, 8), l_lo);
+                    let sh_hi = _mm256_or_si256(_mm256_slli_epi32(x_hi, 8), l_hi);
+                    latch_mask &= !u32::from(consume);
+                    (
+                        _mm256_blendv_epi8(x_lo, sh_lo, cm_lo),
+                        _mm256_blendv_epi8(x_hi, sh_hi, cm_hi),
+                    )
+                } else {
+                    (x_lo, x_hi)
+                };
 
-                if active != 0 {
-                    let j1 = active.trailing_zeros() as usize;
-                    let bit1 = 1u32 << j1;
-                    active &= active - 1;
+                let gt_lo = _mm256_cmpgt_epi32(_mm256_xor_si256(x_cur_lo, v_sign), v_low_bias);
+                let gt_hi = _mm256_cmpgt_epi32(_mm256_xor_si256(x_cur_hi, v_sign), v_low_bias);
+                let gt_low = (_mm256_movemask_ps(_mm256_castsi256_ps(gt_lo)) as u16)
+                    | ((_mm256_movemask_ps(_mm256_castsi256_ps(gt_hi)) as u16) << 8);
 
-                    let mut x1 = xs[j1];
-                    let rf1 = (x1 < LOW) & ((latch_mask & bit1) != 0);
-                    let r1 = u32::from(rf1);
-                    lefts[j1] -= r1;
-                    if rf1 {
-                        x1 = (x1 << 8) | u32::from(latches[j1]);
-                    }
-                    refilled |= r1 << j1;
+                let decode_mask = active_u16 & gt_low;
+                let carry_mask = consume & !decode_mask;
 
-                    if x0 > LOW {
-                        if x0 as u16 == 0 {
-                            return Err(Error("unused rANS slot"));
-                        }
-                        let (s0, nx0) = Lane::decode_symbol(cur_model[j0], x0);
-                        xs[j0] = nx0;
-                        outs[j0] = s0;
-                        remaining[j0] -= 1;
-                        decoded |= bit0;
-                    } else {
-                        xs[j0] = x0;
-                    }
-                    if x1 > LOW {
-                        if x1 as u16 == 0 {
-                            return Err(Error("unused rANS slot"));
-                        }
-                        let (s1, nx1) = Lane::decode_symbol(cur_model[j1], x1);
-                        xs[j1] = nx1;
-                        outs[j1] = s1;
-                        remaining[j1] -= 1;
-                        decoded |= bit1;
-                    } else {
-                        xs[j1] = x1;
-                    }
-                } else if x0 > LOW {
-                    if x0 as u16 == 0 {
+                if decode_mask != 0 {
+                    // Pack all 16 slots into one __m256i (16 x u16) for single-pass bucket search.
+                    let sl_lo = _mm256_and_si256(x_cur_lo, v_0xffff);
+                    let sl_hi = _mm256_and_si256(x_cur_hi, v_0xffff);
+                    let slot16 =
+                        _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(sl_lo, sl_hi));
+
+                    // Preserve VIctory's strict rANS unused-slot check (`x as u16 == 0`).
+                    let z16 = _mm256_cmpeq_epi16(slot16, v_zero);
+                    let z8 = _mm_packs_epi16(
+                        _mm256_castsi256_si128(z16),
+                        _mm256_extracti128_si256::<1>(z16),
+                    );
+                    if (decode_mask & (_mm_movemask_epi8(z8) as u16)) != 0 {
                         return Err(Error("unused rANS slot"));
                     }
-                    let (s0, nx0) = Lane::decode_symbol(cur_model[j0], x0);
-                    xs[j0] = nx0;
-                    outs[j0] = s0;
-                    remaining[j0] -= 1;
-                    decoded |= bit0;
-                } else {
-                    xs[j0] = x0;
+
+                    let slot_b = _mm256_xor_si256(slot16, v_8000);
+                    let c0 = unsafe {
+                        _mm256_cmpgt_epi16(slot_b, _mm256_load_si256(lane_s.0[0].as_ptr().cast()))
+                    };
+                    let c1 = unsafe {
+                        _mm256_cmpgt_epi16(slot_b, _mm256_load_si256(lane_s.0[1].as_ptr().cast()))
+                    };
+                    let c2 = unsafe {
+                        _mm256_cmpgt_epi16(slot_b, _mm256_load_si256(lane_s.0[2].as_ptr().cast()))
+                    };
+                    let c3 = unsafe {
+                        _mm256_cmpgt_epi16(slot_b, _mm256_load_si256(lane_s.0[3].as_ptr().cast()))
+                    };
+                    let c4 = unsafe {
+                        _mm256_cmpgt_epi16(slot_b, _mm256_load_si256(lane_s.0[4].as_ptr().cast()))
+                    };
+                    let c5 = unsafe {
+                        _mm256_cmpgt_epi16(slot_b, _mm256_load_si256(lane_s.0[5].as_ptr().cast()))
+                    };
+                    let c6 = unsafe {
+                        _mm256_cmpgt_epi16(slot_b, _mm256_load_si256(lane_s.0[6].as_ptr().cast()))
+                    };
+                    let c7 = unsafe {
+                        _mm256_cmpgt_epi16(slot_b, _mm256_load_si256(lane_s.0[7].as_ptr().cast()))
+                    };
+                    let s01 = _mm256_add_epi16(c0, c1);
+                    let s23 = _mm256_add_epi16(c2, c3);
+                    let s45 = _mm256_add_epi16(c4, c5);
+                    let s67 = _mm256_add_epi16(c6, c7);
+                    let neg_b16 = _mm256_add_epi16(
+                        _mm256_add_epi16(s01, s23),
+                        _mm256_add_epi16(s45, s67),
+                    );
+                    let b16 = _mm256_sub_epi16(v_zero, neg_b16);
+
+                    let b32_lo = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(b16));
+                    let b32_hi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(b16));
+
+                    let (x_dec_lo, q_lo) = unsafe {
+                        avx2_decode_half(
+                            x_cur_lo, b32_lo, model_lo, sf_ptr, rc_ptr, v_0xffff, v_one,
+                        )
+                    };
+                    let (x_dec_hi, q_hi) = unsafe {
+                        avx2_decode_half(
+                            x_cur_hi, b32_hi, model_hi, sf_ptr, rc_ptr, v_0xffff, v_one,
+                        )
+                    };
+
+                    // Pack 16 q values (0..128) and 16 b values (0..8) to bytes.
+                    let q16 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(q_lo, q_hi));
+                    let q_bytes = _mm_packus_epi16(
+                        _mm256_castsi256_si128(q16),
+                        _mm256_extracti128_si256::<1>(q16),
+                    );
+                    let b_bytes = _mm_packus_epi16(
+                        _mm256_castsi256_si128(b16),
+                        _mm256_extracti128_si256::<1>(b16),
+                    );
+                    let base_sym = _mm_shuffle_epi8(base_sym_lut, b_bytes);
+                    let sym_bytes = _mm_add_epi8(base_sym, q_bytes);
+
+                    if u32::from(decode_mask) == full {
+                        out_bytes = sym_bytes;
+                        out_mask = full;
+                        x_lo = x_dec_lo;
+                        x_hi = x_dec_hi;
+                        rem_lo = _mm256_add_epi32(rem_lo, full_lo); // -1 for active lanes
+                        rem_hi = _mm256_add_epi32(rem_hi, full_hi);
+                    } else {
+                        let dec_b = unsafe { mask16_to_epi8(u32::from(decode_mask)) };
+                        out_bytes = _mm_blendv_epi8(out_bytes, sym_bytes, dec_b);
+                        out_mask |= u32::from(decode_mask);
+
+                        if carry_mask != 0 {
+                            let (cy_lo, cy_hi) = unsafe { mask16_to_u32_lo_hi(carry_mask) };
+                            x_lo = _mm256_blendv_epi8(x_lo, x_cur_lo, cy_lo);
+                            x_hi = _mm256_blendv_epi8(x_hi, x_cur_hi, cy_hi);
+                        }
+                        let (dm_lo, dm_hi) = unsafe { mask16_to_u32_lo_hi(decode_mask) };
+                        x_lo = _mm256_blendv_epi8(x_lo, x_dec_lo, dm_lo);
+                        x_hi = _mm256_blendv_epi8(x_hi, x_dec_hi, dm_hi);
+                        rem_lo = _mm256_add_epi32(rem_lo, dm_lo); // dm is -1 where set
+                        rem_hi = _mm256_add_epi32(rem_hi, dm_hi);
+                    }
+                } else if carry_mask != 0 {
+                    let (cy_lo, cy_hi) = unsafe { mask16_to_u32_lo_hi(carry_mask) };
+                    x_lo = _mm256_blendv_epi8(x_lo, x_cur_lo, cy_lo);
+                    x_hi = _mm256_blendv_epi8(x_hi, x_cur_hi, cy_hi);
                 }
             }
-            latch_mask &= !refilled;
-            out_mask |= decoded;
 
             if cur_slots == full {
                 cur_slots = 0;
@@ -1072,12 +1290,23 @@ mod avx2 {
             rounds -= 1;
         }
 
+        unsafe {
+            _mm256_storeu_si256(x_arr.as_mut_ptr().cast(), x_lo);
+            _mm256_storeu_si256(x_arr.as_mut_ptr().add(8).cast(), x_hi);
+            _mm256_storeu_si256(left_arr.as_mut_ptr().cast(), left_lo);
+            _mm256_storeu_si256(left_arr.as_mut_ptr().add(8).cast(), left_hi);
+            _mm256_storeu_si256(rem_arr.as_mut_ptr().cast(), rem_lo);
+            _mm256_storeu_si256(rem_arr.as_mut_ptr().add(8).cast(), rem_hi);
+            _mm_storeu_si128(latches.as_mut_ptr().cast(), latch_bytes);
+            _mm_storeu_si128(outs.as_mut_ptr().cast(), out_bytes);
+        }
+
         for j in 0..LANES {
             let bit = 1u32 << j;
             let lane = &mut lanes[j];
-            lane.x = xs[j];
-            lane.left = lefts[j];
-            lane.remaining = remaining[j];
+            lane.x = x_arr[j];
+            lane.left = left_arr[j];
+            lane.remaining = rem_excess[j] + rem_arr[j] as usize;
             lane.latch = if latch_mask & bit != 0 {
                 i16::from(latches[j])
             } else {

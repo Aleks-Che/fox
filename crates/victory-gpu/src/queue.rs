@@ -47,20 +47,24 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 /// One thing a waiting queue holds back.
 #[cfg(windows)]
 enum Held {
-    /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    /// The queue waits for the fence to reach the value (COM-retained via `FenceRef`, #3033).
+    Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), and the order they run in.
     Run(Vec<crate::list::Detached>, Vec<usize>),
-    /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    /// A signal of the queue's, due after what it holds before it (COM-retained via `FenceRef`, #3033).
+    Signal(crate::fence::FenceRef, u64),
 }
 
 /// The queues that hold something (their addresses).
 #[cfg(windows)]
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+/// Serializes [`release_held`] passes with [`release`] so a queue cannot be freed
+/// while `release_held` is iterating `WAITING`.
+#[cfg(windows)]
+static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(windows)]
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -324,8 +328,6 @@ pub(crate) fn release_held(all: bool) {
         behind::wake();
         return;
     }
-    // One caller at a time, so a queue's submissions keep their order.
-    static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     if lock(&WAITING).is_empty() {
         return;
     }
@@ -335,14 +337,15 @@ pub(crate) fn release_held(all: bool) {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
         for q in queues {
-            // SAFETY: a live queue: one released is taken off the list.
+            // SAFETY: a live queue: `release` takes `RELEASING` + `WAITING`
+            // and removes `q` before freeing `Queue`.
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
             loop {
                 match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::completed(fence as This) < value =>
+                    Some(Held::Wait(fence, value))
+                        if !all && crate::fence::completed(fence.as_this()) < *value =>
                     {
                         break;
                     }
@@ -424,8 +427,8 @@ pub(crate) fn release_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        if let Err(fence) = crate::host::late_signal(fence, value) {
+                            crate::fence::set(fence.as_this(), value);
                         }
                     }
                 }
@@ -564,12 +567,20 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    let left = object::release_boxed::<Queue>(this);
     #[cfg(windows)]
-    if left == 0 {
-        lock(&WAITING).retain(|&q| q != this as usize);
+    {
+        object::release_boxed_held::<Queue, _>(this, || {
+            before_sync();
+            let one = lock(&RELEASING);
+            let mut waiting = lock(&WAITING);
+            waiting.retain(|&q| q != this as usize);
+            (one, waiting)
+        })
     }
-    left
+    #[cfg(not(windows))]
+    {
+        object::release_boxed::<Queue>(this)
+    }
 }
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
@@ -795,13 +806,13 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     // A queue that waits signals after what it holds.
     #[cfg(windows)]
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(crate::fence::FenceRef::new(fence), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
     #[cfg(windows)]
-    if crate::host::late_signal(fence as usize, value) {
+    if crate::host::late_signal_this(fence, value) {
         return S_OK;
     }
     let _ = this;
@@ -839,7 +850,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind && waits() {
-                held.push(Held::Wait(fence as usize, value));
+                held.push(Held::Wait(crate::fence::FenceRef::new(fence), value));
             }
             behind
         };
@@ -1429,6 +1440,34 @@ const fn queue_table(newer: bool) -> [*const (); 36] {
 
 static FUNCTIONS: Table<36> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+
+/// Non-blocking snapshot of held queues for the stall watchdog (`crate::stall::say`).
+#[cfg(windows)]
+pub(crate) fn held_report() -> Vec<String> {
+    let Ok(waiting) = WAITING.try_lock() else {
+        return vec!["queue::WAITING lock currently held".into()];
+    };
+    let mut lines = Vec::new();
+    for &addr in waiting.iter() {
+        // SAFETY: addresses in `WAITING` are live `Queue` objects removed on `release`.
+        let q = queue(addr as This);
+        match q.held.try_lock() {
+            Ok(held) => {
+                if !held.is_empty() {
+                    lines.push(format!(
+                        "queue {addr:#x} (kind {}): {} held items",
+                        q.kind,
+                        held.len()
+                    ));
+                }
+            }
+            Err(_) => {
+                lines.push(format!("queue {addr:#x} (kind {}): held lock busy", q.kind));
+            }
+        }
+    }
+    lines
+}
 
 #[cfg(test)]
 mod tests {

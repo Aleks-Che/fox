@@ -63,11 +63,13 @@ const ENTITY_TYPE_VEHICLE: u8 = 2;
 const ENTITY_TYPE_PED: u8 = 3;
 const INVALID_HANDLE_IDX: u32 = 0x0001_ffff;
 /// The vehicle's model info (`[veh + 0x20]`): `(u8 [+0x99] & 7) == 5` is a
-/// vehicle's; `u32 [+0x1dc]` its type (1 plane, 5 helicopter, 6 blimp).
+/// vehicle's; `u32 [+0x1dc]` is `eVehicleType` (`0=car, 1=plane, 2=quad,
+/// 5=heli, 6=blimp, 7=bike, 8=bicycle, 9..=11=boat, 12..=13=train`).
 const MODEL_TYPE_MASK: u8 = 0x07;
 const MODEL_TYPE_VEHICLE: u8 = 5;
 const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
 const VEH_TYPE_AIRCRAFT_MASK: u32 = 0x62;
+const VEH_TYPE_BOAT_MASK: u32 = 0x0e00;
 /// The peds' component table: stride (u32), map (*u16), pools.
 const PED_COMP_STRIDE: usize = 0x0abb_eecc;
 const PED_COMP_MAP: usize = 0x0abb_eed8;
@@ -85,6 +87,16 @@ const ENTITY_POOL_PED: usize = 0x0abb_e7d8;
 const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
 const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
 const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
+/// Vehicle ECS component table & tag manager (VODKA / LarpCity, GPL-3.0-or-later):
+/// checks `joaat("wheelchair")` (`0xb9c8_d333`) in component `0x0d` (`+0x680` bitset)
+/// so wheelchairs stay on on-foot LT/RT aim & shoot controls.
+const VEH_COMP_STRIDE: usize = 0x0abb_dfe4;
+const VEH_COMP_MAP: usize = 0x0abb_dff0;
+const VEH_COMP_POOLS: usize = 0x0abb_e000;
+const VEH_COMP_TAGS: usize = 0x0d;
+const VEH_TAGS_BITSET_OFF: u64 = 0x680;
+const VEH_TAG_MGR: usize = 0x0856_6280;
+const VEH_TAG_WHEELCHAIR: u32 = 0xb9c8_d333;
 
 /// The image, once it is known to be build 1.0.2.1 and a feature is on (0: off).
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -210,6 +222,7 @@ pub enum Seat {
     #[default]
     None,
     Driver,
+    BoatDriver,
     AircraftPilot,
     Passenger,
 }
@@ -225,6 +238,13 @@ fn ptr_ok_u16(at: u64) -> bool {
 /// Keyboard driving is on (and the build known).
 pub fn keyboard_driving() -> bool {
     KEYBOARD_DRIVING.load(Ordering::Relaxed)
+}
+
+/// Updates keyboard driving live (when the build is hooked).
+pub fn set_keyboard_driving(on: bool) {
+    if BASE.load(Ordering::Acquire) != 0 {
+        KEYBOARD_DRIVING.store(on, Ordering::Relaxed);
+    }
 }
 
 fn env_flag(name: &str) -> bool {
@@ -247,7 +267,8 @@ fn wanted_auto_center_mode() -> AutoCenterMode {
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     let driving = env_flag("VICTORY_KEYBOARD_DRIVING");
     let ac_mode = wanted_auto_center_mode();
-    let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
+    let mnk_on = crate::modules::gameinput::mouse_look_active();
+    let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active() || mnk_on;
     let weapon_read = env_flag("VICTORY_LMB_MELEE")
         || std::env::var("VICTORY_ADS_SENS")
             .ok()
@@ -396,6 +417,9 @@ unsafe fn hold(ac: u64, h: f32, p: f32) {
 
 /// The title is in play: no front end, pause or map, and a local player.
 fn in_play(base: usize) -> bool {
+    if crate::mapmouse::is_map_active() {
+        return false;
+    }
     // SAFETY: `.data` globals of the 1.0.2.1 image.
     unsafe {
         *((base + UI_FRONTEND_ACTIVE) as *const u8) == 0
@@ -410,35 +434,46 @@ fn in_play(base: usize) -> bool {
 /// feature is on.
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
+    static LAST_WHEELCHAIR: AtomicBool = AtomicBool::new(false);
     let base = BASE.load(Ordering::Acquire);
-    let seat = if base == 0 || !in_play(base) {
-        Seat::None
+    let (seat, veh_type, wheelchair) = if base == 0 || !in_play(base) {
+        (Seat::None, None, false)
     } else {
         // SAFETY: the 1.0.2.1 image's local player, then its entity state,
         // each pointer checked before it is read through.
         unsafe {
             let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
             if !ptr_ok(player) {
-                Seat::None
+                (Seat::None, None, false)
             } else {
                 let handle = ((player + 0x9c) as *const u32).read_unaligned();
                 match vehicle_ped_is_in(base, player, handle) {
-                    None => Seat::None,
+                    None => (Seat::None, None, false),
                     Some(veh) if is_driver_of(base, veh, player) => {
-                        if is_aircraft(veh) {
-                            Seat::AircraftPilot
+                        let vt = vehicle_model_type(veh);
+                        // Wheelchairs keep the player in seat 0 while using on-foot
+                        // LT/RT aim & shoot controls; report `Passenger` so driving
+                        // remaps stay off and auto-center holds.
+                        if is_wheelchair_veh(base, veh) {
+                            (Seat::Passenger, vt, true)
                         } else {
-                            Seat::Driver
+                            (classify_driver_seat(vt), vt, false)
                         }
                     }
-                    Some(_) => Seat::Passenger,
+                    Some(veh) => (Seat::Passenger, vehicle_model_type(veh), false),
                 }
             }
         }
     };
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
-        tracing::debug!(?seat, "vehicle controls: seat changed");
+        tracing::debug!(?seat, ?veh_type, wheelchair, "vehicle controls: seat changed");
+    }
+    if LAST_WHEELCHAIR.swap(wheelchair, Ordering::Relaxed) != wheelchair && wheelchair {
+        tracing::info!(
+            ?veh_type,
+            "vehicle controls: wheelchair detected, keeping on-foot LT/RT aim and shoot"
+        );
     }
     seat
 }
@@ -494,6 +529,22 @@ pub fn is_cinematic_camera_active() -> bool {
         tracing::debug!(cinematic = active, director, "vehicle controls: cinematic camera changed");
     }
     active
+}
+
+/// True only when one of the dedicated `camCinematicDirector` instances (`0x098c_1470`
+/// or `0x098c_1478`) is actively rendering (excludes scripted minigame directors).
+pub fn is_true_cinematic_camera_active() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return false;
+    }
+    // SAFETY: `BASE` is set only for build 1.0.2.1; director globals lie in `.data`.
+    unsafe {
+        let dominant = ((base + CAM_DOMINANT_DIRECTOR) as *const u64).read_unaligned();
+        let cin_a = ((base + CAM_CINEMATIC_DIRECTOR) as *const u64).read_unaligned();
+        let cin_b = ((base + CAM_CINEMATIC_ALT_DIRECTOR) as *const u64).read_unaligned();
+        director_rendering(cin_a, dominant) || director_rendering(cin_b, dominant)
+    }
 }
 
 /// # Safety
@@ -679,24 +730,97 @@ unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
     }
 }
 
-/// # Safety
-/// `veh` may be any value.
-unsafe fn is_aircraft(veh: u64) -> bool {
+fn classify_driver_seat(veh_type: Option<u32>) -> Seat {
+    match veh_type {
+        Some(t) if t <= 31 && (VEH_TYPE_AIRCRAFT_MASK >> t) & 1 != 0 => Seat::AircraftPilot,
+        Some(t) if t <= 31 && (VEH_TYPE_BOAT_MASK >> t) & 1 != 0 => Seat::BoatDriver,
+        _ => Seat::Driver,
+    }
+}
+
+unsafe fn veh_has_tag(base: usize, veh_handle: u32, tag_hash: u32) -> bool {
+    if (veh_handle & 0x003e_0000) != 0x0004_0000 {
+        return false;
+    }
+    let ent_idx = (veh_handle & INVALID_HANDLE_IDX) as usize;
+    // SAFETY: build 1.0.2.1 vehicle ECS component `0x0d` and tag bitset lookup,
+    // pointer- and bounds-checked.
+    unsafe {
+        let stride = ((base + VEH_COMP_STRIDE) as *const u32).read_unaligned() as usize;
+        let map = ((base + VEH_COMP_MAP) as *const u64).read_unaligned();
+        let pools = ((base + VEH_COMP_POOLS) as *const u64).read_unaligned();
+        let Some((comp, elem_size)) =
+            ecs_slot_ptr_with_size(ent_idx, stride, map, pools, VEH_COMP_TAGS)
+        else {
+            return false;
+        };
+        let mgr = ((base + VEH_TAG_MGR) as *const u64).read_unaligned();
+        if !ptr_ok(mgr) {
+            return false;
+        }
+        let table = ((mgr + 0x10) as *const u64).read_unaligned();
+        let limit = ((mgr + 0x3c) as *const i32).read_unaligned();
+        if !ptr_ok(table) || limit <= 0 {
+            return false;
+        }
+        let count = ((table + 0x14) as *const u32).read_unaligned();
+        let hashes = ((table + 0x18) as *const u64).read_unaligned();
+        if count == 0 || count > 8192 || !ptr_ok(hashes) {
+            return false;
+        }
+        let max_bits = (limit as u32).min(4096);
+        let Some(bit) = (0..count).find(|&i| {
+            ((hashes + u64::from(i) * 4) as *const u32).read_unaligned() == tag_hash
+        }) else {
+            return false;
+        };
+        if bit >= max_bits {
+            return false;
+        }
+        let word_off = VEH_TAGS_BITSET_OFF + u64::from(bit >> 5) * 4;
+        if word_off.checked_add(4).is_none_or(|end| end > elem_size) {
+            return false;
+        }
+        let word = ((comp + word_off) as *const u32).read_unaligned();
+        (word >> (bit & 31)) & 1 != 0
+    }
+}
+
+unsafe fn is_wheelchair_veh(base: usize, veh: u64) -> bool {
     let veh = veh & !0x0f;
     if !ptr_ok(veh) {
         return false;
     }
-    // SAFETY: the vehicle's model info, pointer-checked.
+    // SAFETY: pointer-checked `CVehicle`; `+0x9c` is its ECS handle.
+    unsafe {
+        let veh_handle = ((veh + 0x9c) as *const u32).read_unaligned();
+        veh_has_tag(base, veh_handle, VEH_TAG_WHEELCHAIR)
+    }
+}
+
+unsafe fn vehicle_model_type(veh: u64) -> Option<u32> {
+    let veh = veh & !0x0f;
+    if !ptr_ok(veh) {
+        return None;
+    }
+    // SAFETY: pointer-checked `CVehicleModelInfo`.
     unsafe {
         let model_info = ((veh + 0x20) as *const u64).read_unaligned();
         if !ptr_ok(model_info)
             || ((model_info + 0x99) as *const u8).read() & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
         {
-            return false;
+            return None;
         }
-        let veh_type = ((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned();
-        veh_type <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> veh_type) & 1 != 0
+        Some(((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned())
     }
+}
+
+/// # Safety
+/// `veh` may be any value.
+#[cfg(test)]
+unsafe fn is_aircraft(veh: u64) -> bool {
+    // SAFETY: forwarded to `vehicle_model_type`.
+    classify_driver_seat(unsafe { vehicle_model_type(veh) }) == Seat::AircraftPilot
 }
 
 /// # Safety
@@ -889,6 +1013,87 @@ mod tests {
             assert_eq!(equipped_weapon_hash_in(base), Some(WEAPON_UNARMED_HASH));
             write_u32(&mut comp_pool, PED_WEAPON_HASH_OFF as usize, 0xd5dc_4865);
             assert_eq!(equipped_weapon_hash_in(base), Some(0xd5dc_4865));
+        }
+    }
+
+    #[test]
+    fn classify_driver_seat_separates_aircraft_boats_and_land_vehicles() {
+        for air in [1, 5, 6] {
+            assert_eq!(classify_driver_seat(Some(air)), Seat::AircraftPilot);
+        }
+        for boat in [9, 10, 11] {
+            assert_eq!(classify_driver_seat(Some(boat)), Seat::BoatDriver);
+        }
+        for land in [0, 2, 7, 8, 12, 13] {
+            assert_eq!(classify_driver_seat(Some(land)), Seat::Driver);
+        }
+        assert_eq!(classify_driver_seat(None), Seat::Driver);
+        assert_eq!(classify_driver_seat(Some(99)), Seat::Driver);
+    }
+
+    #[test]
+    fn wheelchair_tag_matches_engine_bitset_layout_and_bounds() {
+        let mut arena = vec![0u8; VEH_COMP_POOLS + 16];
+        let base = arena.as_ptr() as usize;
+        let stride = 0x10usize;
+        let ent_idx = 3usize;
+        let slot = 2u16;
+        let elem_size = 0x700u64;
+
+        let mut comp_map = vec![0xffffu16; (ent_idx + 1) * stride];
+        comp_map[ent_idx * stride + VEH_COMP_TAGS] = slot;
+
+        let mut pool_buf = vec![0u64; ((slot as usize + 1) * elem_size as usize) / 8];
+        let mut pools = vec![0u64; stride * 2];
+        pools[VEH_COMP_TAGS * 2] = pool_buf.as_ptr() as u64;
+        pools[VEH_COMP_TAGS * 2 + 1] = elem_size;
+
+        let mut hashes = [0x1111_1111u32; 40];
+        let tag_bit: usize = 37;
+        hashes[tag_bit] = VEH_TAG_WHEELCHAIR; // word 1, bit 5
+
+        let mut table = vec![0u64; 8];
+        let table_bytes = unsafe {
+            std::slice::from_raw_parts_mut(table.as_mut_ptr().cast::<u8>(), table.len() * 8)
+        };
+        write_u32(table_bytes, 0x14, hashes.len() as u32);
+        write_u64(table_bytes, 0x18, hashes.as_ptr() as u64);
+
+        let mut mgr = vec![0u64; 10];
+        let mgr_bytes = unsafe {
+            std::slice::from_raw_parts_mut(mgr.as_mut_ptr().cast::<u8>(), mgr.len() * 8)
+        };
+        write_u64(mgr_bytes, 0x10, table.as_ptr() as u64);
+        write_u32(mgr_bytes, 0x3c, 64);
+
+        write_u32(&mut arena, VEH_COMP_STRIDE, stride as u32);
+        write_u64(&mut arena, VEH_COMP_MAP, comp_map.as_ptr() as u64);
+        write_u64(&mut arena, VEH_COMP_POOLS, pools.as_ptr() as u64);
+        write_u64(&mut arena, VEH_TAG_MGR, mgr.as_ptr() as u64);
+
+        let veh_handle = 0x0004_0000u32 | ent_idx as u32;
+        let ped_handle = 0x0006_0000u32 | ent_idx as u32;
+        let comp_off = (slot as usize) * (elem_size as usize);
+        let word_off = comp_off + VEH_TAGS_BITSET_OFF as usize + (tag_bit >> 5) * 4;
+
+        unsafe {
+            assert!(!veh_has_tag(base, veh_handle, VEH_TAG_WHEELCHAIR));
+            assert!(!veh_has_tag(base, ped_handle, VEH_TAG_WHEELCHAIR));
+
+            let pool_bytes = std::slice::from_raw_parts_mut(
+                pool_buf.as_mut_ptr().cast::<u8>(),
+                pool_buf.len() * 8,
+            );
+            write_u32(pool_bytes, word_off, 1u32 << (37 & 31));
+            assert!(veh_has_tag(base, veh_handle, VEH_TAG_WHEELCHAIR));
+
+            write_u32(mgr_bytes, 0x3c, 37);
+            assert!(!veh_has_tag(base, veh_handle, VEH_TAG_WHEELCHAIR));
+            write_u32(mgr_bytes, 0x3c, 64);
+            assert!(veh_has_tag(base, veh_handle, VEH_TAG_WHEELCHAIR));
+
+            pools[VEH_COMP_TAGS * 2 + 1] = VEH_TAGS_BITSET_OFF + 4;
+            assert!(!veh_has_tag(base, veh_handle, VEH_TAG_WHEELCHAIR));
         }
     }
 }

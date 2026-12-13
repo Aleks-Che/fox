@@ -11,16 +11,21 @@ use super::abi;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Dlaa,
+    UltraQuality,
     Quality,
     Balanced,
     Performance,
     UltraPerformance,
 }
 
+/// Grid alignment (16 px) for scaled render sizes.
+pub const RENDER_GRID: u32 = 16;
+
 impl Mode {
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name.trim().to_ascii_lowercase().as_str() {
             "dlaa" | "native" => Mode::Dlaa,
+            "ultraquality" | "ultra-quality" | "ultra_quality" | "uq" => Mode::UltraQuality,
             "quality" => Mode::Quality,
             "balanced" => Mode::Balanced,
             "performance" => Mode::Performance,
@@ -32,6 +37,7 @@ impl Mode {
     pub fn name(self) -> &'static str {
         match self {
             Mode::Dlaa => "dlaa",
+            Mode::UltraQuality => "ultraquality",
             Mode::Quality => "quality",
             Mode::Balanced => "balanced",
             Mode::Performance => "performance",
@@ -43,6 +49,7 @@ impl Mode {
     pub fn scale(self) -> f32 {
         match self {
             Mode::Dlaa => 1.0,
+            Mode::UltraQuality => 0.77,
             Mode::Quality => 2.0 / 3.0,
             Mode::Balanced => 0.58,
             Mode::Performance => 0.5,
@@ -55,18 +62,20 @@ impl Mode {
     pub fn ffx_mode(self) -> u8 {
         match self {
             Mode::Dlaa => 0,
-            Mode::Quality => 1,
+            Mode::UltraQuality | Mode::Quality => 1,
             Mode::Balanced => 2,
             Mode::Performance => 3,
             Mode::UltraPerformance => 4,
         }
     }
 
-    /// The `sl::DLSSMode` of the same ratio.
+    /// The `sl::DLSSMode` of the same ratio. Ultra Quality (0.77) maps to
+    /// `DLSS_MAX_QUALITY` because NGX/Streamline 310 rejects `DLSS_ULTRA_QUALITY`
+    /// (`0xBAD00010`) during feature creation.
     pub fn sl_mode(self) -> u32 {
         match self {
             Mode::Dlaa => abi::DLSS_DLAA,
-            Mode::Quality => abi::DLSS_MAX_QUALITY,
+            Mode::UltraQuality | Mode::Quality => abi::DLSS_MAX_QUALITY,
             Mode::Balanced => abi::DLSS_BALANCED,
             Mode::Performance => abi::DLSS_MAX_PERFORMANCE,
             Mode::UltraPerformance => abi::DLSS_ULTRA_PERFORMANCE,
@@ -77,6 +86,18 @@ impl Mode {
     /// truncates, as the title's own sizing code does).
     pub fn render_size(self, output: [u32; 2]) -> [u32; 2] {
         output.map(|v| (v as f32 * self.scale()) as u32)
+    }
+
+    /// The render size aligned down to [`RENDER_GRID`] (16 px) for scaled modes,
+    /// or exact `output` for [`Mode::Dlaa`].
+    pub fn aligned_render_size(self, output: [u32; 2]) -> [u32; 2] {
+        if self == Mode::Dlaa {
+            return output;
+        }
+        output.map(|v| {
+            let raw = (v as f32 * self.scale()) as u32;
+            (raw / RENDER_GRID).max(1) * RENDER_GRID
+        })
     }
 }
 
@@ -465,6 +486,12 @@ mod tests {
     #[test]
     fn names_and_presets() {
         assert_eq!(Mode::from_name(" Quality "), Some(Mode::Quality));
+        assert_eq!(Mode::from_name("ultraquality"), Some(Mode::UltraQuality));
+        assert_eq!(Mode::from_name("ultra-quality"), Some(Mode::UltraQuality));
+        assert_eq!(Mode::from_name("uq"), Some(Mode::UltraQuality));
+        assert_eq!(Mode::UltraQuality.sl_mode(), abi::DLSS_MAX_QUALITY);
+        assert_eq!(Mode::UltraQuality.aligned_render_size([1920, 1080]), [1472, 816]);
+        assert_eq!(Mode::Dlaa.aligned_render_size([1920, 1080]), [1920, 1080]);
         assert_eq!(Mode::from_name("ultra-performance"), Some(Mode::UltraPerformance));
         assert_eq!(Mode::from_name("fast"), None);
         assert_eq!(Mode::Balanced.ffx_mode(), 2);

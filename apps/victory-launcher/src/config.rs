@@ -136,6 +136,7 @@ pub enum DlssMode {
     #[default]
     Off,
     Dlaa,
+    UltraQuality,
     Quality,
     Balanced,
     Performance,
@@ -143,9 +144,10 @@ pub enum DlssMode {
 }
 
 impl DlssMode {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Off,
         Self::Dlaa,
+        Self::UltraQuality,
         Self::Quality,
         Self::Balanced,
         Self::Performance,
@@ -160,6 +162,7 @@ impl DlssMode {
         match self {
             Self::Off => None,
             Self::Dlaa => Some("dlaa"),
+            Self::UltraQuality => Some("ultraquality"),
             Self::Quality => Some("quality"),
             Self::Balanced => Some("balanced"),
             Self::Performance => Some("performance"),
@@ -171,6 +174,7 @@ impl DlssMode {
         match self {
             Self::Off => "Выкл (штатный апскейлер игры)",
             Self::Dlaa => "DLAA (100%, макс. чёткость)",
+            Self::UltraQuality => "Ultra Quality (77%)",
             Self::Quality => "Quality (67%, рекомендуется)",
             Self::Balanced => "Balanced (58%)",
             Self::Performance => "Performance (50%)",
@@ -1319,6 +1323,426 @@ pub const PRELOAD_THREADS_PRESETS: [(&str, &str); 10] = [
 /// matches the runtime default so it is not emitted unless changed.
 pub const DEFAULT_HOST_RAM_FLOOR_MB: u32 = 768;
 
+/// Default XMA audio lead buffer in ms (`VICTORY_AUDIO_BUFFER_MS`).
+pub const DEFAULT_AUDIO_BUFFER_MS: u32 = 60;
+
+/// Default per-frame hitch logger threshold in ms (`VICTORY_HITCH_MS`).
+pub const DEFAULT_HITCH_MS: u32 = 65;
+
+/// Default hang/stall watchdog threshold in seconds (`VICTORY_STALL_S`).
+pub const DEFAULT_STALL_S: u32 = 20;
+
+/// DLSS Ray Reconstruction preset (`VICTORY_RR_PRESET`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DlssRrPreset {
+    #[default]
+    Default,
+    D,
+    E,
+    F,
+}
+
+impl DlssRrPreset {
+    pub const ALL: [Self; 4] = [Self::Default, Self::D, Self::E, Self::F];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::D => Some("d"),
+            Self::E => Some("e"),
+            Self::F => Some("f"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default (авто / F)",
+            Self::D => "Preset D",
+            Self::E => "Preset E",
+            Self::F => "Preset F",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// AMD FidelityFX sharpening filter (`VICTORY_SHARPEN_MODE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SharpenMode {
+    #[default]
+    Rcas,
+    Cas,
+}
+
+impl SharpenMode {
+    pub const ALL: [Self; 2] = [Self::Rcas, Self::Cas];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Rcas => None,
+            Self::Cas => Some("cas"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rcas => "AMD RCAS",
+            Self::Cas => "AMD CAS",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// Sharpening strength presets in percent (`0` = off, `100` = 1.0).
+pub const SHARPEN_PRESETS: [(u32, &str); 11] = [
+    (0, "Выкл (0%)"),
+    (10, "10% (0.1)"),
+    (20, "20% (0.2)"),
+    (30, "30% (0.3)"),
+    (40, "40% (0.4)"),
+    (50, "50% (0.5)"),
+    (60, "60% (0.6)"),
+    (70, "70% (0.7)"),
+    (80, "80% (0.8)"),
+    (90, "90% (0.9)"),
+    (100, "100% (1.0)"),
+];
+
+/// Texture sampler MIP LOD bias policy (`VICTORY_MIP_BIAS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MipBiasMode {
+    #[default]
+    Off,
+    Auto,
+    AutoSoft,
+    Zero,
+}
+
+impl MipBiasMode {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Auto, Self::AutoSoft, Self::Zero];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Auto => Some("auto"),
+            Self::AutoSoft => Some("auto-soft"),
+            Self::Zero => Some("0"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Выкл (штатный тайтла, дефолт)",
+            Self::Auto => "auto (NVIDIA DLSS: log2 - 1)",
+            Self::AutoSoft => "auto-soft (мягкий: log2)",
+            Self::Zero => "0 (без смещения)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// Standalone NVIDIA Reflex low-latency mode (`VICTORY_REFLEX`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReflexMode {
+    #[default]
+    Off,
+    On,
+    Boost,
+}
+
+impl ReflexMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::On, Self::Boost];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::On => Some("on"),
+            Self::Boost => Some("boost"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Выкл (авто при DLSS FG)",
+            Self::On => "Вкл (Low Latency)",
+            Self::Boost => "Вкл + Boost (макс. частоты GPU)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// Title-level motion blur scale presets (`VICTORY_MOTION_BLUR_SCALE`, percent of 1.0).
+pub const MOTION_BLUR_SCALE_PRESETS: [(u32, &str); 6] = [
+    (25, "25% (0.25)"),
+    (50, "50% (0.50)"),
+    (75, "75% (0.75)"),
+    (100, "100% (1.0, дефолт)"),
+    (150, "150% (1.50)"),
+    (200, "200% (2.00)"),
+];
+
+/// Live draw distance presets (`VICTORY_DRAW_SCALE` / `live.toml`).
+pub const DRAW_SCALE_PRESETS: [(u32, &str); 8] = [
+    (20, "20% (минимум)"),
+    (40, "40%"),
+    (60, "60%"),
+    (75, "75%"),
+    (85, "85%"),
+    (100, "100% (дефолт)"),
+    (125, "125%"),
+    (150, "150% (максимум)"),
+];
+
+/// Live crowd & traffic density presets (`VICTORY_CROWD_DENSITY` / `VICTORY_TRAFFIC_DENSITY`).
+pub const DENSITY_PRESETS: [(u32, &str); 7] = [
+    (0, "0% (выкл)"),
+    (25, "25%"),
+    (50, "50%"),
+    (75, "75%"),
+    (100, "100% (дефолт)"),
+    (125, "125%"),
+    (150, "150%"),
+];
+
+/// Live SettingsManager FPS cap presets (`VICTORY_FRAME_RATE` / `live.toml`).
+pub const LIVE_FRAME_RATE_PRESETS: [(u32, &str); 5] = [
+    (0, "Авто / Нет (как на вкладке «Графика»)"),
+    (20, "20 FPS (live)"),
+    (30, "30 FPS (live)"),
+    (40, "40 FPS (live)"),
+    (60, "60 FPS (live)"),
+];
+
+/// In-game language override presets (`VICTORY_GAME_LANGUAGE`).
+pub const GAME_LANGUAGE_PRESETS: [(&str, &str); 14] = [
+    ("", "Авто (язык Windows)"),
+    ("ru-RU", "Русский (ru-RU)"),
+    ("en-US", "English (en-US)"),
+    ("de-DE", "Deutsch (de-DE)"),
+    ("fr-FR", "Français (fr-FR)"),
+    ("es-ES", "Español — España (es-ES)"),
+    ("es-MX", "Español — México (es-MX)"),
+    ("it-IT", "Italiano (it-IT)"),
+    ("pt-BR", "Português — Brasil (pt-BR)"),
+    ("pt-PT", "Português — Portugal (pt-PT)"),
+    ("pl-PL", "Polski (pl-PL)"),
+    ("ko-KR", "한국어 (ko-KR)"),
+    ("zh-CN", "简体中文 (zh-CN)"),
+    ("zh-TW", "繁體中文 (zh-TW)"),
+];
+
+/// XMA audio lead buffer presets in ms (`VICTORY_AUDIO_BUFFER_MS`, default 60).
+pub const AUDIO_BUFFER_MS_PRESETS: [(u32, &str); 8] = [
+    (40, "40 мс (мин. задержка)"),
+    (60, "60 мс (дефолт)"),
+    (80, "80 мс"),
+    (100, "100 мс (при треске звука)"),
+    (120, "120 мс"),
+    (160, "160 мс"),
+    (200, "200 мс"),
+    (250, "250 мс (макс. запас)"),
+];
+
+/// DirectStorage RAM inflate cache presets (`VICTORY_INFLATE_CACHE_MB`).
+pub const INFLATE_CACHE_MB_PRESETS: [(&str, &str); 5] = [
+    ("", "Авто (по объёму ОЗУ)"),
+    ("0", "0 МБ (выкл)"),
+    ("256", "256 МБ"),
+    ("512", "512 МБ"),
+    ("768", "768 МБ"),
+];
+
+/// Persistent disk BCPack cache presets in GiB (`VICTORY_DSTORAGE_CACHE_GB`, default 0 = off).
+pub const DSTORAGE_CACHE_GB_PRESETS: [(u32, &str); 6] = [
+    (0, "Выкл (0 ГБ, дефолт)"),
+    (4, "4 ГБ"),
+    (8, "8 ГБ"),
+    (16, "16 ГБ"),
+    (32, "32 ГБ"),
+    (64, "64 ГБ"),
+];
+
+/// F9 performance overlay startup mode (`VICTORY_PERF_OVERLAY`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PerfOverlayMode {
+    #[default]
+    Off,
+    Simple,
+    Full,
+}
+
+impl PerfOverlayMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Simple, Self::Full];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Simple => Some("simple"),
+            Self::Full => Some("full"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Выкл (переключается по F9)",
+            Self::Simple => "Компактный (FPS + 1% low)",
+            Self::Full => "Полный (график, CPU/GPU, VRAM)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// F9 performance overlay color theme (`VICTORY_OVERLAY_THEME`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OverlayTheme {
+    #[default]
+    Ember,
+    Obsidian,
+    Paper,
+    Zinc,
+    Chalk,
+    Ink,
+}
+
+impl OverlayTheme {
+    pub const ALL: [Self; 6] = [
+        Self::Ember,
+        Self::Obsidian,
+        Self::Paper,
+        Self::Zinc,
+        Self::Chalk,
+        Self::Ink,
+    ];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::Ember => None,
+            Self::Obsidian => Some("obsidian"),
+            Self::Paper => Some("paper"),
+            Self::Zinc => Some("zinc"),
+            Self::Chalk => Some("chalk"),
+            Self::Ink => Some("ink"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ember => "Ember (янтарная, дефолт)",
+            Self::Obsidian => "Obsidian (тёмная)",
+            Self::Paper => "Paper (светлая)",
+            Self::Zinc => "Zinc (графитовая)",
+            Self::Chalk => "Chalk (меловая)",
+            Self::Ink => "Ink (контрастная ч/б)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+/// Top-of-screen pipeline compilation banner mode (`VICTORY_PIPELINE_BANNER`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PipelineBannerMode {
+    #[default]
+    On,
+    Startup,
+    Off,
+}
+
+impl PipelineBannerMode {
+    pub const ALL: [Self; 3] = [Self::On, Self::Startup, Self::Off];
+
+    pub fn env_value(self) -> Option<&'static str> {
+        match self {
+            Self::On => None,
+            Self::Startup => Some("startup"),
+            Self::Off => Some("off"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::On => "Всегда (старт + пачки >= 10, дефолт)",
+            Self::Startup => "Только при запуске (startup)",
+            Self::Off => "Скрыть (off)",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&v| v == self).unwrap_or(0)
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL.get(i).copied().unwrap_or_default()
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_100() -> u32 {
+    100
+}
+
+fn default_audio_buffer_ms() -> u32 {
+    DEFAULT_AUDIO_BUFFER_MS
+}
+
+fn default_hitch_ms() -> u32 {
+    DEFAULT_HITCH_MS
+}
+
+fn default_stall_s() -> u32 {
+    DEFAULT_STALL_S
+}
+
 /// Hardware-aware worker thread counts `(under_threads, land_threads, thin_threads)`
 /// derived from the host CPU's logical thread count:
 /// - `<= 16` logical threads (e.g., Ryzen 7 7800X3D 8C/16T): `VICTORY_UNDER_THREADS=4`,
@@ -1482,6 +1906,100 @@ pub struct LauncherConfig {
     /// C2 HWRT: Hardware DXR 1.1 inline ray query (`VICTORY_HW_RT=1`).
     #[serde(default)]
     pub hw_rt: bool,
+
+    // VODKA v0.6.3 integration controls (all defaults match runtime defaults
+    // so an untouched config emits zero extra env vars & causes 0% cache churn).
+    #[serde(default)]
+    pub dlss_rr: bool,
+    #[serde(default)]
+    pub dlss_rr_preset: DlssRrPreset,
+    #[serde(default = "default_true")]
+    pub dlss_keep_sr: bool,
+    /// Sharpening strength in percent (`0..=100`, `0` = off -> `VICTORY_SHARPEN`).
+    #[serde(default)]
+    pub sharpen_pct: u32,
+    #[serde(default)]
+    pub sharpen_mode: SharpenMode,
+    #[serde(default)]
+    pub mip_bias: MipBiasMode,
+    #[serde(default)]
+    pub reflex: ReflexMode,
+    #[serde(default)]
+    pub vsync: bool,
+    #[serde(default)]
+    pub ultrawide: bool,
+    #[serde(default)]
+    pub weather_fix: bool,
+    // Post-processing toggles (all default ON -> omit when true, emit "0" when false)
+    #[serde(default = "default_true")]
+    pub depth_of_field: bool,
+    #[serde(default = "default_true")]
+    pub vignette: bool,
+    #[serde(default = "default_true")]
+    pub aim_vignette: bool,
+    #[serde(default = "default_true")]
+    pub dark_edges: bool,
+    #[serde(default = "default_true")]
+    pub heat_haze: bool,
+    #[serde(default = "default_true")]
+    pub motion_blur: bool,
+    /// Title motion blur scale in percent (`25..=200`, default `100`).
+    #[serde(default = "default_100")]
+    pub motion_blur_scale_pct: u32,
+    // Live world & performance sliders (env + live.toml)
+    #[serde(default = "default_100")]
+    pub draw_scale_pct: u32,
+    #[serde(default = "default_100")]
+    pub crowd_density_pct: u32,
+    #[serde(default = "default_100")]
+    pub traffic_density_pct: u32,
+    /// Live SettingsManager FPS cap (`0` = auto/defer to `fps_cap`, else `20|30|40|60`).
+    #[serde(default)]
+    pub live_frame_rate: u32,
+    // Audio, language, engine, caches & diagnostics
+    #[serde(default)]
+    pub game_language: String,
+    #[serde(default = "default_true")]
+    pub audio_async: bool,
+    #[serde(default = "default_audio_buffer_ms")]
+    pub audio_buffer_ms: u32,
+    #[serde(default = "default_true")]
+    pub denormals_ftz: bool,
+    #[serde(default)]
+    pub inflate_cache_mb: String,
+    #[serde(default)]
+    pub dstorage_cache_gb: u32,
+    #[serde(default = "default_true")]
+    pub mesh_exact: bool,
+    #[serde(default = "default_true")]
+    pub cull_first: bool,
+    #[serde(default = "default_true")]
+    pub driver_cache_trim: bool,
+    #[serde(default = "default_hitch_ms")]
+    pub hitch_ms: u32,
+    #[serde(default = "default_stall_s")]
+    pub stall_s: u32,
+    #[serde(default)]
+    pub skip_nvprofile_prompt: bool,
+    // Controls & overlay
+    #[serde(default = "default_true")]
+    pub mouse_raw_thread: bool,
+    /// When `false` (default), the 330 deg/s turn-rate clamp is removed;
+    /// when `true`, emits `VICTORY_TURN_LIMIT=1` to keep the console clamp.
+    #[serde(default)]
+    pub keep_turn_limit: bool,
+    #[serde(default)]
+    pub native_actions: bool,
+    #[serde(default)]
+    pub menu_mouse: bool,
+    #[serde(default)]
+    pub hide_pad_cursor: bool,
+    #[serde(default)]
+    pub perf_overlay: PerfOverlayMode,
+    #[serde(default)]
+    pub overlay_theme: OverlayTheme,
+    #[serde(default)]
+    pub pipeline_banner: PipelineBannerMode,
 }
 
 impl Default for LauncherConfig {
@@ -1592,11 +2110,66 @@ impl Default for LauncherConfig {
             ds_haptics: DsHapticsMode::Off,
             ds_touchpad: DsTouchpadMode::Off,
             hw_rt: false,
+            dlss_rr: false,
+            dlss_rr_preset: DlssRrPreset::Default,
+            dlss_keep_sr: true,
+            sharpen_pct: 0,
+            sharpen_mode: SharpenMode::Rcas,
+            mip_bias: MipBiasMode::Off,
+            reflex: ReflexMode::Off,
+            vsync: false,
+            ultrawide: false,
+            weather_fix: false,
+            depth_of_field: true,
+            vignette: true,
+            aim_vignette: true,
+            dark_edges: true,
+            heat_haze: true,
+            motion_blur: true,
+            motion_blur_scale_pct: 100,
+            draw_scale_pct: 100,
+            crowd_density_pct: 100,
+            traffic_density_pct: 100,
+            live_frame_rate: 0,
+            game_language: String::new(),
+            audio_async: true,
+            audio_buffer_ms: DEFAULT_AUDIO_BUFFER_MS,
+            denormals_ftz: true,
+            inflate_cache_mb: String::new(),
+            dstorage_cache_gb: 0,
+            mesh_exact: true,
+            cull_first: true,
+            driver_cache_trim: true,
+            hitch_ms: DEFAULT_HITCH_MS,
+            stall_s: DEFAULT_STALL_S,
+            skip_nvprofile_prompt: false,
+            mouse_raw_thread: true,
+            keep_turn_limit: false,
+            native_actions: false,
+            menu_mouse: false,
+            hide_pad_cursor: false,
+            perf_overlay: PerfOverlayMode::Off,
+            overlay_theme: OverlayTheme::Ember,
+            pipeline_banner: PipelineBannerMode::On,
         }
     }
 }
 
 impl LauncherConfig {
+    /// Converts the live-adjustable fields of this config into a
+    /// [`crate::live::LiveSettings`] snapshot for atomic `live.toml` updates.
+    pub fn to_live_settings(&self) -> crate::live::LiveSettings {
+        crate::live::LiveSettings {
+            texture_detail: self.texture_detail,
+            draw_scale_pct: self.draw_scale_pct,
+            crowd_density_pct: self.crowd_density_pct,
+            traffic_density_pct: self.traffic_density_pct,
+            frame_rate: self.live_frame_rate,
+            motion_blur: self.motion_blur,
+            motion_blur_scale_pct: self.motion_blur_scale_pct,
+        }
+    }
+
     pub fn wave4_enabled_count(&self) -> usize {
         [
             self.land_capture,
@@ -2288,6 +2861,153 @@ impl LauncherConfig {
             env.insert("VICTORY_HW_RT".into(), "1".into());
         }
 
+        // VODKA v0.6.3 integration switches (strictly omit at default values so
+        // untouched defaults cause 0% shader/pipeline cache invalidation).
+        if self.dlss_rr {
+            env.insert("VICTORY_DLSS_RR".into(), "1".into());
+        }
+        if let Some(v) = self.dlss_rr_preset.env_value() {
+            env.insert("VICTORY_RR_PRESET".into(), v.into());
+        }
+        if !self.dlss_keep_sr {
+            env.insert("VICTORY_DLSS_KEEP_SR".into(), "0".into());
+        }
+        if self.sharpen_pct > 0 {
+            let val = self.sharpen_pct.min(100) as f32 / 100.0;
+            let s = format!("{val:.2}");
+            let trimmed = s.trim_end_matches('0').trim_end_matches('.').to_owned();
+            env.insert("VICTORY_SHARPEN".into(), trimmed);
+        }
+        if let Some(v) = self.sharpen_mode.env_value() {
+            env.insert("VICTORY_SHARPEN_MODE".into(), v.into());
+        }
+        if let Some(v) = self.mip_bias.env_value() {
+            env.insert("VICTORY_MIP_BIAS".into(), v.into());
+        }
+        if let Some(v) = self.reflex.env_value() {
+            env.insert("VICTORY_REFLEX".into(), v.into());
+        }
+        if self.vsync {
+            env.insert("VICTORY_VSYNC".into(), "1".into());
+        }
+        if self.ultrawide {
+            env.insert("VICTORY_ULTRAWIDE".into(), "1".into());
+        }
+        if self.weather_fix {
+            env.insert("VICTORY_WEATHER_FIX".into(), "1".into());
+        }
+        if !self.depth_of_field {
+            env.insert("VICTORY_DEPTH_OF_FIELD".into(), "0".into());
+        }
+        if !self.vignette {
+            env.insert("VICTORY_VIGNETTE".into(), "0".into());
+        }
+        if !self.aim_vignette {
+            env.insert("VICTORY_AIM_VIGNETTE".into(), "0".into());
+        }
+        if !self.dark_edges {
+            env.insert("VICTORY_DARK_EDGES".into(), "0".into());
+        }
+        if !self.heat_haze {
+            env.insert("VICTORY_HEAT_HAZE".into(), "0".into());
+        }
+        if !self.motion_blur {
+            env.insert("VICTORY_MOTION_BLUR".into(), "0".into());
+        }
+        if self.motion_blur_scale_pct != 100 {
+            let val = self.motion_blur_scale_pct.clamp(25, 200) as f32 / 100.0;
+            let s = format!("{val:.2}");
+            let trimmed = s.trim_end_matches('0').trim_end_matches('.').to_owned();
+            env.insert("VICTORY_MOTION_BLUR_SCALE".into(), trimmed);
+        }
+        if self.draw_scale_pct != 100 {
+            env.insert(
+                "VICTORY_DRAW_SCALE".into(),
+                format!("{}%", self.draw_scale_pct.clamp(20, 150)),
+            );
+        }
+        if self.crowd_density_pct != 100 {
+            env.insert(
+                "VICTORY_CROWD_DENSITY".into(),
+                format!("{}%", self.crowd_density_pct.clamp(0, 150)),
+            );
+        }
+        if self.traffic_density_pct != 100 {
+            env.insert(
+                "VICTORY_TRAFFIC_DENSITY".into(),
+                format!("{}%", self.traffic_density_pct.clamp(0, 150)),
+            );
+        }
+        if !self.game_language.trim().is_empty() {
+            env.insert(
+                "VICTORY_GAME_LANGUAGE".into(),
+                self.game_language.trim().to_owned(),
+            );
+        }
+        if !self.audio_async {
+            env.insert("VICTORY_AUDIO_ASYNC".into(), "0".into());
+        }
+        if self.audio_buffer_ms != DEFAULT_AUDIO_BUFFER_MS {
+            env.insert(
+                "VICTORY_AUDIO_BUFFER_MS".into(),
+                self.audio_buffer_ms.clamp(20, 250).to_string(),
+            );
+        }
+        if !self.denormals_ftz {
+            env.insert("VICTORY_DENORMALS".into(), "0".into());
+        }
+        if !self.inflate_cache_mb.trim().is_empty() {
+            env.insert(
+                "VICTORY_INFLATE_CACHE_MB".into(),
+                self.inflate_cache_mb.trim().to_owned(),
+            );
+        }
+        if self.dstorage_cache_gb > 0 {
+            env.insert(
+                "VICTORY_DSTORAGE_CACHE_GB".into(),
+                self.dstorage_cache_gb.to_string(),
+            );
+        }
+        if !self.mesh_exact {
+            env.insert("VICTORY_MESH_EXACT".into(), "0".into());
+        }
+        if !self.cull_first {
+            env.insert("VICTORY_CULL_FIRST".into(), "0".into());
+        }
+        if !self.driver_cache_trim {
+            env.insert("VICTORY_DRIVER_CACHE_TRIM".into(), "0".into());
+        }
+        if self.hitch_ms != DEFAULT_HITCH_MS {
+            env.insert("VICTORY_HITCH_MS".into(), self.hitch_ms.to_string());
+        }
+        if self.stall_s != DEFAULT_STALL_S {
+            env.insert("VICTORY_STALL_S".into(), self.stall_s.to_string());
+        }
+        if !self.mouse_raw_thread {
+            env.insert("VICTORY_MOUSE_RAW_THREAD".into(), "0".into());
+        }
+        if self.keep_turn_limit {
+            env.insert("VICTORY_TURN_LIMIT".into(), "1".into());
+        }
+        if self.native_actions {
+            env.insert("VICTORY_NATIVE_ACTIONS".into(), "1".into());
+        }
+        if self.menu_mouse {
+            env.insert("VICTORY_MENU_MOUSE".into(), "1".into());
+        }
+        if self.hide_pad_cursor {
+            env.insert("VICTORY_HIDE_PAD_CURSOR".into(), "1".into());
+        }
+        if let Some(v) = self.perf_overlay.env_value() {
+            env.insert("VICTORY_PERF_OVERLAY".into(), v.into());
+        }
+        if let Some(v) = self.overlay_theme.env_value() {
+            env.insert("VICTORY_OVERLAY_THEME".into(), v.into());
+        }
+        if let Some(v) = self.pipeline_banner.env_value() {
+            env.insert("VICTORY_PIPELINE_BANNER".into(), v.into());
+        }
+
         // Toggleable Package F switches
         env.insert(
             "VICTORY_WC_NO_BACK".into(),
@@ -2375,12 +3095,21 @@ impl LauncherConfig {
             }
         }
 
-        // Frame rate target
-        if let Some(ms) = self.fps_cap.interval_ms() {
-            env.insert("VICTORY_FRAME_INTERVAL_MS".into(), ms.into());
-        }
-        if self.fps_cap.needs_120hz() {
-            env.insert("VICTORY_DISPLAY_REFRESH".into(), "120".into());
+        // Frame rate target: when live `VICTORY_FRAME_RATE` (20/30/40/60) is
+        // selected, let SettingsManager + `apply_live_fps()` drive it instead of
+        // freezing the clock via static `VICTORY_FRAME_INTERVAL_MS`.
+        if self.live_frame_rate > 0 {
+            env.insert(
+                "VICTORY_FRAME_RATE".into(),
+                self.live_frame_rate.clamp(1, 1000).to_string(),
+            );
+        } else {
+            if let Some(ms) = self.fps_cap.interval_ms() {
+                env.insert("VICTORY_FRAME_INTERVAL_MS".into(), ms.into());
+            }
+            if self.fps_cap.needs_120hz() {
+                env.insert("VICTORY_DISPLAY_REFRESH".into(), "120".into());
+            }
         }
 
         // DLSS Super Resolution, AMD FSR 3.1/4 Upscaling & Frame Generation
@@ -2517,16 +3246,27 @@ fn split_extra_env(raw: &str) -> Vec<&str> {
     out
 }
 
+/// Interprets a raw `HwSchMode` DWORD value from `GraphicsDrivers` (VODKA `#269`):
+/// `2` = explicitly on (`Some(true)`), `1` = explicitly off (`Some(false)`),
+/// absent / unknown = indeterminate (`None`, never `Some(false)`).
+pub(crate) fn interpret_hags_mode(mode: Option<u32>) -> Option<bool> {
+    match mode {
+        Some(2) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
 /// Returns `Some(true)` if Windows Hardware-Accelerated GPU Scheduling (HAGS)
-/// is enabled (`HwSchMode == 2`), `Some(false)` if disabled, or `None` if
-/// unavailable. Required for NVIDIA DLSS Frame Generation on Windows 10/11.
+/// is explicitly enabled (`HwSchMode == 2`), `Some(false)` ONLY if explicitly
+/// disabled (`HwSchMode == 1`), or `None` when the value is absent/unreadable
+/// (VODKA `#269`). Required for NVIDIA DLSS Frame Generation on Windows 10/11.
 #[cfg(windows)]
 pub fn hags_enabled() -> Option<bool> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, RegCloseKey, RegOpenKeyExW,
-        RegQueryValueExW,
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW,
     };
 
     let subkey: Vec<u16> = OsStr::new(r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers")
@@ -2537,40 +3277,22 @@ pub fn hags_enabled() -> Option<bool> {
         .encode_wide()
         .chain(Some(0))
         .collect();
-    let mut key: HKEY = std::ptr::null_mut();
-    // SAFETY: valid null-terminated UTF-16 key name and out-pointer.
-    let status = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            subkey.as_ptr(),
-            0,
-            KEY_READ,
-            &mut key,
-        )
-    };
-    if status != 0 {
-        return None;
-    }
     let mut data: u32 = 0;
     let mut size: u32 = size_of::<u32>() as u32;
-    let mut kind: u32 = 0;
-    // SAFETY: open registry key and properly sized u32 output buffer.
-    let q = unsafe {
-        RegQueryValueExW(
-            key,
+    // SAFETY: NUL-terminated UTF-16 names and properly sized DWORD output buffer.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
             value.as_ptr(),
+            RRF_RT_REG_DWORD,
             std::ptr::null_mut(),
-            &mut kind,
             std::ptr::from_mut(&mut data).cast(),
             &mut size,
         )
     };
-    unsafe { RegCloseKey(key) };
-    if q == 0 && kind == REG_DWORD {
-        Some(data == 2)
-    } else {
-        Some(false)
-    }
+    let raw = (status == 0 && size == size_of::<u32>() as u32).then_some(data);
+    interpret_hags_mode(raw)
 }
 
 #[cfg(not(windows))]
@@ -2793,6 +3515,47 @@ mod tests {
             ds_haptics: DsHapticsMode::Auto,
             ds_touchpad: DsTouchpadMode::Split,
             hw_rt: true,
+            dlss_rr: true,
+            dlss_rr_preset: DlssRrPreset::F,
+            dlss_keep_sr: false,
+            sharpen_pct: 50,
+            sharpen_mode: SharpenMode::Cas,
+            mip_bias: MipBiasMode::AutoSoft,
+            reflex: ReflexMode::Boost,
+            vsync: true,
+            ultrawide: true,
+            weather_fix: true,
+            depth_of_field: false,
+            vignette: false,
+            aim_vignette: false,
+            dark_edges: false,
+            heat_haze: false,
+            motion_blur: false,
+            motion_blur_scale_pct: 50,
+            draw_scale_pct: 75,
+            crowd_density_pct: 50,
+            traffic_density_pct: 125,
+            live_frame_rate: 40,
+            game_language: "ru-RU".into(),
+            audio_async: false,
+            audio_buffer_ms: 100,
+            denormals_ftz: false,
+            inflate_cache_mb: "512".into(),
+            dstorage_cache_gb: 16,
+            mesh_exact: false,
+            cull_first: false,
+            driver_cache_trim: false,
+            hitch_ms: 100,
+            stall_s: 30,
+            skip_nvprofile_prompt: true,
+            mouse_raw_thread: false,
+            keep_turn_limit: true,
+            native_actions: true,
+            menu_mouse: true,
+            hide_pad_cursor: true,
+            perf_overlay: PerfOverlayMode::Full,
+            overlay_theme: OverlayTheme::Obsidian,
+            pipeline_banner: PipelineBannerMode::Startup,
         };
         assert_eq!(cfg.wave4_enabled_count(), 10);
         let encoded = toml::to_string_pretty(&cfg).unwrap();
@@ -2895,6 +3658,48 @@ extra_env = ""
         assert_eq!(decoded.ds_haptics, DsHapticsMode::Off);
         assert_eq!(decoded.ds_touchpad, DsTouchpadMode::Off);
         assert!(!decoded.hw_rt);
+        // VODKA Wave C fields absent from legacy TOML take safe runtime defaults.
+        assert!(!decoded.dlss_rr);
+        assert_eq!(decoded.dlss_rr_preset, DlssRrPreset::Default);
+        assert!(decoded.dlss_keep_sr);
+        assert_eq!(decoded.sharpen_pct, 0);
+        assert_eq!(decoded.sharpen_mode, SharpenMode::Rcas);
+        assert_eq!(decoded.mip_bias, MipBiasMode::Off);
+        assert_eq!(decoded.reflex, ReflexMode::Off);
+        assert!(!decoded.vsync);
+        assert!(!decoded.ultrawide);
+        assert!(!decoded.weather_fix);
+        assert!(decoded.depth_of_field);
+        assert!(decoded.vignette);
+        assert!(decoded.aim_vignette);
+        assert!(decoded.dark_edges);
+        assert!(decoded.heat_haze);
+        assert!(decoded.motion_blur);
+        assert_eq!(decoded.motion_blur_scale_pct, 100);
+        assert_eq!(decoded.draw_scale_pct, 100);
+        assert_eq!(decoded.crowd_density_pct, 100);
+        assert_eq!(decoded.traffic_density_pct, 100);
+        assert_eq!(decoded.live_frame_rate, 0);
+        assert!(decoded.game_language.is_empty());
+        assert!(decoded.audio_async);
+        assert_eq!(decoded.audio_buffer_ms, DEFAULT_AUDIO_BUFFER_MS);
+        assert!(decoded.denormals_ftz);
+        assert!(decoded.inflate_cache_mb.is_empty());
+        assert_eq!(decoded.dstorage_cache_gb, 0);
+        assert!(decoded.mesh_exact);
+        assert!(decoded.cull_first);
+        assert!(decoded.driver_cache_trim);
+        assert_eq!(decoded.hitch_ms, DEFAULT_HITCH_MS);
+        assert_eq!(decoded.stall_s, DEFAULT_STALL_S);
+        assert!(!decoded.skip_nvprofile_prompt);
+        assert!(decoded.mouse_raw_thread);
+        assert!(!decoded.keep_turn_limit);
+        assert!(!decoded.native_actions);
+        assert!(!decoded.menu_mouse);
+        assert!(!decoded.hide_pad_cursor);
+        assert_eq!(decoded.perf_overlay, PerfOverlayMode::Off);
+        assert_eq!(decoded.overlay_theme, OverlayTheme::Ember);
+        assert_eq!(decoded.pipeline_banner, PipelineBannerMode::On);
 
         // Empty TOML also deserializes cleanly with `all_mips == false` (16 GB VRAM safety).
         let empty: LauncherConfig = toml::from_str("").unwrap();
@@ -3942,5 +4747,159 @@ extra_env = ""
         assert_eq!(ov_env.get("VICTORY_HDR").map(String::as_str), Some("0"));
         assert_eq!(ov_env.get("VICTORY_HW_RT").map(String::as_str), Some("0"));
         assert_eq!(ov_env.get("VICTORY_PROMPTS").map(String::as_str), Some("xbox"));
+    }
+
+    #[test]
+    fn hags_mode_interpretation_treats_missing_as_unknown() {
+        assert_eq!(interpret_hags_mode(Some(2)), Some(true));
+        assert_eq!(interpret_hags_mode(Some(1)), Some(false));
+        assert_eq!(interpret_hags_mode(None), None);
+        assert_eq!(interpret_hags_mode(Some(0)), None);
+        assert_eq!(interpret_hags_mode(Some(3)), None);
+    }
+
+    #[test]
+    fn vodka_wave_c_gui_switches_preserve_defaults_and_emit_expected_env() {
+        // Default config emits NONE of the new VODKA switches (0% cache invalidation).
+        let def = LauncherConfig::default();
+        let def_env = def.build_env_for_threads(Path::new("."), 16);
+        for key in [
+            "VICTORY_DLSS_RR",
+            "VICTORY_RR_PRESET",
+            "VICTORY_DLSS_KEEP_SR",
+            "VICTORY_SHARPEN",
+            "VICTORY_SHARPEN_MODE",
+            "VICTORY_MIP_BIAS",
+            "VICTORY_REFLEX",
+            "VICTORY_VSYNC",
+            "VICTORY_ULTRAWIDE",
+            "VICTORY_WEATHER_FIX",
+            "VICTORY_DEPTH_OF_FIELD",
+            "VICTORY_VIGNETTE",
+            "VICTORY_AIM_VIGNETTE",
+            "VICTORY_DARK_EDGES",
+            "VICTORY_HEAT_HAZE",
+            "VICTORY_MOTION_BLUR",
+            "VICTORY_MOTION_BLUR_SCALE",
+            "VICTORY_DRAW_SCALE",
+            "VICTORY_CROWD_DENSITY",
+            "VICTORY_TRAFFIC_DENSITY",
+            "VICTORY_FRAME_RATE",
+            "VICTORY_GAME_LANGUAGE",
+            "VICTORY_AUDIO_ASYNC",
+            "VICTORY_AUDIO_BUFFER_MS",
+            "VICTORY_DENORMALS",
+            "VICTORY_INFLATE_CACHE_MB",
+            "VICTORY_DSTORAGE_CACHE_GB",
+            "VICTORY_MESH_EXACT",
+            "VICTORY_CULL_FIRST",
+            "VICTORY_DRIVER_CACHE_TRIM",
+            "VICTORY_HITCH_MS",
+            "VICTORY_STALL_S",
+            "VICTORY_MOUSE_RAW_THREAD",
+            "VICTORY_TURN_LIMIT",
+            "VICTORY_NATIVE_ACTIONS",
+            "VICTORY_MENU_MOUSE",
+            "VICTORY_HIDE_PAD_CURSOR",
+            "VICTORY_PERF_OVERLAY",
+            "VICTORY_OVERLAY_THEME",
+            "VICTORY_PIPELINE_BANNER",
+        ] {
+            assert!(
+                !def_env.contains_key(key),
+                "{key} must stay unset at default config"
+            );
+        }
+
+        // Flipping every new control emits the exact runtime key & value.
+        let full = LauncherConfig {
+            cache_dir: r"C:\nonexistent-victory-cache".into(),
+            dlss_mode: DlssMode::UltraQuality,
+            dlss_rr: true,
+            dlss_rr_preset: DlssRrPreset::E,
+            dlss_keep_sr: false,
+            sharpen_pct: 60,
+            sharpen_mode: SharpenMode::Cas,
+            mip_bias: MipBiasMode::Auto,
+            reflex: ReflexMode::Boost,
+            vsync: true,
+            ultrawide: true,
+            weather_fix: true,
+            depth_of_field: false,
+            vignette: false,
+            aim_vignette: false,
+            dark_edges: false,
+            heat_haze: false,
+            motion_blur: false,
+            motion_blur_scale_pct: 50,
+            draw_scale_pct: 75,
+            crowd_density_pct: 50,
+            traffic_density_pct: 125,
+            live_frame_rate: 40,
+            game_language: "ru-RU".into(),
+            audio_async: false,
+            audio_buffer_ms: 120,
+            denormals_ftz: false,
+            inflate_cache_mb: "512".into(),
+            dstorage_cache_gb: 16,
+            mesh_exact: false,
+            cull_first: false,
+            driver_cache_trim: false,
+            hitch_ms: 0,
+            stall_s: 0,
+            mouse_raw_thread: false,
+            keep_turn_limit: true,
+            native_actions: true,
+            menu_mouse: true,
+            hide_pad_cursor: true,
+            perf_overlay: PerfOverlayMode::Simple,
+            overlay_theme: OverlayTheme::Ink,
+            pipeline_banner: PipelineBannerMode::Off,
+            ..LauncherConfig::default()
+        };
+        let env = full.build_env_for_threads(Path::new("."), 16);
+        assert_eq!(env.get("VICTORY_DLSS_MODE").map(String::as_str), Some("ultraquality"));
+        assert_eq!(env.get("VICTORY_DLSS_RR").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_RR_PRESET").map(String::as_str), Some("e"));
+        assert_eq!(env.get("VICTORY_DLSS_KEEP_SR").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_SHARPEN").map(String::as_str), Some("0.6"));
+        assert_eq!(env.get("VICTORY_SHARPEN_MODE").map(String::as_str), Some("cas"));
+        assert_eq!(env.get("VICTORY_MIP_BIAS").map(String::as_str), Some("auto"));
+        assert_eq!(env.get("VICTORY_REFLEX").map(String::as_str), Some("boost"));
+        assert_eq!(env.get("VICTORY_VSYNC").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_ULTRAWIDE").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_WEATHER_FIX").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_DEPTH_OF_FIELD").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_VIGNETTE").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_AIM_VIGNETTE").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_DARK_EDGES").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_HEAT_HAZE").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_MOTION_BLUR").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_MOTION_BLUR_SCALE").map(String::as_str), Some("0.5"));
+        assert_eq!(env.get("VICTORY_DRAW_SCALE").map(String::as_str), Some("75%"));
+        assert_eq!(env.get("VICTORY_CROWD_DENSITY").map(String::as_str), Some("50%"));
+        assert_eq!(env.get("VICTORY_TRAFFIC_DENSITY").map(String::as_str), Some("125%"));
+        assert_eq!(env.get("VICTORY_FRAME_RATE").map(String::as_str), Some("40"));
+        // Live FPS cap suppresses static `VICTORY_FRAME_INTERVAL_MS`.
+        assert!(!env.contains_key("VICTORY_FRAME_INTERVAL_MS"));
+        assert_eq!(env.get("VICTORY_GAME_LANGUAGE").map(String::as_str), Some("ru-RU"));
+        assert_eq!(env.get("VICTORY_AUDIO_ASYNC").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_AUDIO_BUFFER_MS").map(String::as_str), Some("120"));
+        assert_eq!(env.get("VICTORY_DENORMALS").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_INFLATE_CACHE_MB").map(String::as_str), Some("512"));
+        assert_eq!(env.get("VICTORY_DSTORAGE_CACHE_GB").map(String::as_str), Some("16"));
+        assert_eq!(env.get("VICTORY_MESH_EXACT").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_CULL_FIRST").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_DRIVER_CACHE_TRIM").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_HITCH_MS").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_STALL_S").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_MOUSE_RAW_THREAD").map(String::as_str), Some("0"));
+        assert_eq!(env.get("VICTORY_TURN_LIMIT").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_NATIVE_ACTIONS").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_MENU_MOUSE").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_HIDE_PAD_CURSOR").map(String::as_str), Some("1"));
+        assert_eq!(env.get("VICTORY_PERF_OVERLAY").map(String::as_str), Some("simple"));
+        assert_eq!(env.get("VICTORY_OVERLAY_THEME").map(String::as_str), Some("ink"));
+        assert_eq!(env.get("VICTORY_PIPELINE_BANNER").map(String::as_str), Some("off"));
     }
 }

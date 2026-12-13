@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::CreateEventW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
@@ -404,7 +404,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         a.queue.Signal(&a.fence, a.value)?;
         if a.fence.GetCompletedValue() < a.value {
             a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+            cardwait::wait(a.event, "aside copy queue", || {});
         }
     }
     DONE.store(cover, Ordering::Release);
@@ -1309,6 +1309,64 @@ fn submitting(phase: u64, lists: usize) {
     SUBMITTING[0].store(phase, Ordering::Relaxed);
 }
 
+/// Lock-free one-line summary of the submitting thread for `crate::stall::say`.
+pub(crate) fn submitting_now() -> String {
+    let phase = match SUBMITTING[0].load(Ordering::Relaxed) {
+        0 => "between submissions",
+        1 => "preparing a submission",
+        2 => "waiting for the card",
+        _ => "copying back",
+    };
+    let lists = SUBMITTING[1].load(Ordering::Relaxed);
+    let since = SUBMITTING[2].load(Ordering::Relaxed);
+    let elapsed_ms = if since == 0 {
+        0.0
+    } else {
+        now_us().saturating_sub(since) as f64 / 1000.0
+    };
+    format!(
+        "submitting thread: {phase} ({lists} lists, {elapsed_ms:.1} ms); submissions started {} finished {}",
+        STARTED.load(Ordering::Relaxed),
+        FINISHED.load(Ordering::Relaxed),
+    )
+}
+
+/// Per-frame microsecond breakdown slots for hitch diagnostics (`VICTORY_HITCH_MS`).
+/// Ported from VODKA (`crates/larp-gpu/src/host.rs`, GPL-3.0-or-later).
+pub(crate) const HITCH_PRESENT: usize = 0;
+pub(crate) const HITCH_DLSSFG: usize = 1;
+pub(crate) const HITCH_PREP: usize = 2;
+#[allow(dead_code)]
+pub(crate) const HITCH_PRE_PREP: usize = 3;
+pub(crate) const HITCH_GPU_WAIT: usize = 4;
+pub(crate) const HITCH_THIN_WAIT: usize = 5;
+pub(crate) const HITCH_REFLEX: usize = 6;
+pub(crate) const HITCH_FRAME_WAIT: usize = 7;
+#[allow(dead_code)]
+pub(crate) const HITCH_HEAPFEED: usize = 8;
+pub(crate) const HITCH_PSO_WAIT: usize = 9;
+static HITCH_US: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn note_hitch_us(slot: usize, us: u64) {
+    if us > 0 && hitch_threshold_us() != 0 {
+        HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
+    }
+}
+
+fn parse_hitch_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(65)
+        .saturating_mul(1000)
+}
+
+fn hitch_threshold_us() -> u64 {
+    static THRESH: OnceLock<u64> = OnceLock::new();
+    *THRESH.get_or_init(|| parse_hitch_ms(std::env::var("VICTORY_HITCH_MS").ok().as_deref()))
+}
+
 /// What was going on when the host device went: whether a submission was
 /// on the card, the pipeline library's state and the calls running in it,
 /// and the trail.
@@ -1438,10 +1496,8 @@ fn card_clock_watch(clock: &'static CardClock) {
             state.0
         };
         // SAFETY: the clock's fence and this thread's event.
-        unsafe {
-            if clock.fence.SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
+        if unsafe { clock.fence.SetEventOnCompletion(target, event) }.is_ok() {
+            cardwait::wait(event, "card clock", || {});
         }
         seen = target;
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1452,15 +1508,20 @@ fn card_clock_watch(clock: &'static CardClock) {
 }
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
-/// frame's time.
-fn card_clock_line(frames: f64, ms: f64) {
+/// frame's time. Returns the estimated GPU busy percentage (`0.0..=100.0`).
+fn card_clock_line(frames: f64, ms: f64) -> f64 {
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let busy = if ms > 0.0 {
+        (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
     tracing::info!(
-        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
+        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {busy:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
-         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
-        if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
+         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms"
     );
+    busy
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -1687,7 +1748,11 @@ fn test_agility_device() -> Option<ID3D12Device> {
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
+        Ok(host) => {
+            #[cfg(not(test))]
+            crate::drivercache::start();
+            Some(host)
+        }
         Err(e) if e.code() == D3D12_ERROR_INVALID_REDIST => {
             tracing::error!(error = %e, "{}", invalid_redist_message());
             None
@@ -1703,6 +1768,14 @@ pub(crate) fn host() -> Option<&'static Host> {
 /// The host GPU if already created, without initializing it.
 pub(crate) fn host_made() -> Option<&'static Host> {
     HOST.get().and_then(|o| o.as_ref())
+}
+
+/// Returns the host device-removed `HRESULT` if a host D3D12 device exists and
+/// has been removed (TDR / driver reset), without initializing the host.
+pub(crate) fn device_removed_reason() -> Option<crate::object::HRESULT> {
+    let host = host_made()?;
+    // SAFETY: plain COM call on our live host D3D12 device.
+    unsafe { host.device.GetDeviceRemovedReason() }.err().map(|e| e.code().0)
 }
 
 fn create() -> windows::core::Result<Host> {
@@ -5697,7 +5770,7 @@ enum Late {
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
     Write(usize, crate::queue::Written, usize),
     /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    Signal(crate::fence::FenceRef, u64),
 }
 
 struct Line {
@@ -5728,7 +5801,7 @@ struct Line {
     /// With [`relay`]: the fence signals of the flights currently being landed
     /// (cleared only after `crate::fence::set` runs in [`Host::relay_land`]),
     /// for [`late_signal_met`].
-    in_hand_signals: Vec<(usize, u64)>,
+    in_hand_signals: Vec<(crate::fence::FenceRef, u64)>,
     /// With [`card_steps`]: what the flights being landed write.
     landing: Vec<card_steps::Writer>,
     /// Total items ever pushed into `line` (strictly monotonic).
@@ -6257,15 +6330,15 @@ fn split<T>(lists: Vec<T>, order: Vec<usize>, cut: usize) -> Result<[Run<T>; 2],
 }
 
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
-/// air, if there are any, and is set when they are settled. Whether it
-/// did; if not the caller sets the fence now.
-pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
+/// air, if there are any, and is set when they are settled. Returns `Ok(())`
+/// when queued, or `Err(fence)` so the caller sets the fence now.
+pub(crate) fn late_signal(fence: crate::fence::FenceRef, value: u64) -> Result<(), crate::fence::FenceRef> {
     if !late() {
-        return false;
+        return Err(fence);
     }
     let mut line = line();
     if line.line.is_empty() && !line.settling {
-        return false;
+        return Err(fence);
     }
     line.line.push(Late::Signal(fence, value));
     line.pushed_seq += 1;
@@ -6273,6 +6346,25 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
     // the helper thread for it.
+    LINE_MOVED.notify_one();
+    RELAY_MOVED.notify_one();
+    Ok(())
+}
+
+/// Like [`late_signal`], taking a raw fence pointer and only calling `AddRef`
+/// (`FenceRef::new`) when there are flights in the air to queue behind.
+pub(crate) fn late_signal_this(fence: crate::object::This, value: u64) -> bool {
+    if !late() {
+        return false;
+    }
+    let mut line = line();
+    if line.line.is_empty() && !line.settling {
+        return false;
+    }
+    line.line.push(Late::Signal(crate::fence::FenceRef::new(fence), value));
+    line.pushed_seq += 1;
+    LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
+    drop(line);
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
     true
@@ -6301,11 +6393,11 @@ static LATE_FENCE_MET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// Pure lookup helper for [`late_signal_met`]: whether `line` holds a queued
 /// or in-hand [`Late::Signal`] reaching `(fence, value)`.
 fn line_has_signal(line: &Line, fence: usize, value: u64) -> bool {
-    line.in_hand_signals.iter().any(|&(f, v)| f == fence && v >= value)
+    line.in_hand_signals.iter().any(|(f, v)| f.addr() == fence && *v >= value)
         || line
             .line
             .iter()
-            .any(|item| matches!(item, Late::Signal(f, v) if *f == fence && *v >= value))
+            .any(|item| matches!(item, Late::Signal(f, v) if f.addr() == fence && *v >= value))
 }
 
 /// Whether a cross-queue GPU fence wait `(fence, value)` is already guaranteed
@@ -6500,10 +6592,7 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
     if let Err(e) = unsafe { fence.SetEventOnCompletion(target, event) } {
         fail(format_args!("{context}: SetEventOnCompletion({target}) failed: {e}"));
     }
-    let status = unsafe { WaitForSingleObject(event, INFINITE) };
-    if status != windows::Win32::Foundation::WAIT_OBJECT_0 {
-        fail(format_args!("{context}: fence wait failed: {status:?}"));
-    }
+    cardwait::wait(event, context, || {});
     let completed = unsafe { fence.GetCompletedValue() };
     if !fence_reached(completed, target) {
         fail(format_args!("{context}: fence {completed} did not reach {target}"));
@@ -6746,7 +6835,7 @@ fn relay_worker() {
                 line.in_hand_signals = items
                     .iter()
                     .filter_map(|l| match l {
-                        Late::Signal(fence, value) => Some((*fence, *value)),
+                        Late::Signal(fence, value) => Some((fence.clone(), *value)),
                         _ => None,
                     })
                     .collect();
@@ -7003,6 +7092,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod cardwait;
 pub(crate) mod indirects;
 mod lazy;
 #[cfg(feature = "diagnostics")]
@@ -8747,7 +8837,7 @@ impl Host {
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    cardwait::wait(event, "fetch copy behind", || {});
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -8762,7 +8852,7 @@ impl Host {
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                cardwait::wait(event, "fetch copy", || {});
                 Ok(after)
             })()
         };
@@ -8936,7 +9026,7 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
                 Late::Signal(fence, value) => {
-                    crate::fence::set(fence as crate::object::This, value);
+                    crate::fence::set(fence.as_this(), value);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
@@ -8949,7 +9039,7 @@ impl Host {
         self.log_messages();
         crate::land::spent(crate::land::stat::REST, telling);
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
-        {
+        let drop_signals = {
             let mut line = line();
             let Line {
                 line: items,
@@ -8970,7 +9060,7 @@ impl Host {
                 RECYCLE_MOVED.notify_one();
             }
             in_hand.clear();
-            in_hand_signals.clear();
+            let drop_signals = std::mem::take(in_hand_signals);
             landing.clear();
             // What is still in the air, from the flights that are.
             written.clear();
@@ -9004,7 +9094,9 @@ impl Host {
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
             *poke = true;
-        }
+            drop_signals
+        };
+        drop(drop_signals);
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
     }
@@ -9084,7 +9176,7 @@ impl Host {
                     self.queue.Signal(&self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    cardwait::wait(self.event, "fetch readback", || {});
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -9249,9 +9341,7 @@ impl Host {
         // SAFETY: `bake.fence` and `bake.event` are owned exclusively under `bake`.
         let waited = unsafe { bake.fence.SetEventOnCompletion(val, bake.event) };
         match waited {
-            Ok(()) => unsafe {
-                WaitForSingleObject(bake.event, INFINITE);
-            },
+            Ok(()) => cardwait::wait(bake.event, "internal upload", || {}),
             Err(e) => fail(format_args!(
                 "an internal upload submission could not be waited for ({e})"
             )),
@@ -9605,7 +9695,7 @@ impl Host {
                             working(false);
                             #[cfg(feature = "diagnostics")]
                             let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
+                            cardwait::wait(self.event, "settle late", || {});
                             stood(waiting);
                             working(true);
                         }
@@ -9684,7 +9774,7 @@ impl Host {
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
-                    Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                    Late::Signal(fence, value) => crate::fence::set(fence.as_this(), value),
                 }
             }
             if last > 0 {
@@ -10229,7 +10319,9 @@ impl Host {
                 texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
-            SUBMISSION_US[0].fetch_add(started.elapsed().saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            let prep_us = started.elapsed().saturating_sub(settled).as_micros() as u64;
+            SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+            note_hitch_us(HITCH_PREP, prep_us);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
@@ -10337,7 +10429,9 @@ impl Host {
                 texture_back_ranges.extend(list.deferred().texture_backs.iter().map(crate::texback::Back::range));
             }
             let writes = runs.iter().flat_map(|l| l.deferred().writes.clone()).collect();
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            let prep_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
+            SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
+            note_hitch_us(HITCH_PREP, prep_us);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
@@ -10420,7 +10514,7 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
+                        cardwait::wait(self.event, "host submit", || {});
                         stood(started);
                         working(true);
                     }
@@ -10462,8 +10556,10 @@ impl Host {
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
+        let prep_us = (prepared - started).as_micros() as u64;
+        SUBMISSION_US[0].fetch_add(prep_us, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        note_hitch_us(HITCH_PREP, prep_us);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -13247,6 +13343,79 @@ fn submit_split_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_SPLIT").is_none_or(|v| v != "0"))
 }
 
+/// Live VSync override (`0` = unset / read `VICTORY_VSYNC`, `1` = off, `2` = on).
+static VSYNC_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Live VSync toggle (`true` requests `Present(1, 0)` where supported).
+pub fn set_vsync(on: bool) {
+    VSYNC_OVERRIDE.store(if on { 2 } else { 1 }, Ordering::Release);
+}
+
+/// Whether explicit VSync (`VICTORY_VSYNC=1|on|true|yes` or [`set_vsync`]) is requested.
+pub fn vsync_requested() -> bool {
+    match VSYNC_OVERRIDE.load(Ordering::Acquire) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ENV_VSYNC: OnceLock<bool> = OnceLock::new();
+    *ENV_VSYNC.get_or_init(|| {
+        std::env::var("VICTORY_VSYNC").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        })
+    })
+}
+
+/// Pure resolver for `(sync_interval, flags)` passed to `IDXGISwapChain::Present`.
+fn resolve_present_params(
+    vsync: bool,
+    tearing: bool,
+    dlssg_active: bool,
+    dlssg_vsync_supported: Option<bool>,
+) -> (u32, DXGI_PRESENT, bool) {
+    if vsync {
+        if dlssg_active && dlssg_vsync_supported == Some(false) {
+            return (0, DXGI_PRESENT(0), true);
+        }
+        return (1, DXGI_PRESENT(0), false);
+    }
+    (
+        0,
+        if tearing {
+            DXGI_PRESENT_ALLOW_TEARING
+        } else {
+            DXGI_PRESENT(0)
+        },
+        false,
+    )
+}
+
+/// Resolved `(sync_interval, flags)` for `IDXGISwapChain::Present`.
+/// When `VICTORY_VSYNC=1`, uses `Present(1, 0)` on plain/FSR paths and on
+/// Streamline DLSS-G when `is_vsync_support_available` is supported (falling
+/// back to `Present(0, 0)` if Streamline explicitly reports VSync unsupported).
+pub(crate) fn present_params(tearing: bool) -> (u32, DXGI_PRESENT) {
+    let (interval, flags, dlssg_blocked) = resolve_present_params(
+        vsync_requested(),
+        tearing,
+        crate::streamline::fg_ready(),
+        crate::streamline::dlssg_vsync_supported(),
+    );
+    if dlssg_blocked {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "VSync: Streamline reports DLSS-G VSync unavailable on this driver/display \
+                 (is_vsync_support_available=false); falling back to sync_interval=0 without tearing"
+            );
+        }
+    }
+    (interval, flags)
+}
+
 /// Whether tearing is forced off (`VICTORY_NO_TEARING=1|on|true`), even where
 /// the OS supports `DXGI_PRESENT_ALLOW_TEARING`. Off by default: the current
 /// auto-enable is unchanged. For focused borderless/direct-flip tear bands or
@@ -15330,6 +15499,7 @@ struct Presenter {
 /// every few seconds.
 struct Meter {
     since: std::time::Instant,
+    presented: Option<std::time::Instant>,
     frames: u32,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
@@ -15344,6 +15514,7 @@ impl Meter {
         let now = std::time::Instant::now();
         Meter {
             since: now,
+            presented: None,
             frames: 0,
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
@@ -15361,6 +15532,34 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        crate::overlay::perf::frame();
+        let now = std::time::Instant::now();
+        let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        let drawn_now = crate::draw::drawn();
+        let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
+        if let Some(before) = self.presented.replace(now) {
+            let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            let thresh = hitch_threshold_us();
+            if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::hold_present() {
+                // Samples overlap across workers and nested waits; they cannot be summed.
+                tracing::warn!(
+                    dt_ms = format_args!("{:.1}", f64::from(dt_us) / 1e3),
+                    present_ms = format_args!("{:.1}", h_us[HITCH_PRESENT] as f64 / 1e3),
+                    dlssfg_ms = format_args!("{:.1}", h_us[HITCH_DLSSFG] as f64 / 1e3),
+                    prep_ms = format_args!("{:.1}", h_us[HITCH_PREP] as f64 / 1e3),
+                    pre_prep_ms = format_args!("{:.1}", h_us[HITCH_PRE_PREP] as f64 / 1e3),
+                    gpu_wait_ms = format_args!("{:.1}", h_us[HITCH_GPU_WAIT] as f64 / 1e3),
+                    thin_wait_ms = format_args!("{:.1}", h_us[HITCH_THIN_WAIT] as f64 / 1e3),
+                    reflex_ms = format_args!("{:.1}", h_us[HITCH_REFLEX] as f64 / 1e3),
+                    frame_wait_ms = format_args!("{:.1}", h_us[HITCH_FRAME_WAIT] as f64 / 1e3),
+                    heapfeed_ms = format_args!("{:.1}", h_us[HITCH_HEAPFEED] as f64 / 1e3),
+                    pso_wait_ms = format_args!("{:.1}", h_us[HITCH_PSO_WAIT] as f64 / 1e3),
+                    draws = frame_draws,
+                    making = crate::pipeline::making(),
+                    "hitch: frame interval exceeded threshold"
+                );
+            }
+        }
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -15418,7 +15617,8 @@ impl Meter {
         if crate::query::occlusion::enabled() {
             crate::query::occlusion::line();
         }
-        card_clock_line(frames, ms);
+        let gpu_busy = card_clock_line(frames, ms);
+        crate::overlay::perf::second(gpu_busy, copy_mb);
         crate::cardmeter::line(frames);
         {
             let [sent, worked, ring_wait, line_wait] = [0, 1, 2, 3].map(|i| {
@@ -15803,6 +16003,22 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        // If the game window was destroyed externally (forced close / session change),
+        // flush the pipeline cache and exit cleanly instead of running headless forever.
+        if !p.hwnd.0.is_null() {
+            // SAFETY: Win32 `IsWindow` safely validates any HWND value.
+            let alive = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(p.hwnd)).as_bool()
+            };
+            if !alive {
+                tracing::error!(
+                    hwnd = ?p.hwnd,
+                    "present: game window handle is no longer valid; saving pipeline cache and exiting"
+                );
+                crate::pipeline::save_pipeline_cache();
+                std::process::exit(0);
+            }
+        }
         if letterbox {
             static NOTED: std::sync::Once = std::sync::Once::new();
             NOTED.call_once(|| {
@@ -16054,6 +16270,13 @@ impl Host {
             };
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
+            if crate::overlay::shown()
+                && let Some(buffers) = crate::overlay::record(self, list, &back, format, width, height)
+            {
+                for buf in buffers {
+                    copy.keep(&buf);
+                }
+            }
             if composed {
                 list.ResourceBarrier(&[transition(
                     &back,
@@ -16112,6 +16335,7 @@ impl Host {
             // last whole picture stays (`crate::pipeline::hold_present`).
             if !crate::pipeline::hold_present() {
                 // Frame generation: the frame's markers, constants and tags.
+                let dlssfg_t0 = std::time::Instant::now();
                 let presenting = crate::streamline::present_begins_with(
                     frame,
                     crate::streamline::Planes {
@@ -16122,6 +16346,9 @@ impl Host {
                     [source_size.0, source_size.1],
                     letterbox.then(|| crate::compose::fit_rect(fit, (width, height))),
                 );
+                if presenting.is_some() {
+                    note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
+                }
                 if present_aside::refused_tearing() {
                     p.presents_tearing = false;
                 }
@@ -16138,6 +16365,7 @@ impl Host {
                 } else {
                     present_aside::present(&p.swap_chain, &mut p.presents_tearing, presenting);
                 }
+                crate::overlay::perf::presented();
                 crate::pipeline::presented();
                 crate::texture::ahead::presented();
             }
@@ -16160,6 +16388,7 @@ impl Host {
     pub(crate) fn drop_presenter(&self) {
         present_aside::wait();
         settle_now(WHY_SYNC);
+        SHOWN_IN.store(0, Ordering::Release);
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
         crate::hdr::reset_active();
     }
@@ -16174,6 +16403,7 @@ impl Host {
             Some(hwnd) => hwnd,
             None => window(width, height)?,
         };
+        SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -16383,10 +16613,136 @@ fn fullscreen_output_size(source: (u32, u32)) -> Option<(u32, u32)> {
     if same_shape(source, mode) { None } else { Some(monitor) }
 }
 
-/// The monitor of `hwnd`: its size as this process sees it (scaled by
-/// Windows' display scale, the process not being DPI aware), and its mode in
-/// pixels (`EnumDisplaySettingsW`; the first where there is none).
+/// Temporarily overrides the calling thread's DPI awareness to Per-Monitor v2
+/// while querying monitor bounds or placing a borderless window so Windows
+/// display scaling (125%/150%/200%) uses exact physical monitor pixels.
+///
+/// Dynamically probes `user32.dll!SetThreadDpiAwarenessContext` so older
+/// Windows 10 builds without Per-Monitor v2 gracefully degrade to a no-op.
+/// Ported from VODKA (`crates/larp-gpu/src/host.rs`, GPL-3.0-or-later).
+pub struct PerMonitorDpiAwareness {
+    previous: isize,
+    setter: Option<unsafe extern "system" fn(isize) -> isize>,
+}
+
+impl PerMonitorDpiAwareness {
+    /// Enters a Per-Monitor Aware v2 scope on the calling thread.
+    pub fn enter() -> Self {
+        type SetFn = unsafe extern "system" fn(isize) -> isize;
+        static SETTER: OnceLock<Option<SetFn>> = OnceLock::new();
+        let setter = *SETTER.get_or_init(|| {
+            // SAFETY: queries an already-loaded system DLL export by NUL-terminated name.
+            unsafe {
+                let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
+                let proc = windows::Win32::System::LibraryLoader::GetProcAddress(
+                    user32,
+                    windows::core::s!("SetThreadDpiAwarenessContext"),
+                )?;
+                Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, SetFn>(proc))
+            }
+        });
+        /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+        const PER_MONITOR_AWARE_V2: isize = -4;
+        // SAFETY: changes only the current thread's DPI awareness; `Drop` restores it.
+        let previous = setter.map_or(0, |f| unsafe { f(PER_MONITOR_AWARE_V2) });
+        Self { previous, setter }
+    }
+}
+
+impl Drop for PerMonitorDpiAwareness {
+    fn drop(&mut self) {
+        if self.previous != 0
+            && let Some(f) = self.setter
+        {
+            // SAFETY: `self.previous` was returned by `enter()` on this thread.
+            unsafe { f(self.previous) };
+        }
+    }
+}
+
+/// The HWND currently presenting our swap chain, for [`shown_dpi`].
+static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The monitor's DPI and the presenting window's physical client height, for
+/// DPI-aware overlay scaling (`overlay::corner_scale`). Dynamically probes
+/// `shcore.dll!GetDpiForMonitor` (with `user32.dll!GetDpiForWindow` fallback)
+/// inside [`PerMonitorDpiAwareness`] so all Windows 10 builds work cleanly.
+pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+    type MonitorDpiFn =
+        unsafe extern "system" fn(*mut std::ffi::c_void, u32, *mut u32, *mut u32) -> i32;
+    type WindowDpiFn = unsafe extern "system" fn(HWND) -> u32;
+
+    static MONITOR_DPI: OnceLock<Option<MonitorDpiFn>> = OnceLock::new();
+    static WINDOW_DPI: OnceLock<Option<WindowDpiFn>> = OnceLock::new();
+
+    let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let _dpi = PerMonitorDpiAwareness::enter();
+    let monitor_dpi = *MONITOR_DPI.get_or_init(|| {
+        // SAFETY: loading system `shcore.dll` from System32 and looking up `GetDpiForMonitor`.
+        unsafe {
+            let shcore =
+                LoadLibraryExW(w!("shcore.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let proc = GetProcAddress(shcore, windows::core::s!("GetDpiForMonitor"))?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, MonitorDpiFn>(proc))
+        }
+    });
+    let mut rect = RECT::default();
+    // SAFETY: live presenting window handle of this process.
+    let ok = unsafe { GetClientRect(hwnd, &mut rect) }.is_ok();
+    if !ok {
+        return None;
+    }
+    let client_h = (rect.bottom - rect.top).max(0) as u32;
+    let dpi = monitor_dpi
+        .and_then(|f| {
+            const MDT_EFFECTIVE_DPI: u32 = 0;
+            let (mut x, mut y) = (0u32, 0u32);
+            // SAFETY: valid HMONITOR and out pointers.
+            let hr = unsafe {
+                f(
+                    MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0,
+                    MDT_EFFECTIVE_DPI,
+                    &mut x,
+                    &mut y,
+                )
+            };
+            (hr == 0 && y > 0).then_some(y)
+        })
+        .or_else(|| {
+            let win_dpi = (*WINDOW_DPI.get_or_init(|| {
+                // SAFETY: querying already-loaded `user32.dll` for `GetDpiForWindow`.
+                unsafe {
+                    let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
+                    let proc = GetProcAddress(user32, windows::core::s!("GetDpiForWindow"))?;
+                    Some(std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        WindowDpiFn,
+                    >(proc))
+                }
+            }))?;
+            // SAFETY: live window handle.
+            let v = unsafe { win_dpi(hwnd) };
+            (v > 0).then_some(v)
+        })
+        .unwrap_or(96);
+    Some((dpi, client_h))
+}
+
+/// The monitor of `hwnd`: its physical bounds via [`PerMonitorDpiAwareness`]
+/// (or logical bounds if unsupported), and its active mode in pixels
+/// (`EnumDisplaySettingsW`).
 fn monitor_sizes(hwnd: HWND) -> Option<((u32, u32), (u32, u32))> {
+    let _dpi = PerMonitorDpiAwareness::enter();
     use windows::Win32::Graphics::Gdi::{
         DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
         MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
@@ -17507,7 +17863,8 @@ impl Host {
             if fence.GetCompletedValue() < 1 {
                 let event = CreateEventW(None, false, false, None).ok()?;
                 fence.SetEventOnCompletion(1, event).ok()?;
-                WaitForSingleObject(event, INFINITE);
+                cardwait::wait(event, "gpu counter readback", || {});
+                let _ = windows::Win32::Foundation::CloseHandle(event);
             }
             let mut data = std::ptr::null_mut();
             counter.readback.Map(0, None, Some(&mut data)).ok()?;
@@ -18973,6 +19330,13 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
     #[test]
     fn line_has_signal_matches_queued_and_in_hand_signals() {
+        let mut raw_fence = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut raw_fence),
+            crate::object::S_OK
+        );
+        let addr = raw_fence as usize;
+        let other = addr.wrapping_add(0x1000);
         let mut line = super::Line {
             line: Vec::new(),
             written: Vec::new(),
@@ -18988,20 +19352,21 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
             pushed_seq: 0,
             landed_seq: 0,
         };
-        assert!(!super::line_has_signal(&line, 0x1000, 1));
-        line.line.push(super::Late::Signal(0x1000, 5));
-        assert!(super::line_has_signal(&line, 0x1000, 1));
-        assert!(super::line_has_signal(&line, 0x1000, 5));
-        assert!(!super::line_has_signal(&line, 0x1000, 6));
-        assert!(!super::line_has_signal(&line, 0x2000, 1));
+        assert!(!super::line_has_signal(&line, addr, 1));
+        line.line.push(super::Late::Signal(crate::fence::FenceRef::new(raw_fence), 5));
+        assert!(super::line_has_signal(&line, addr, 1));
+        assert!(super::line_has_signal(&line, addr, 5));
+        assert!(!super::line_has_signal(&line, addr, 6));
+        assert!(!super::line_has_signal(&line, other, 1));
         // Simulates `relay_worker` draining `line.line` into `line.in_hand_signals`
         // before `relay_land` calls `crate::fence::set`.
         line.line.clear();
-        line.in_hand_signals.push((0x1000, 5));
-        assert!(super::line_has_signal(&line, 0x1000, 5));
-        assert!(!super::line_has_signal(&line, 0x1000, 6));
+        line.in_hand_signals.push((crate::fence::FenceRef::new(raw_fence), 5));
+        assert!(super::line_has_signal(&line, addr, 5));
+        assert!(!super::line_has_signal(&line, addr, 6));
         line.in_hand_signals.clear();
-        assert!(!super::line_has_signal(&line, 0x1000, 1));
+        assert!(!super::line_has_signal(&line, addr, 1));
+        assert_eq!(crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(raw_fence, 0x10)(raw_fence), 0);
     }
 
     #[test]
@@ -19313,6 +19678,89 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(tier_text(D3D12_RAYTRACING_TIER_1_0.0), "1.0");
         assert_eq!(tier_text(D3D12_RAYTRACING_TIER_1_1.0), "1.1");
         assert_eq!(tier_text(D3D12_RAYTRACING_TIER_1_1.0 + 1), "1.1+");
+    }
+
+    #[test]
+    fn present_params_honors_vsync_and_dlssg_vsync_capability() {
+        use super::resolve_present_params;
+        use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING};
+        // VSync off + tearing on -> interval 0 with ALLOW_TEARING.
+        assert_eq!(
+            resolve_present_params(false, true, false, None),
+            (0, DXGI_PRESENT_ALLOW_TEARING, false)
+        );
+        // VSync off + tearing off -> interval 0 without tearing.
+        assert_eq!(
+            resolve_present_params(false, false, false, None),
+            (0, DXGI_PRESENT(0), false)
+        );
+        // VSync on (no DLSS-G) -> interval 1, flags 0.
+        assert_eq!(
+            resolve_present_params(true, true, false, None),
+            (1, DXGI_PRESENT(0), false)
+        );
+        // VSync on + DLSS-G reports supported -> interval 1, flags 0.
+        assert_eq!(
+            resolve_present_params(true, true, true, Some(true)),
+            (1, DXGI_PRESENT(0), false)
+        );
+        // VSync on + DLSS-G explicitly reports unsupported -> interval 0, flags 0, blocked=true.
+        assert_eq!(
+            resolve_present_params(true, true, true, Some(false)),
+            (0, DXGI_PRESENT(0), true)
+        );
+    }
+
+    #[test]
+    fn hitch_threshold_parses_defaults_and_disables_on_zero() {
+        use super::parse_hitch_ms;
+        assert_eq!(parse_hitch_ms(None), 65_000);
+        assert_eq!(parse_hitch_ms(Some("bad")), 65_000);
+        assert_eq!(parse_hitch_ms(Some("0")), 0);
+        assert_eq!(parse_hitch_ms(Some(" 50 ")), 50_000);
+    }
+
+    #[test]
+    fn per_monitor_dpi_scope_restores_the_thread_context() {
+        use super::PerMonitorDpiAwareness;
+        // Dynamically check GetThreadDpiAwarenessContext / AreDpiAwarenessContextsEqual if present.
+        let (get_ctx, equal_ctx) = unsafe {
+            let Ok(u32_mod) =
+                windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("user32.dll"))
+            else {
+                return;
+            };
+            let Some(g) = windows::Win32::System::LibraryLoader::GetProcAddress(
+                u32_mod,
+                windows::core::s!("GetThreadDpiAwarenessContext"),
+            ) else {
+                return;
+            };
+            let Some(e) = windows::Win32::System::LibraryLoader::GetProcAddress(
+                u32_mod,
+                windows::core::s!("AreDpiAwarenessContextsEqual"),
+            ) else {
+                return;
+            };
+            (
+                g,
+                std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    unsafe extern "system" fn(isize, isize) -> i32,
+                >(e),
+            )
+        };
+        // SAFETY: only queries the current test thread's DPI awareness context.
+        unsafe {
+            let before = get_ctx();
+            {
+                let _scope = PerMonitorDpiAwareness::enter();
+                let current = get_ctx();
+                assert_ne!(equal_ctx(current, -4), 0);
+            }
+            let after = get_ctx();
+            assert_ne!(equal_ctx(before, after), 0);
+        }
     }
 }
 

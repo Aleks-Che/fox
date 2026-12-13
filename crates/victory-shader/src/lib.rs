@@ -46,6 +46,12 @@ pub(crate) const SCOPED_BUFFER_STORE: &str = include_str!("emit/lower/buffer_sto
 pub(crate) const SCOPED_MEMORY: &str = include_str!("emit/lower/memory.rs");
 pub(crate) const SCOPED_RAYQUERY: &str = include_str!("emit/rayquery.rs");
 pub(crate) const SCOPED_SITES_PLAN: &str = include_str!("emit/sites/plan.rs");
+pub(crate) const SCOPED_MESHEXACT: &str = include_str!("emit/meshexact.rs");
+pub(crate) const SCOPED_MESHCOUNTS: &str = include_str!("emit/meshcounts.rs");
+/// Scoped source of `emit/postfx.rs`, hashed per-program inside [`emit::postfx_key`]
+/// only when at least one post-processing strip is active (0% invalidation when all
+/// effects remain ON).
+pub const SCOPED_POSTFX: &str = include_str!("emit/postfx.rs");
 
 /// The translator's core sources, by which translations kept on disk tell
 /// whether this translator made them (`victory-gpu`'s `shader_cache`): a
@@ -112,6 +118,9 @@ pub fn scoped_sources() -> &'static [&'static str] {
         SCOPED_MEMORY,
         SCOPED_RAYQUERY,
         SCOPED_SITES_PLAN,
+        SCOPED_MESHEXACT,
+        SCOPED_MESHCOUNTS,
+        SCOPED_POSTFX,
     ]
 }
 

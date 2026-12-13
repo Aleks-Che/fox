@@ -683,6 +683,21 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Host pipeline counters for the performance overlay and compilation banner:
+/// `[made, loaded, making_now, queued]` (compiled by the driver, loaded from
+/// the pipeline library, currently compiling on workers/title threads, and
+/// queued/pending).
+#[cfg(windows)]
+pub fn host_counts() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [
+        library::MADE.load(Relaxed),
+        library::LOADED.load(Relaxed),
+        make::making_now(),
+        make::waiting(),
+    ]
+}
+
 /// Whether the frame about to be shown is not, and the picture on the screen
 /// stays as it was (`VICTORY_FIRST_HOLD`, on unless `0`): on a first start
 /// ([`library::cold_start`]) while at least 64 host pipelines are being made,
@@ -1060,6 +1075,8 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+#[cfg(windows)]
+mod cullfirst;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]

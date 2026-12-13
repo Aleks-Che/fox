@@ -32,7 +32,7 @@ mod cardmeter;
 #[cfg(windows)]
 mod compose;
 pub mod console;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
@@ -42,6 +42,8 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod drivercache;
 #[cfg(windows)]
 pub mod dxr;
 pub mod dxgi;
@@ -103,6 +105,10 @@ mod rootsig;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]
+pub mod overlay;
+#[cfg(windows)]
+pub mod rr;
+#[cfg(windows)]
 mod rt;
 #[cfg(windows)]
 mod safecopy;
@@ -117,9 +123,17 @@ pub(crate) mod shaders;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+pub mod mip_bias;
+#[cfg(windows)]
 mod nvapi;
 #[cfg(windows)]
+pub mod reflex;
+#[cfg(windows)]
 mod shadow;
+#[cfg(windows)]
+pub mod sharpen;
+#[cfg(windows)]
+pub mod stall;
 #[cfg(windows)]
 pub mod streamline;
 #[cfg(windows)]
@@ -145,8 +159,7 @@ mod watch;
 mod texback;
 
 #[cfg(windows)]
-pub use host::on_failure;
-pub use host::log_defrag_counters;
+pub use host::{PerMonitorDpiAwareness, log_defrag_counters, on_failure, set_vsync, vsync_requested};
 
 /// Reserves contiguous upload staging address space early at startup before the
 /// title fragments virtual memory.

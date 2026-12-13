@@ -22,6 +22,11 @@ pub mod mapmouse;
 #[cfg(windows)]
 pub mod mousehook;
 #[cfg(windows)]
+pub mod native_actions;
+pub mod population;
+pub mod rainrange;
+pub mod settings;
+#[cfg(windows)]
 pub mod vehicle;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
@@ -32,6 +37,7 @@ mod registry;
 pub mod runtime;
 
 pub use host::HostPolicy;
+pub use modules::kernel::{console_float_mode, title_thread};
 pub use registry::{HleExport, HleModule, registry};
 pub use victory_gpu::console;
 #[cfg(all(windows, feature = "diagnostics"))]

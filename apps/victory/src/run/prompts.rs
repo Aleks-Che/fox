@@ -3,14 +3,21 @@
 //! and the active Windows keyboard layout's printed letters into
 //! `victory_game::prompts`, and installs the build-checked UI movie hook.
 //!
+//! When `VICTORY_PROMPTS=auto`, installs live multi-style prompts via
+//! `victory_game::prompts::hook::install_choice` (KeyCaps + PlayStation + stock
+//! Xbox) so on-screen prompts switch live on the very next frame as the player
+//! moves between keyboard/mouse, PlayStation, and Xbox controllers.
+//!
 //! Strictly opt-in: when `VICTORY_PROMPTS` is unset, empty, `0`, `off`, or
 //! `xbox`, zero pad probes run and zero hooks are installed.
 
 use std::ffi::OsStr;
 
 use victory_game::pad::PadControl;
+use victory_game::prompts::Style;
 #[cfg(windows)]
-use victory_game::prompts::{self, PromptsAsked, Style};
+use victory_game::prompts::{self, PromptsAsked};
+use victory_hle::modules::gameinput::LastInput;
 
 /// Controls file names matching `victory_hle::modules::gameinput::FUNCTIONS`
 /// in the exact same order, with their default virtual-key pairs.
@@ -41,11 +48,24 @@ const CONTROL_DEFAULTS: [(&str, PadControl, [u8; 2]); 24] = [
     ("look_right", PadControl::RightStickRight, [b'L', 0]),
 ];
 
+fn is_right_stick(control: PadControl) -> bool {
+    matches!(
+        control,
+        PadControl::RightStickUp
+            | PadControl::RightStickDown
+            | PadControl::RightStickLeft
+            | PadControl::RightStickRight
+    )
+}
+
 /// Parses a `VICTORY_CONTROLS_FILE` payload using the same grammar as
 /// `victory_hle::modules::gameinput::Controls::parse`.
 ///
 /// Returns `(mouse_enabled, bound_keys)` where `bound_keys` lists every
-/// gamepad control and its non-zero virtual keys in priority order.
+/// gamepad control and its non-zero virtual keys in priority order. When mouse
+/// look is enabled (`mouse` is not `0`), any right-stick direction still at its
+/// default `I`/`J`/`K`/`L` binding is omitted so `victory_game::prompts` draws
+/// `Mouse` / `M↑` / `M↓` / `M←` / `M→` instead of `I`/`J`/`K`/`L`.
 #[cfg(any(windows, test))]
 pub(super) fn parse_bound_keys(text: &str) -> (bool, Vec<(PadControl, Vec<u8>)>) {
     let mut mouse = true;
@@ -66,12 +86,52 @@ pub(super) fn parse_bound_keys(text: &str) -> (bool, Vec<(PadControl, Vec<u8>)>)
     let bound = CONTROL_DEFAULTS
         .iter()
         .zip(keys)
-        .map(|(&(_, control, _), pair)| {
+        .filter_map(|(&(_, control, default_pair), pair)| {
+            if mouse && is_right_stick(control) && pair == default_pair {
+                return None;
+            }
             let active: Vec<u8> = pair.into_iter().filter(|&vk| vk != 0).collect();
-            (control, active)
+            Some((control, active))
         })
         .collect();
     (mouse, bound)
+}
+
+/// Initial prompt look for `VICTORY_PROMPTS=auto` before any input event arrives:
+/// PlayStation pad present -> PlayStation, XInput pad connected (or explicit
+/// `VICTORY_CONTROLS=pad`) -> stock Xbox (`None`), mouse look / KBM active ->
+/// KeyCaps, else stock Xbox (`None`) until first input switches it live.
+#[cfg(any(windows, test))]
+pub(super) fn auto_initial_style(
+    playstation_pad: impl FnOnce() -> bool,
+    xinput_pad: impl FnOnce() -> bool,
+    mnk_enabled: bool,
+    pad_only: bool,
+) -> Option<Style> {
+    if playstation_pad() {
+        Some(Style::PlayStation)
+    } else if pad_only || xinput_pad() {
+        None
+    } else if mnk_enabled {
+        Some(Style::KeyCaps)
+    } else {
+        None
+    }
+}
+
+/// Maps the latest deliberate input device to the active prompt look, falling
+/// back to `at_start` before any input has occurred.
+#[cfg(any(windows, test))]
+pub(super) fn auto_pick_style(
+    last: Option<LastInput>,
+    at_start: Option<Style>,
+) -> Option<Style> {
+    match last {
+        None => at_start,
+        Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
+        Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
+        Some(LastInput::Pad) => None,
+    }
 }
 
 /// Resolves `(mnk_enabled, pad_only)` from environment settings and the
@@ -134,59 +194,6 @@ fn printed_letters() -> [u8; 26] {
     })
 }
 
-/// Whether an XInput gamepad is connected in any of the four host slots right
-/// now. Probed lazily only when `VICTORY_PROMPTS=auto` reaches the XInput step
-/// (an empty XInput slot can take several milliseconds to answer).
-#[cfg(windows)]
-fn xinput_pad_present() -> bool {
-    use std::ffi::{c_char, c_void};
-
-    #[repr(C)]
-    struct XInputState {
-        packet_number: u32,
-        gamepad: [u8; 12],
-    }
-    const _: () = assert!(
-        std::mem::size_of::<XInputState>() == 16 && std::mem::align_of::<XInputState>() == 4
-    );
-    type GetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn LoadLibraryA(name: *const c_char) -> *mut c_void;
-        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
-        fn FreeLibrary(module: *mut c_void) -> i32;
-    }
-
-    for dll in [c"xinput1_4.dll", c"xinput9_1_0.dll"] {
-        // SAFETY: NUL-terminated ASCII system DLL name.
-        let module = unsafe { LoadLibraryA(dll.as_ptr()) };
-        if module.is_null() {
-            continue;
-        }
-        // SAFETY: `module` is live and `"XInputGetState"` is NUL-terminated.
-        let proc = unsafe { GetProcAddress(module, c"XInputGetState".as_ptr()) };
-        let present = if !proc.is_null() {
-            // SAFETY: `XInputGetState` uses the Win32 `system` ABI matching `GetStateFn`.
-            let get_state: GetStateFn = unsafe { std::mem::transmute(proc) };
-            (0..4u32).any(|slot| {
-                let mut state = XInputState {
-                    packet_number: 0,
-                    gamepad: [0; 12],
-                };
-                // SAFETY: `state` has exact `XINPUT_STATE` layout and alignment.
-                unsafe { get_state(slot, &raw mut state) == 0 }
-            })
-        } else {
-            false
-        };
-        // SAFETY: balanced with `LoadLibraryA` above.
-        unsafe { FreeLibrary(module) };
-        return present;
-    }
-    false
-}
-
 /// Reads `VICTORY_PROMPTS` and installs the build-checked button-prompt hook
 /// when opted in. No-op when `VICTORY_PROMPTS` is unset, `0`, `off`, or `xbox`.
 #[cfg(windows)]
@@ -195,6 +202,10 @@ pub(super) fn install_from_env(image: &victory_loader::LoadedImage, hash: &str) 
     if asked == PromptsAsked::Xbox {
         return;
     }
+    let Some(build) = victory_game::identify(hash) else {
+        eprintln!("prompts        skipped (unknown build)");
+        return;
+    };
     let controls_file = std::env::var_os("VICTORY_CONTROLS_FILE");
     let controls_text = (asked != PromptsAsked::Forced(Style::PlayStation))
         .then(|| {
@@ -204,48 +215,66 @@ pub(super) fn install_from_env(image: &victory_loader::LoadedImage, hash: &str) 
                 .and_then(|p| std::fs::read_to_string(p).ok())
         })
         .flatten();
-    let (mnk_enabled, pad_only) = if asked == PromptsAsked::Auto {
-        let controls_env = std::env::var("VICTORY_CONTROLS").ok();
-        let mouse_look_env = std::env::var("VICTORY_MOUSE_LOOK").ok();
-        resolve_controls_mode(
-            controls_env.as_deref(),
-            controls_file.as_deref(),
-            mouse_look_env.as_deref(),
-            controls_text.as_deref(),
-        )
-    } else {
-        (false, false)
-    };
-    let style = prompts::resolve_style(
-        asked,
-        mnk_enabled,
-        pad_only,
-        victory_hle::modules::gameinput::playstation_pad_present,
-        xinput_pad_present,
+    let controls_env = std::env::var("VICTORY_CONTROLS").ok();
+    let mouse_look_env = std::env::var("VICTORY_MOUSE_LOOK").ok();
+    let (mnk_enabled, pad_only) = resolve_controls_mode(
+        controls_env.as_deref(),
+        controls_file.as_deref(),
+        mouse_look_env.as_deref(),
+        controls_text.as_deref(),
     );
-    let Some(style) = style else {
-        return;
-    };
-    let label = match style {
-        Style::PlayStation => "PlayStation symbols",
-        Style::KeyCaps => "Keyboard key caps",
-    };
-    let Some(build) = victory_game::identify(hash) else {
-        eprintln!("prompts        {label}: skipped (unknown build)");
-        return;
-    };
-    if style == Style::KeyCaps {
+
+    if matches!(asked, PromptsAsked::Auto | PromptsAsked::Forced(Style::KeyCaps)) {
         let _ = prompts::use_printed_letters(printed_letters());
         if let Some(text) = controls_text.as_deref() {
             let (_, bound) = parse_bound_keys(text);
             let _ = prompts::use_bound_keys(bound);
+        } else if mnk_enabled {
+            // Mouse look without a controls file still omits default I/J/K/L
+            // right-stick bindings so `(R)` prompts display `Mouse` / `M↑↓←→`.
+            let (_, bound) = parse_bound_keys("");
+            let _ = prompts::use_bound_keys(bound);
         }
     }
-    // SAFETY: `image` is mapped and bound for the verified `build`, and no
-    // title thread runs yet.
-    match unsafe { prompts::hook::install(image, build.key_prompts, style) } {
-        Ok(()) => println!("prompts        {label}: hook placed"),
-        Err(refused) => eprintln!("prompts        {label}: {refused}"),
+
+    match asked {
+        PromptsAsked::Auto => {
+            let at_start = auto_initial_style(
+                victory_hle::modules::gameinput::playstation_pad_present,
+                victory_hle::modules::gameinput::xinput_connected,
+                mnk_enabled,
+                pad_only,
+            );
+            let pick: prompts::hook::Pick = Box::new(move || {
+                auto_pick_style(victory_hle::modules::gameinput::last_input(), at_start)
+            });
+            // SAFETY: `image` is mapped and bound for the verified `build`, and
+            // no title thread runs yet.
+            match unsafe {
+                prompts::hook::install_choice(
+                    image,
+                    build.key_prompts,
+                    vec![Style::KeyCaps, Style::PlayStation],
+                    pick,
+                )
+            } {
+                Ok(()) => println!("prompts        live auto (KBM / PlayStation / Xbox): hook placed"),
+                Err(refused) => eprintln!("prompts        live auto: {refused}"),
+            }
+        }
+        PromptsAsked::Forced(style) => {
+            let label = match style {
+                Style::PlayStation => "PlayStation symbols",
+                Style::KeyCaps => "Keyboard key caps",
+            };
+            // SAFETY: `image` is mapped and bound for the verified `build`, and
+            // no title thread runs yet.
+            match unsafe { prompts::hook::install(image, build.key_prompts, style) } {
+                Ok(()) => println!("prompts        {label}: hook placed"),
+                Err(refused) => eprintln!("prompts        {label}: {refused}"),
+            }
+        }
+        PromptsAsked::Xbox => {}
     }
 }
 
@@ -255,8 +284,12 @@ mod tests {
 
     use victory_game::pad::PadControl;
     use victory_game::prompts::{PromptsAsked, Style, resolve_style};
+    use victory_hle::modules::gameinput::LastInput;
 
-    use super::{parse_bound_keys, printed_letters_with, resolve_controls_mode};
+    use super::{
+        auto_initial_style, auto_pick_style, parse_bound_keys, printed_letters_with,
+        resolve_controls_mode,
+    };
 
     #[test]
     fn parse_bound_keys_applies_overrides_and_mouse_flag() {
@@ -276,6 +309,89 @@ mod tests {
         assert_eq!(keys(PadControl::RightStickUp), &[] as &[u8]);
         // Untouched controls keep the stand-in pad defaults.
         assert_eq!(keys(PadControl::LeftStickUp), b"W");
+        assert_eq!(keys(PadControl::RightStickDown), b"K");
+    }
+
+    #[test]
+    fn parse_bound_keys_omits_default_ijkl_right_stick_when_mouse_look_is_active() {
+        // Default mouse=1 with untouched I/J/K/L: all four RightStick* controls omitted
+        // so `victory_game::prompts` displays `Mouse` / `M↑↓←→`.
+        let (mouse, bound) = parse_bound_keys("a 20\n");
+        assert!(mouse);
+        for control in [
+            PadControl::RightStickUp,
+            PadControl::RightStickDown,
+            PadControl::RightStickLeft,
+            PadControl::RightStickRight,
+        ] {
+            assert!(
+                !bound.iter().any(|(c, _)| *c == control),
+                "{control:?} should be omitted when mouse look is active"
+            );
+        }
+        // Explicitly rebinding a right-stick direction to a non-default key keeps it.
+        let (mouse2, bound2) = parse_bound_keys("mouse 1\nlook_up 26\n");
+        assert!(mouse2);
+        assert_eq!(
+            bound2
+                .iter()
+                .find(|(c, _)| *c == PadControl::RightStickUp)
+                .map(|(_, v)| v.as_slice()),
+            Some(&[0x26][..])
+        );
+        assert!(
+            !bound2
+                .iter()
+                .any(|(c, _)| *c == PadControl::RightStickDown)
+        );
+    }
+
+    #[test]
+    fn auto_prompts_pick_initial_and_switch_live_by_last_input() {
+        // PlayStation pad takes precedence and skips the XInput probe.
+        assert_eq!(
+            auto_initial_style(|| true, || panic!("xinput probe not needed"), true, false),
+            Some(Style::PlayStation)
+        );
+        // XInput pad chooses stock Xbox (`None`) initially.
+        assert_eq!(
+            auto_initial_style(|| false, || true, true, false),
+            None
+        );
+        // No pads + mouse look chooses KeyCaps initially.
+        assert_eq!(
+            auto_initial_style(|| false, || false, true, false),
+            Some(Style::KeyCaps)
+        );
+        // Explicit pad-only mode skips XInput probe and chooses stock Xbox.
+        assert_eq!(
+            auto_initial_style(|| false, || panic!("xinput probe not needed"), false, true),
+            None
+        );
+        // No pads and no mouse look defaults to stock Xbox until first input.
+        assert_eq!(
+            auto_initial_style(|| false, || false, false, false),
+            None
+        );
+
+        // Live switching on every frame from `last_input()`.
+        assert_eq!(
+            auto_pick_style(None, Some(Style::PlayStation)),
+            Some(Style::PlayStation)
+        );
+        assert_eq!(auto_pick_style(None, None), None);
+        assert_eq!(
+            auto_pick_style(Some(LastInput::KeyboardMouse), None),
+            Some(Style::KeyCaps)
+        );
+        assert_eq!(
+            auto_pick_style(Some(LastInput::PlayStationPad), Some(Style::KeyCaps)),
+            Some(Style::PlayStation)
+        );
+        assert_eq!(
+            auto_pick_style(Some(LastInput::Pad), Some(Style::PlayStation)),
+            None
+        );
     }
 
     #[test]

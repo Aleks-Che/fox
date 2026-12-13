@@ -131,11 +131,14 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
-/// Makes the host descriptor for what the title wrote at `handle`, if it
-/// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
-/// so `Heap::drop` cannot free the heap concurrently.
+/// Runs `f` on `handle`'s host heap slot once materialized, or queues `index`
+/// in `pending` for replay on first bind when `heap.host` is not yet created.
+/// Keeps `SHADER_HEAPS` locked for the duration so `Heap::drop` cannot free
+/// the heap concurrently.
+///
+/// Ported from VODKA (`larp-gpu/src/descriptor.rs`, GPL-3.0-or-later).
 #[cfg(windows)]
-fn mirror(handle: u64) {
+fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let Some(&(_, _, at)) = heaps
         .iter()
@@ -149,11 +152,11 @@ fn mirror(handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
-    // Fast path: once the host heap exists (permanent for its lifetime), mirror
+    // Fast path: once the host heap exists (permanent for its lifetime), run
     // directly without serializing all threads on `heap.pending`.
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            host.mirror(index, handle, false);
+            f(host, index);
         }
         return;
     }
@@ -163,10 +166,29 @@ fn mirror(handle: u64) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror(index, handle, false);
+                f(host, index);
             }
         }
     }
+}
+
+/// Makes the host descriptor for what the title wrote at `handle`, if it
+/// is in a shader-visible heap.
+#[cfg(windows)]
+fn mirror(handle: u64) {
+    with_host_or_pending(handle, |host, index| {
+        host.mirror(index, handle, false);
+    });
+}
+
+/// Forces the host descriptor at `handle` to be rebuilt even if its normalized
+/// key matches what was previously mirrored (fixes stale/black placed textures
+/// when a new texture re-aliases an address with the same shape).
+#[cfg(windows)]
+pub(crate) fn remake(handle: u64) {
+    with_host_or_pending(handle, |host, index| {
+        host.remake(index, handle);
+    });
 }
 
 /// Mirrors `count` contiguous descriptors starting at `dst` (`step` bytes apart)
@@ -1994,6 +2016,21 @@ pub(crate) extern "system" fn create_uav(
     record(handle, view);
 }
 
+/// Like [`record`], for placed SRVs/UAVs: forces [`remake`] on the host slot so
+/// a newly placed texture at a reused GPU address with an identical normalized
+/// descriptor shape never skips recreating its host view (preventing stale/black
+/// textures).
+fn record_placed(handle: u64, view: View) {
+    if handle == 0 {
+        return;
+    }
+    let [i, generation] = words_for(view);
+    // SAFETY: the handle is a descriptor slot, at least 16 bytes.
+    unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    #[cfg(windows)]
+    remake(handle);
+}
+
 /// Device methods 0x230 and 0x238: shader resource and unordered access
 /// views of memory the title placed itself, `(resource desc, view desc,
 /// handle)`.
@@ -2005,7 +2042,7 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let (resource, desc) = normal_placed(false, resource, desc);
-        record(handle, View::Placed(false, resource, desc));
+        record_placed(handle, View::Placed(false, resource, desc));
     }
 }
 
@@ -2017,7 +2054,7 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let (resource, desc) = normal_placed(true, resource, desc);
-        record(handle, View::Placed(true, resource, desc));
+        record_placed(handle, View::Placed(true, resource, desc));
     }
 }
 

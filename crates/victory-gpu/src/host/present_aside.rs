@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
-use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING, IDXGISwapChain3};
+use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, IDXGISwapChain3};
 
 /// Whether the switch is on (and the split sender, which it needs, works).
 pub(crate) fn on() -> bool {
@@ -147,24 +147,21 @@ fn presenter(jobs: std::sync::mpsc::Receiver<Job>) {
     }
 }
 
-/// The Present call with frame generation's timing and closing markers.
+/// The Present call with frame generation's timing, VSync resolution,
+/// standalone Reflex markers, and hitch telemetry.
 pub(crate) fn present(
     swap_chain: &IDXGISwapChain3,
     tearing: &mut bool,
     presenting: Option<crate::streamline::Presenting>,
 ) {
+    let reflex_frame = crate::reflex::present_begin();
     let called = crate::streamline::present_called(&presenting);
+    let (sync_interval, flags) = super::present_params(*tearing);
+    let present_t0 = std::time::Instant::now();
     // SAFETY: our swap chain; its back buffer's copy is on the queue.
     unsafe {
-        let shown = swap_chain.Present(
-            0,
-            if *tearing {
-                DXGI_PRESENT_ALLOW_TEARING
-            } else {
-                DXGI_PRESENT(0)
-            },
-        );
-        if shown.is_err() && *tearing {
+        let shown = swap_chain.Present(sync_interval, flags);
+        if shown.is_err() && sync_interval == 0 && *tearing {
             // Refused (full screen, say): at the next refresh from here on.
             tracing::warn!(
                 error = ?shown,
@@ -185,8 +182,10 @@ pub(crate) fn present(
             });
         }
     }
+    super::note_hitch_us(super::HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
     crate::streamline::present_returned(called);
     crate::streamline::present_ends(presenting);
+    crate::reflex::present_end(reflex_frame);
 }
 
 #[cfg(test)]

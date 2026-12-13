@@ -5,11 +5,13 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 use crate::config::{LauncherConfig, find_game_exe, find_victory_exe};
+use crate::crash_diag::{self, CrashDiagnosis, RunKind};
 
 #[cfg(windows)]
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
@@ -29,11 +31,29 @@ fn apply_clean_env(cmd: &mut Command, vars: &BTreeMap<String, String>) {
     }
 }
 
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// Launches the game through `victory.exe`, always running shader pre-warming
 /// (`victory.exe shaders`) automatically beforehand with the active translation
 /// switches (`VICTORY_EARLY_DEPTH`, `VICTORY_CACHE_DIR`) so gameplay never
 /// stalls on cold shader translation.
+#[allow(dead_code)]
 pub fn launch_game(cfg: &LauncherConfig, launcher_dir: &Path) -> Result<String, String> {
+    launch_game_monitored(cfg, launcher_dir, |_| {})
+}
+
+/// Same as [`launch_game`], plus monitors the spawned `victory.exe` process on
+/// a lightweight background thread and invokes `on_crash` with a classified
+/// [`CrashDiagnosis`] whenever the game exits with a non-zero exit code.
+pub fn launch_game_monitored(
+    cfg: &LauncherConfig,
+    launcher_dir: &Path,
+    on_crash: impl FnOnce(CrashDiagnosis) + Send + 'static,
+) -> Result<String, String> {
     let victory_exe = find_victory_exe(launcher_dir).ok_or_else(|| {
         format!(
             "Не найден victory-3d-rtx-pareto-residency.exe или victory.exe рядом с лаунчером ({})",
@@ -50,6 +70,7 @@ pub fn launch_game(cfg: &LauncherConfig, launcher_dir: &Path) -> Result<String, 
 
     let env = cfg.build_env(launcher_dir);
     let work_dir = victory_exe.parent().unwrap_or(launcher_dir);
+    let data_dir = crash_diag::default_data_dir();
 
     {
         let mut warm = Command::new(&victory_exe);
@@ -63,14 +84,25 @@ pub fn launch_game(cfg: &LauncherConfig, launcher_dir: &Path) -> Result<String, 
         apply_clean_env(&mut warm, &warm_env);
         #[cfg(windows)]
         warm.creation_flags(CREATE_NEW_CONSOLE);
-        let status = warm
-            .status()
+        let warm_started = unix_now_secs();
+        let mut child = warm
+            .spawn()
             .map_err(|e| format!("Не удалось запустить прогрев шейдеров: {e}"))?;
+        let warm_pid = child.id();
+        let status = child
+            .wait()
+            .map_err(|e| format!("Не удалось дождаться прогрева шейдеров: {e}"))?;
         if !status.success() {
-            return Err(format!(
-                "Прогрев шейдеров завершился с кодом {:?}",
-                status.code()
-            ));
+            let diag = crash_diag::diagnose_exit(
+                RunKind::Shaders,
+                status.code(),
+                warm_pid,
+                warm_started,
+                &data_dir,
+                work_dir,
+                None,
+            );
+            return Err(diag.summary);
         }
     }
 
@@ -83,7 +115,8 @@ pub fn launch_game(cfg: &LauncherConfig, launcher_dir: &Path) -> Result<String, 
         .arg(cfg.console.cli_arg());
     apply_clean_env(&mut cmd, &env);
 
-    if cfg.profile_log {
+    let started_unix = unix_now_secs();
+    let (mut child, log_path, msg) = if cfg.profile_log {
         let log_path = work_dir.join("last-run-prof-rt.log");
         let log_file = File::create(&log_path)
             .map_err(|e| format!("Не удалось создать лог {}: {e}", log_path.display()))?;
@@ -97,19 +130,45 @@ pub fn launch_game(cfg: &LauncherConfig, launcher_dir: &Path) -> Result<String, 
         let child = cmd
             .spawn()
             .map_err(|e| format!("Не удалось запустить {}: {e}", victory_exe.display()))?;
-        Ok(format!(
+        let msg = format!(
             "Игра запущена (PID {}). Лог: {}",
             child.id(),
             log_path.display()
-        ))
+        );
+        (child, Some(log_path), msg)
     } else {
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NEW_CONSOLE);
         let child = cmd
             .spawn()
             .map_err(|e| format!("Не удалось запустить {}: {e}", victory_exe.display()))?;
-        Ok(format!("Игра запущена (PID {}).", child.id()))
-    }
+        let msg = format!("Игра запущена (PID {}).", child.id());
+        (child, None, msg)
+    };
+
+    let pid = child.id();
+    let watch_work_dir = work_dir.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("victory-exit-watch".to_owned())
+        .spawn(move || {
+            let Ok(status) = child.wait() else {
+                return;
+            };
+            if !status.success() {
+                let diag = crash_diag::diagnose_exit(
+                    RunKind::Play,
+                    status.code(),
+                    pid,
+                    started_unix,
+                    &data_dir,
+                    &watch_work_dir,
+                    log_path.as_deref(),
+                );
+                on_crash(diag);
+            }
+        });
+
+    Ok(msg)
 }
 
 /// Runs `victory.exe zip-logs <launcher dir>`: bundles the logs and settings
@@ -172,6 +231,53 @@ pub fn run_upscaler_check(cfg: &LauncherConfig, launcher_dir: &Path) -> Result<S
     cmd.spawn()
         .map_err(|e| format!("Не удалось запустить проверку DLSS: {e}"))?;
     Ok("Открыто окно проверки NVIDIA Streamline / DLSS / FrameGen.".to_owned())
+}
+
+/// Result of running `victory.exe nv-profile --check` with `CREATE_NO_WINDOW`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NvProfileCheck {
+    /// NVIDIA shader heap is already >= 1024 MiB (exit 0).
+    Ok,
+    /// NVIDIA GPU present, shader heap unset or < 1024 MiB (exit 2).
+    NeedsSetup,
+    /// Non-NVIDIA GPU or `nvapi64.dll` absent (exit 3).
+    NotNvidia,
+    /// Executable missing, error (exit 1), or older binary without `--check`.
+    Unavailable,
+}
+
+fn parse_nv_profile_check_result(code: Option<i32>, stderr: &str) -> NvProfileCheck {
+    match code {
+        Some(0) => NvProfileCheck::Ok,
+        Some(2) => {
+            // Clap also returns exit code 2 on unknown flags in older binaries.
+            if stderr.contains("unexpected argument") || stderr.contains("Usage:") {
+                NvProfileCheck::Unavailable
+            } else {
+                NvProfileCheck::NeedsSetup
+            }
+        }
+        Some(3) => NvProfileCheck::NotNvidia,
+        _ => NvProfileCheck::Unavailable,
+    }
+}
+
+/// Runs `victory.exe nv-profile --check` silently (`CREATE_NO_WINDOW`) to
+/// detect whether the NVIDIA shader heap is below 1024 MiB.
+pub fn check_nv_profile(launcher_dir: &Path) -> NvProfileCheck {
+    let Some(victory_exe) = find_victory_exe(launcher_dir) else {
+        return NvProfileCheck::Unavailable;
+    };
+    let work_dir = victory_exe.parent().unwrap_or(launcher_dir);
+    let mut cmd = Command::new(&victory_exe);
+    cmd.current_dir(work_dir).args(["nv-profile", "--check"]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let Ok(out) = cmd.output() else {
+        return NvProfileCheck::Unavailable;
+    };
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    parse_nv_profile_check_result(out.status.code(), &stderr)
 }
 
 /// What the launcher asks `victory nv-profile` to do (plan N17). Showing the
@@ -395,5 +501,33 @@ deleted 979147173 256\n";
         assert!(NvProfileAction::Apply(1024).needs_admin());
         assert!(NvProfileAction::Apply(2048).needs_admin());
         assert!(NvProfileAction::Remove.needs_admin());
+    }
+
+    #[test]
+    fn nv_profile_check_exit_codes_distinguish_clap_errors() {
+        assert_eq!(parse_nv_profile_check_result(Some(0), ""), NvProfileCheck::Ok);
+        assert_eq!(
+            parse_nv_profile_check_result(Some(2), ""),
+            NvProfileCheck::NeedsSetup
+        );
+        assert_eq!(
+            parse_nv_profile_check_result(
+                Some(2),
+                "error: unexpected argument '--check' found\nUsage: victory.exe nv-profile"
+            ),
+            NvProfileCheck::Unavailable
+        );
+        assert_eq!(
+            parse_nv_profile_check_result(Some(3), ""),
+            NvProfileCheck::NotNvidia
+        );
+        assert_eq!(
+            parse_nv_profile_check_result(Some(1), "nvapi failed"),
+            NvProfileCheck::Unavailable
+        );
+        assert_eq!(
+            parse_nv_profile_check_result(None, ""),
+            NvProfileCheck::Unavailable
+        );
     }
 }

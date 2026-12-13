@@ -1,8 +1,32 @@
-//! Diagnostics: where the submission copies of title memory go (which
-//! ranges, how often, of what memory) and what limits their rate, logged
-//! with the frame-rate line. `VICTORY_COPY_MODE=plain` copies without the
-//! mapped-page guard, `none` skips the copies (both for timing only).
+//! Process memory query (always available) and diagnostics: where the
+//! submission copies of title memory go (which ranges, how often, of what
+//! memory) and what limits their rate, logged with the frame-rate line.
+//! `VICTORY_COPY_MODE=plain` copies without the mapped-page guard, `none`
+//! skips the copies (both for timing only).
 
+/// The process's memory in bytes: in physical memory (working set), and
+/// committed (private bytes). Available outside `diagnostics` for the F9
+/// performance overlay.
+pub(crate) fn process_memory() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
+    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) use diag::*;
+
+#[cfg(feature = "diagnostics")]
+mod diag {
+use super::process_memory;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -498,22 +522,6 @@ mod own_tests {
         drop(block);
         assert!(owned(7) < u64::MAX / 2, "no count below zero");
     }
-}
-
-/// The process's memory in bytes: in physical memory, and committed
-/// (private bytes).
-pub(crate) fn process_memory() -> (u64, u64) {
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut c = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
 }
 
 /// The PC's memory in bytes: physical memory free, and what is left to
@@ -1425,3 +1433,4 @@ pub(crate) fn log(frames: f64) {
         );
     }
 }
+} // mod diag

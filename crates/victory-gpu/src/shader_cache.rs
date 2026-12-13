@@ -14,10 +14,10 @@
 
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, CacheKey, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+use victory_shader::emit::{HostShader, StaticSampler, Strips, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -265,21 +265,153 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
 
+/// Whether each post-processing screen effect is kept (default ON unless
+/// turned off via `VICTORY_DEPTH_OF_FIELD=0`, `VICTORY_VIGNETTE=0`,
+/// `VICTORY_DARK_EDGES=0`, `VICTORY_HEAT_HAZE=0`, or the `ask_*` setters).
+/// Ported from VODKA (`crates/larp-gpu/src/shader_cache.rs`, GPL-3.0-or-later)
+/// and Darner (`darner-gpu/src/shader_cache.rs`, GPL-3.0-or-later).
+static KEEP_DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(true);
+static KEEP_VIGNETTE: AtomicBool = AtomicBool::new(true);
+static KEEP_DARK_EDGES: AtomicBool = AtomicBool::new(true);
+static KEEP_HEAT_HAZE: AtomicBool = AtomicBool::new(true);
+static POSTFX_ASKED: OnceLock<Strips> = OnceLock::new();
+
+/// Keeps depth of field (`kept`) or strips circle-of-confusion shaders
+/// (`VICTORY_DEPTH_OF_FIELD=0`). Read once at the first translation.
+pub fn ask_depth_of_field(kept: bool) {
+    ask_postfx(&KEEP_DEPTH_OF_FIELD, kept, "depth_of_field", |s| s.dof);
+}
+
+/// Keeps the final composite vignette (`kept`) or strips it
+/// (`VICTORY_VIGNETTE=0`). Read once at the first translation.
+pub fn ask_vignette(kept: bool) {
+    ask_postfx(&KEEP_VIGNETTE, kept, "vignette", |s| s.vignette);
+}
+
+/// Keeps the dark screen-edge gradient (`kept`) or strips it from both the
+/// composite and the bilateral exposure grid (`VICTORY_DARK_EDGES=0`). Read
+/// once at the first translation.
+pub fn ask_dark_edges(kept: bool) {
+    ask_postfx(&KEEP_DARK_EDGES, kept, "dark_edges", |s| s.gradient);
+}
+
+/// Keeps heat-haze distortion (`kept`) or takes the zero-haze skip path
+/// (`VICTORY_HEAT_HAZE=0`). Read once at the first translation.
+pub fn ask_heat_haze(kept: bool) {
+    ask_postfx(&KEEP_HEAT_HAZE, kept, "heat_haze", |s| s.heat_haze);
+}
+
+fn ask_postfx(keep: &AtomicBool, kept: bool, row: &str, left_out: fn(Strips) -> bool) {
+    keep.store(kept, Ordering::Relaxed);
+    if let Some(&asked) = POSTFX_ASKED.get()
+        && left_out(asked) == kept
+    {
+        tracing::warn!(
+            row,
+            kept,
+            "postfx: changed after the first translation; takes effect at the next start"
+        );
+    }
+}
+
+/// Parses an opt-out post-processing environment toggle (`0`/`off`/`false`/`no`
+/// disables; `1`/`on`/`true`/`yes` keeps; unset or unrecognized leaves default).
+fn parse_postfx_env(value: Option<&str>) -> Option<bool> {
+    let trimmed = value?.trim();
+    if trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else if trimmed.eq_ignore_ascii_case("1")
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn strips_of(depth_of_field: bool, vignette: bool, dark_edges: bool, heat_haze: bool) -> Strips {
+    Strips {
+        vignette: !vignette,
+        gradient: !dark_edges,
+        dof: !depth_of_field,
+        heat_haze: !heat_haze,
+    }
+}
+
+/// The post-processing strips requested for this run, latched once at the first
+/// translation. When all 4 remain ON (the default), returns `Strips::default()`
+/// so zero shader containers are scanned and zero cache entries are invalidated.
+pub(crate) fn postfx_asked() -> Strips {
+    *POSTFX_ASKED.get_or_init(|| {
+        let keep = |env_name: &str, atomic: &AtomicBool| {
+            parse_postfx_env(std::env::var(env_name).ok().as_deref())
+                .unwrap_or_else(|| atomic.load(Ordering::Relaxed))
+        };
+        let asked = strips_of(
+            keep("VICTORY_DEPTH_OF_FIELD", &KEEP_DEPTH_OF_FIELD),
+            keep("VICTORY_VIGNETTE", &KEEP_VIGNETTE),
+            keep("VICTORY_DARK_EDGES", &KEEP_DARK_EDGES),
+            keep("VICTORY_HEAT_HAZE", &KEEP_HEAT_HAZE),
+        );
+        if asked.any() {
+            tracing::info!(
+                depth_of_field = !asked.dof,
+                vignette = !asked.vignette,
+                dark_edges = !asked.gradient,
+                heat_haze = !asked.heat_haze,
+                "postfx strips active (VICTORY_DEPTH_OF_FIELD / VICTORY_VIGNETTE / VICTORY_DARK_EDGES / VICTORY_HEAT_HAZE = 0): matched programs are translated without those effects"
+            );
+        }
+        asked
+    })
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    let asked = postfx_asked();
+    let strips = if asked.any() {
+        victory_shader::emit::postfx_strips_for(container, asked)
+    } else {
+        Strips::default()
+    };
     let translate = |c: &[u8]| {
         let hash = blake3::hash(c).to_hex();
-        victory_shader::emit::with_program(&hash[..16], || victory_shader::emit::translate(c))
-            .map_err(|e| e.to_string())
+        victory_shader::emit::with_postfx_strips(strips, || {
+            victory_shader::emit::with_program(&hash[..16], || victory_shader::emit::translate(c))
+        })
+        .map_err(|e| e.to_string())
     };
-    let shader = match CACHE.get() {
+    let result = match CACHE.get() {
         Some(cache) => {
-            let rules = victory_shader::emit::rules_for(container);
+            let rules = victory_shader::emit::postfx_key(
+                victory_shader::emit::rules_for(container),
+                strips,
+            );
             cached(cache, &build(), &rules, container, translate)
         }
         None => translate(container),
-    }?;
+    };
+    if strips.any() {
+        let hash = blake3::hash(container).to_hex();
+        let hash = &hash[..16];
+        match &result {
+            Err(e) => tracing::warn!(
+                hash,
+                ?strips,
+                error = %e,
+                "postfx strip: program failed to translate without the stripped effects"
+            ),
+            Ok(_) => tracing::debug!(hash, ?strips, "postfx strip applied to program"),
+        }
+    }
+    let shader = result?;
     // Record static samplers in the deterministic cross-process list.
     #[cfg(windows)]
     crate::pipeline::samplers::know(&shader.static_samplers);
@@ -820,6 +952,10 @@ mod tests {
             // diagnostics `counted() && has_body` discriminator in `sites::feed`),
             // so toggling `VICTORY_HW_RT=1` preserves every non-RT cache entry.
             "VICTORY_HW_RT",
+            // Mesh-exact wave-size matching: keyed per mesh program inside
+            // `rules_for`, so toggling `VICTORY_MESH_EXACT` preserves all other
+            // cache entries.
+            "VICTORY_MESH_EXACT",
         ];
         const NOT_TRANSLATION: &[&str] = &[
             "VICTORY_WAVE_WHY",
@@ -863,5 +999,33 @@ mod tests {
                 "{name} is not read by the translator any more"
             );
         }
+    }
+
+    #[test]
+    fn postfx_toggles_default_on_and_key_only_when_stripped() {
+        assert_eq!(parse_postfx_env(None), None);
+        assert_eq!(parse_postfx_env(Some("")), None);
+        for off in ["0", " 0 ", "off", "OFF", "false", "no"] {
+            assert_eq!(parse_postfx_env(Some(off)), Some(false), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "yes"] {
+            assert_eq!(parse_postfx_env(Some(on)), Some(true), "{on:?}");
+        }
+        let none = strips_of(true, true, true, true);
+        assert!(!none.any());
+        let base_rules = [0x42u8; 32];
+        assert_eq!(
+            victory_shader::emit::postfx_key(base_rules, none),
+            base_rules,
+            "all postfx ON must leave cache rules unchanged (0% invalidation)"
+        );
+        let no_dof = strips_of(false, true, true, true);
+        let no_vig = strips_of(true, false, true, true);
+        assert!(no_dof.any() && no_vig.any());
+        let k_dof = victory_shader::emit::postfx_key(base_rules, no_dof);
+        let k_vig = victory_shader::emit::postfx_key(base_rules, no_vig);
+        assert_ne!(k_dof, base_rules);
+        assert_ne!(k_vig, base_rules);
+        assert_ne!(k_dof, k_vig);
     }
 }

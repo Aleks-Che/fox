@@ -22,6 +22,7 @@ victory-shader = { path = "crates/victory-shader" }
 victory-formats = { path = "crates/victory-formats" }
 victory-pipeline = { path = "crates/victory-pipeline" }
 victory-game = { path = "crates/victory-game" }
+victory-ultrawide = { path = "crates/victory-ultrawide" }
 victory-tracy = { path = "crates/victory-tracy" }
 
 # External crates

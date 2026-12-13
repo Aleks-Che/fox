@@ -11,12 +11,46 @@
 //! choice is made once at the first allocation and never changes.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// 0: not chosen yet; [`MIMALLOC`]; [`SYSTEM`].
 static CHOICE: AtomicU8 = AtomicU8::new(0);
+static TUNED: AtomicBool = AtomicBool::new(false);
 const MIMALLOC: u8 = 1;
 const SYSTEM: u8 = 2;
+
+/// Enum ids of `mi_option_e` in mimalloc v3 (`libmimalloc-sys` 0.1.49,
+/// `c_src/mimalloc/v3/include/mimalloc.h`):
+/// - `mi_option_purge_delay` = 15 (return freed pages after 200 ms vs 1000 ms).
+/// - `mi_option_page_commit_on_demand` = 40 (commit page memory on demand, v3+).
+const MI_OPTION_PURGE_DELAY: i32 = 15;
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
+
+unsafe extern "C" {
+    fn mi_version() -> std::ffi::c_int;
+    fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+    #[cfg(test)]
+    fn mi_option_get(option: i32) -> std::ffi::c_long;
+}
+
+/// Applies mimalloc purge-delay and on-demand page-commit defaults without
+/// allocating, respecting any explicit `MIMALLOC_*` environment overrides.
+///
+/// Ported from VODKA (`apps/larp/src/main.rs`, GPL-3.0-or-later; originally
+/// DarlingLucia / MiniXS v2.1).
+fn tune_mimalloc() {
+    if TUNED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // SAFETY: updates mimalloc's static option table without allocating;
+    // `mi_option_page_commit_on_demand` is guarded by `mi_version() >= 300`.
+    unsafe {
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+        if mi_version() >= 300 {
+            mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+        }
+    }
+}
 
 /// Whether `VICTORY_ALLOCATOR` is `system`, read without allocating.
 fn system_asked() -> bool {
@@ -42,7 +76,12 @@ fn choice() -> u8 {
     }
     // First allocation runs before worker threads start; concurrent first callers
     // read the same environment and converge to the same choice.
-    let c = if system_asked() { SYSTEM } else { MIMALLOC };
+    let c = if system_asked() {
+        SYSTEM
+    } else {
+        tune_mimalloc();
+        MIMALLOC
+    };
     CHOICE.store(c, Ordering::Relaxed);
     c
 }
@@ -136,5 +175,25 @@ mod tests {
             Heap.dealloc(grown, Layout::from_size_align(1 << 20, 64).unwrap());
         }
         assert!(matches!(CHOICE.load(Ordering::Relaxed), MIMALLOC | SYSTEM));
+    }
+
+    #[test]
+    fn mimalloc_options_apply_for_v3() {
+        tune_mimalloc();
+        // SAFETY: pure read of mimalloc static version and option table.
+        let (ver, purge, commit) = unsafe {
+            (
+                mi_version(),
+                mi_option_get(MI_OPTION_PURGE_DELAY),
+                mi_option_get(MI_OPTION_PAGE_COMMIT_ON_DEMAND),
+            )
+        };
+        assert!(ver >= 300, "expected mimalloc v3+, got {ver}");
+        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
+            assert_eq!(purge, 200);
+        }
+        if std::env::var_os("MIMALLOC_PAGE_COMMIT_ON_DEMAND").is_none() {
+            assert_eq!(commit, 1);
+        }
     }
 }

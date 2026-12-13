@@ -2,6 +2,11 @@
 //!
 //! Only the differences live here; everything else passes through to the
 //! host (see `HostPolicy`).
+//!
+//! Portions (MXCSR FTZ+DAZ console float mode, L3 CCD cache-domain pinning,
+//! non-realtime thread priority cap, `SetProcessPriorityBoost`, and
+//! `VICTORY_GAME_LANGUAGE` locale override) adapted from VODKA v0.6.3
+//! (GPL-3.0-or-later).
 #![allow(non_snake_case)]
 // Title code calls these through its import table, passing pointers the real
 // API would trust.
@@ -411,30 +416,149 @@ pub extern "C" fn __p___argv() -> *mut *mut *mut c_char {
     argv().list.get()
 }
 
-/// The title's thread priorities, but for the lowest two, which become
-/// "below normal". Six of the title's threads run at "idle", the streaming
-/// pager's among them; on the console they have what the rest of the title
-/// leaves of its cores. A PC's processors are also wanted by other programs
-/// and by our own workers (sixteen when pipelines are made): with every
-/// one of them busy such a thread ran once in four seconds or so, when the
-/// host's scheduler took pity, and the loading that waits for it with it
-/// (run stream-3: loads seen to be done 1.1 s late on average, 4.8 s at
-/// worst). `VICTORY_TITLE_PRIORITIES=0`: as the title sets them.
-fn title_priority(asked: i32) -> i32 {
-    const IDLE: i32 = -15;
-    const LOWEST: i32 = -2;
-    const BELOW_NORMAL: i32 = -1;
-    match asked {
-        IDLE..=LOWEST => BELOW_NORMAL,
-        other => other,
+/// Processors the console gives a title, numbered from 0.
+const CONSOLE_PROCESSORS: usize = 14;
+
+/// MXCSR's flush-to-zero (results, bit 15) and denormals-are-zero (inputs, bit 6) bits.
+#[cfg(target_arch = "x86_64")]
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// Whether title and audio/DSP threads get [`FTZ_DAZ`]: on by default unless
+/// `VICTORY_DENORMALS` is `0`, `off`, `false`, or `keep`.
+fn flush_denormals() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let keep = std::env::var("VICTORY_DENORMALS").is_ok_and(|v| {
+            let s = v.trim();
+            s == "0"
+                || s.eq_ignore_ascii_case("keep")
+                || s.eq_ignore_ascii_case("off")
+                || s.eq_ignore_ascii_case("false")
+        });
+        tracing::info!(
+            flush = !keep,
+            "denormal floats flushed to zero as on the console (VICTORY_DENORMALS=0 turns it off)"
+        );
+        !keep
+    })
+}
+
+/// Enables the console's SSE denormal handling (MXCSR FTZ+DAZ, `0x8040`) on
+/// the calling thread to avoid slow subnormal microcode assists in audio DSP
+/// filters, XMA/Opus/convolver pipelines, and title SIMD/physics code.
+///
+/// Pure x86-64 SSE2 (`stmxcsr`/`ldmxcsr`), 100% Windows 10 compatible.
+pub fn console_float_mode() {
+    if !flush_denormals() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr = 0u32;
+        // SAFETY: reads and writes only this thread's SSE MXCSR control word;
+        // only FTZ (bit 15) and DAZ (bit 6) are set.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
     }
 }
 
-/// [`title_priority`].
+/// Configures the calling thread as a title-running thread: enables console
+/// MXCSR FTZ+DAZ and binds it to the primary L3 CCD domain when L3 CCD pinning
+/// is active. Call once at the start of the title's main thread or HLE
+/// callback threads.
+pub fn title_thread() {
+    console_float_mode();
+    #[cfg(windows)]
+    if let Some(mask) = primary_l3_pin_mask() {
+        // SAFETY: pseudo-handle for current thread and valid non-zero mask.
+        let current = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
+        bind_to_l3(current, mask);
+    }
+}
+
+/// Adjusts a title thread's priority request:
+/// - ALWAYS preserves `THREAD_PRIORITY_TIME_CRITICAL` (`>= 15`) so real-time
+///   audio mixers are never demoted.
+/// - Lifts `IDLE..=LOWEST` (`-15..=-2`) to `BELOW_NORMAL` (`-1`) when
+///   `lift_low` is enabled so streaming pagers aren't starved by host workers.
+/// - Caps non-realtime priorities (`2..=14`) to `max_non_realtime` (default
+///   `ABOVE_NORMAL` `+1` on `<= 12T` CPUs) so title workers cannot starve host
+///   audio/GPU threads.
+fn adjust_title_priority(asked: i32, lift_low: bool, max_non_realtime: Option<i32>) -> i32 {
+    const IDLE: i32 = -15;
+    const LOWEST: i32 = -2;
+    const BELOW_NORMAL: i32 = -1;
+    const TIME_CRITICAL: i32 = 15;
+    if asked >= TIME_CRITICAL {
+        return asked;
+    }
+    let priority = if lift_low && matches!(asked, IDLE..=LOWEST) {
+        BELOW_NORMAL
+    } else {
+        asked
+    };
+    match max_non_realtime {
+        Some(max_p) if priority > max_p => max_p,
+        _ => priority,
+    }
+}
+
+/// Floor lift alone (`IDLE..=LOWEST -> BELOW_NORMAL`), kept as a pure helper.
+#[cfg(test)]
+fn title_priority(asked: i32) -> i32 {
+    adjust_title_priority(asked, true, None)
+}
+
+/// Maximum non-realtime thread priority for title threads: `Some(1)`
+/// (`THREAD_PRIORITY_ABOVE_NORMAL`) on `<= 12` logical processors, `None` on
+/// larger CPUs, overrideable via `VICTORY_TITLE_PRIORITY_MAX=<int>|off`.
+fn title_priority_max(as_set: bool) -> Option<i32> {
+    static MAX: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        if let Ok(raw) = std::env::var("VICTORY_TITLE_PRIORITY_MAX") {
+            let s = raw.trim();
+            if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none") {
+                return None;
+            }
+            if let Ok(v) = s.parse::<i32>() {
+                tracing::info!(
+                    max_priority = v,
+                    "title thread priority cap set via VICTORY_TITLE_PRIORITY_MAX"
+                );
+                return Some(v.clamp(-2, 15));
+            }
+        }
+        if as_set {
+            return None;
+        }
+        #[cfg(windows)]
+        let logical = primary_l3_pin_mask()
+            .map(|m| m.count_ones() as usize)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()));
+        #[cfg(not(windows))]
+        let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+        if logical <= 12 {
+            tracing::info!(
+                max_priority = 1,
+                logical,
+                "title thread priority capped at ABOVE_NORMAL (+1) on <=12T pool (VICTORY_TITLE_PRIORITY_MAX=off disables)"
+            );
+            Some(1)
+        } else {
+            None
+        }
+    })
+}
+
+/// [`adjust_title_priority`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
-    let priority = if as_set { priority } else { title_priority(priority) };
+    let as_set =
+        *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
+    let priority = adjust_title_priority(priority, !as_set, title_priority_max(as_set));
     #[cfg(windows)]
     {
         // SAFETY: the title passes a thread handle.
@@ -447,15 +571,38 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     }
 }
 
+/// Keeps Windows dynamic wake priority boosts active when the title tries to
+/// disable them (`disable != 0`), unless `VICTORY_PRIORITY_BOOST=0` or `allow`.
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *KEEP.get_or_init(|| {
+        !std::env::var("VICTORY_PRIORITY_BOOST")
+            .is_ok_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("allow"))
+    });
+    if keep && disable != 0 {
+        tracing::debug!("priority boost: kept Windows wake boosts enabled");
+        return 1;
+    }
+    #[cfg(windows)]
+    {
+        crate::modules::files::host!(
+            "kernel32.dll",
+            "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32
+        )(process, disable)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (process, disable);
+        1
+    }
+}
+
 /// How the title's thread affinities are applied (`VICTORY_TITLE_AFFINITY`):
 /// `fast` (the default) maps the title's processor numbers onto the host's
-/// fastest processors first, `free` leaves the title's threads to the host's
-/// scheduler, `keep` applies them as asked.
-///
-/// The title pins its threads by processor number as on the console's eight
-/// identical cores; on hybrid CPUs (P-cores + E-cores), `fast` places the
-/// title's low processor numbers onto the fastest cores first. Where all cores
-/// are alike, the order is unchanged.
+/// primary L3 CCD / fastest processors first (and pins title threads onto the
+/// primary L3 domain on asymmetric X3D or `>= 14T`/CCD multi-CCD CPUs),
+/// `free` leaves the title's threads to the host's scheduler, `keep` applies
+/// them as asked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TitleAffinity {
     Fast,
@@ -479,76 +626,301 @@ fn title_affinity() -> TitleAffinity {
     })
 }
 
-/// The host's logical processors of group 0, fastest first: by efficiency
-/// class (higher is faster), then by number; and how many are of the fastest
-/// kind. `None` if they could not be read.
+/// Reads `n` little-endian bytes from `bytes[at..at + n]`.
+#[cfg(windows)]
+fn le_word(bytes: &[u8], at: usize, n: usize) -> u64 {
+    bytes[at..at + n]
+        .iter()
+        .rev()
+        .fold(0u64, |v, &b| (v << 8) | u64::from(b))
+}
+
+/// Queries group-0 Level 3 caches via `GetLogicalProcessorInformationEx(RelationCache)`
+/// as `(cache_size_bytes, logical_processor_mask)` pairs. Win10+ native.
+#[cfg(windows)]
+fn query_l3_caches() -> Vec<(u64, u64)> {
+    /// `RelationCache` = 2; `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` with
+    /// `CACHE_RELATIONSHIP` has level at +8, size at +12, group mask at +40,
+    /// and group number at +48 (56 bytes total on x64).
+    const RELATION_CACHE: u32 = 2;
+    const ENTRY_MIN: usize = 56;
+    let describe = crate::modules::files::host!(
+        "kernel32.dll",
+        "GetLogicalProcessorInformationEx": extern "system" fn(u32, *mut u8, *mut u32) -> i32
+    );
+    let mut len = 0u32;
+    describe(RELATION_CACHE, std::ptr::null_mut(), &mut len);
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut words = vec![0u64; (len as usize).div_ceil(8)];
+    if describe(RELATION_CACHE, words.as_mut_ptr().cast(), &mut len) == 0 {
+        return Vec::new();
+    }
+    let bytes: Vec<u8> = words
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .take(len as usize)
+        .collect();
+    let mut caches = Vec::new();
+    let mut at = 0usize;
+    while at + 8 <= bytes.len() {
+        let rel = le_word(&bytes, at, 4) as u32;
+        let size = le_word(&bytes, at + 4, 4) as usize;
+        if size < 8 || at + size > bytes.len() {
+            break;
+        }
+        if rel == RELATION_CACHE && size >= ENTRY_MIN {
+            let entry = &bytes[at..at + size];
+            let level = entry[8];
+            let group = le_word(entry, 48, 2);
+            if level == 3 && group == 0 {
+                let cache_size = le_word(entry, 12, 4);
+                let mask = le_word(entry, 40, 8);
+                if mask != 0 {
+                    caches.push((cache_size, mask));
+                }
+            }
+        }
+        at += size;
+    }
+    caches
+}
+
+/// The processors under the largest L3 cache(s), restricted to the fastest core
+/// class (`fast`).
+///
+/// On asymmetric multi-CCD CPUs (e.g. Ryzen 7950X3D/9950X3D with 96 MiB V-Cache
+/// CCD0 vs 32 MiB CCD1), selects only the larger L3 domain. On symmetric
+/// multi-CCD CPUs (e.g. 7950X/9950X), picks the lowest-numbered L3 domain when
+/// it provides at least [`CONSOLE_PROCESSORS`] (14) logical processors;
+/// otherwise unions equal-sized domains so smaller CCDs aren't starved.
+fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+    let largest = caches
+        .iter()
+        .filter(|(_, mask)| *mask & fast != 0)
+        .map(|(size, _)| *size)
+        .max();
+    let Some(largest) = largest else {
+        return 0;
+    };
+    let mut masks: Vec<u64> = caches
+        .iter()
+        .filter(|(size, mask)| *size == largest && *mask & fast != 0)
+        .map(|(_, mask)| *mask & fast)
+        .collect();
+    masks.sort_unstable();
+    masks.dedup();
+    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
+    if masks.len() > 1
+        && let Some(mask) = masks
+            .iter()
+            .copied()
+            .find(|mask| mask.count_ones() >= CONSOLE_PROCESSORS as u32)
+    {
+        return mask;
+    }
+    masks.into_iter().fold(0, |all, mask| all | mask)
+}
+
+/// Group-0 processor topology combining efficiency class and L3 cache domains.
+#[cfg(windows)]
+struct CpuTopology {
+    /// Logical processors ordered `[primary-L3 P-cores] -> [other P-cores] -> [E-cores]`.
+    order: Vec<u8>,
+    /// Number of highest-efficiency-class (P-core) logical processors.
+    fast_count: usize,
+    /// Number of lower-efficiency-class (E-core) logical processors in process mask.
+    ecore_count: usize,
+    /// Primary L3 CCD bitmask to pin title threads to when asymmetric (X3D) or
+    /// `>= 14T`/CCD multi-CCD and strictly narrower than process affinity.
+    l3_pin_mask: Option<usize>,
+}
+
+#[cfg(windows)]
+fn topology() -> Option<&'static CpuTopology> {
+    static TOPO: std::sync::OnceLock<Option<CpuTopology>> = std::sync::OnceLock::new();
+    TOPO.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{
+            GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut bytes = 0u32;
+        // SAFETY: size query, then read into an aligned buffer of that size.
+        unsafe {
+            GetSystemCpuSetInformation(
+                std::ptr::null_mut(),
+                0,
+                &mut bytes,
+                GetCurrentProcess(),
+                0,
+            )
+        };
+        let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
+        // SAFETY: `buffer` holds `bytes` bytes, aligned for the records.
+        let ok = unsafe {
+            GetSystemCpuSetInformation(
+                buffer.as_mut_ptr().cast(),
+                bytes,
+                &mut bytes,
+                GetCurrentProcess(),
+                0,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let mut cores = Vec::new();
+        let mut at = 0usize;
+        while at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
+            // SAFETY: a record inside the buffer; each says its own size.
+            let info = unsafe {
+                &*(buffer
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(at)
+                    .cast::<SYSTEM_CPU_SET_INFORMATION>())
+            };
+            if info.Size == 0 {
+                break;
+            }
+            // SAFETY: the record's type is CpuSet.
+            let set = unsafe { &info.Anonymous.CpuSet };
+            if set.Group == 0 {
+                cores.push((set.LogicalProcessorIndex, set.EfficiencyClass));
+            }
+            at += info.Size as usize;
+        }
+        if cores.is_empty() {
+            return None;
+        }
+
+        let top_eff = cores.iter().map(|c| c.1).max().unwrap_or(0);
+        let fast_mask = cores
+            .iter()
+            .filter(|c| c.1 == top_eff && u32::from(c.0) < u64::BITS)
+            .fold(0u64, |m, c| m | (1u64 << c.0));
+        let caches = query_l3_caches();
+        let primary_l3 = largest_cache_mask(&caches, fast_mask);
+        let order = order_with_l3(&cores, primary_l3);
+        let fast_count = fastest(&cores);
+
+        let get_aff = crate::modules::files::host!(
+            "kernel32.dll",
+            "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32
+        );
+        let (mut allowed, mut system) = (0usize, 0usize);
+        // SAFETY: valid process pseudo-handle and out pointers.
+        let has_allowed = unsafe { get_aff(GetCurrentProcess(), &mut allowed, &mut system) } != 0;
+        let allowed_u64 = if has_allowed { allowed as u64 } else { u64::MAX };
+
+        let slow_mask = cores
+            .iter()
+            .filter(|c| c.1 < top_eff && u32::from(c.0) < u64::BITS)
+            .fold(0u64, |m, c| m | (1u64 << c.0));
+        let ecore_count = (slow_mask & allowed_u64).count_ones() as usize;
+
+        // Pin to the primary L3 CCD domain only when L3 genuinely splits the
+        // fastest core class (asymmetric X3D V-Cache CCD or symmetric multi-CCD
+        // with >= 14 logical threads per CCD).
+        let l3_pin_mask = if primary_l3 != 0 && primary_l3 != fast_mask && has_allowed {
+            let wanted = primary_l3 & allowed_u64;
+            if wanted != 0 && wanted != allowed_u64 {
+                tracing::info!(
+                    primary_l3 = format_args!("{wanted:#x}"),
+                    fast_mask = format_args!("{fast_mask:#x}"),
+                    allowed = format_args!("{allowed_u64:#x}"),
+                    threads = wanted.count_ones(),
+                    "L3 CCD domain pinning active: title threads bound to primary L3 CCD"
+                );
+                Some(wanted as usize)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Some(CpuTopology {
+            order,
+            fast_count,
+            ecore_count,
+            l3_pin_mask,
+        })
+    })
+    .as_ref()
+}
+
+/// Number of background E-core logical processors available within the process
+/// affinity mask (`0` on non-hybrid CPUs).
+#[cfg(windows)]
+pub(crate) fn background_ecores_count() -> usize {
+    topology().map_or(0, |t| t.ecore_count)
+}
+
+/// Primary L3 CCD affinity mask for title threads when `VICTORY_TITLE_AFFINITY`
+/// is `fast` and L3 domain pinning applies.
+#[cfg(windows)]
+fn primary_l3_pin_mask() -> Option<usize> {
+    if title_affinity() != TitleAffinity::Fast {
+        return None;
+    }
+    topology()?.l3_pin_mask
+}
+
+/// Binds `thread` to the primary L3 CCD mask (warning once if the OS refuses).
+#[cfg(windows)]
+fn bind_to_l3(thread: *mut c_void, mask: usize) {
+    let set = crate::modules::files::host!(
+        "kernel32.dll",
+        "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize
+    );
+    if set(thread, mask) == 0 {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                mask = format_args!("{mask:#x}"),
+                error = %std::io::Error::last_os_error(),
+                "L3 CCD pinning: host refused to bind a title thread"
+            );
+        }
+    }
+}
+
+/// The host's logical processors of group 0, ordered
+/// `[primary-L3 P-cores] -> [other P-cores] -> [E-cores]`, and how many are of
+/// the fastest efficiency class. `None` if topology could not be read.
 #[cfg(windows)]
 fn fast_first() -> Option<(&'static [u8], usize)> {
-    static ORDER: std::sync::OnceLock<Option<(Vec<u8>, usize)>> = std::sync::OnceLock::new();
-    ORDER
-        .get_or_init(|| {
-            use windows_sys::Win32::System::SystemInformation::{
-                GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
-            };
-            use windows_sys::Win32::System::Threading::GetCurrentProcess;
-            let mut bytes = 0u32;
-            // SAFETY: a size query, then the call into a buffer of that size.
-            unsafe {
-                GetSystemCpuSetInformation(
-                    std::ptr::null_mut(),
-                    0,
-                    &mut bytes,
-                    GetCurrentProcess(),
-                    0,
-                )
-            };
-            let mut buffer = vec![0u64; (bytes as usize).div_ceil(8).max(1)];
-            // SAFETY: as above; the buffer holds `bytes` bytes, aligned for the records.
-            let ok = unsafe {
-                GetSystemCpuSetInformation(
-                    buffer.as_mut_ptr().cast(),
-                    bytes,
-                    &mut bytes,
-                    GetCurrentProcess(),
-                    0,
-                )
-            };
-            if ok == 0 {
-                return None;
-            }
-            let mut cores = Vec::new();
-            let mut at = 0usize;
-            while at + size_of::<SYSTEM_CPU_SET_INFORMATION>() <= bytes as usize {
-                // SAFETY: a record inside the buffer; each says its own size.
-                let info = unsafe {
-                    &*(buffer
-                        .as_ptr()
-                        .cast::<u8>()
-                        .add(at)
-                        .cast::<SYSTEM_CPU_SET_INFORMATION>())
-                };
-                if info.Size == 0 {
-                    break;
-                }
-                // SAFETY: the record's type is CpuSet (the only one there is).
-                let set = unsafe { &info.Anonymous.CpuSet };
-                if set.Group == 0 {
-                    cores.push((set.LogicalProcessorIndex, set.EfficiencyClass));
-                }
-                at += info.Size as usize;
-            }
-            Some((order_fast_first(&cores), fastest(&cores)))
-        })
-        .as_ref()
-        .map(|(order, fast)| (order.as_slice(), *fast))
+    topology().map(|t| (t.order.as_slice(), t.fast_count))
+}
+
+/// Logical processor numbers ordered
+/// `[primary-L3 P-cores] -> [other P-cores] -> [E-cores]` (stable by processor
+/// index within each tier).
+fn order_with_l3(cores: &[(u8, u8)], primary_l3_mask: u64) -> Vec<u8> {
+    let top = cores.iter().map(|c| c.1).max();
+    let mut cores = cores.to_vec();
+    cores.sort_by(|a, b| {
+        let a_primary = Some(a.1) == top
+            && u32::from(a.0) < u64::BITS
+            && (primary_l3_mask & (1u64 << a.0)) != 0;
+        let b_primary = Some(b.1) == top
+            && u32::from(b.0) < u64::BITS
+            && (primary_l3_mask & (1u64 << b.0)) != 0;
+        b_primary
+            .cmp(&a_primary)
+            .then(b.1.cmp(&a.1))
+            .then(a.0.cmp(&b.0))
+    });
+    cores.into_iter().map(|c| c.0).collect()
 }
 
 /// Logical processor numbers ordered fastest first (stable by number), from
 /// `(number, efficiency class)` pairs.
+#[cfg(test)]
 fn order_fast_first(cores: &[(u8, u8)]) -> Vec<u8> {
-    let mut cores = cores.to_vec();
-    cores.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    cores.into_iter().map(|c| c.0).collect()
+    order_with_l3(cores, 0)
 }
 
 /// How many of the host's logical processors are of its fastest kind (the
@@ -611,7 +983,142 @@ fn remap_mask(mask: usize, order: &[u8]) -> usize {
     out
 }
 
-/// [`title_affinity`] and [`title_slow_spread`].
+/// Constrains a remapped affinity mask to the primary L3 CCD domain if active,
+/// keeping any bits already inside `bound` or falling back to `bound` so no
+/// title thread escapes the V-Cache / primary CCD.
+fn constrain_to_l3(mapped: usize, bound: Option<usize>) -> usize {
+    match bound {
+        Some(b) if b != 0 => {
+            let clipped = mapped & b;
+            if clipped != 0 { clipped } else { b }
+        }
+        _ => mapped,
+    }
+}
+
+/// Start routine & parameter boxed for [`title_start`] so every title-created
+/// thread enables MXCSR FTZ+DAZ before entering title code.
+#[cfg(windows)]
+struct ThreadStart {
+    start: extern "system" fn(*mut c_void) -> u32,
+    parameter: *mut c_void,
+}
+
+#[cfg(windows)]
+extern "system" fn title_start(raw: *mut c_void) -> u32 {
+    // SAFETY: created with `Box::into_raw` by `CreateThread` below for this
+    // thread alone.
+    let ThreadStart { start, parameter } = *unsafe { Box::from_raw(raw.cast::<ThreadStart>()) };
+    console_float_mode();
+    start(parameter)
+}
+
+/// Intercepts `CreateThread` for title images:
+/// 1. Wraps the thread entry point so [`console_float_mode`] (MXCSR FTZ+DAZ)
+///    is enabled on every title-created thread before title code runs.
+/// 2. When L3 CCD pinning is active, creates the thread suspended, binds it to
+///    the primary L3 CCD domain, then resumes it (unless the caller asked for
+///    `CREATE_SUSPENDED`).
+#[cfg(windows)]
+pub extern "system" fn CreateThread(
+    attributes: *const c_void,
+    stack: usize,
+    start: *const c_void,
+    parameter: *mut c_void,
+    flags: u32,
+    id: *mut u32,
+) -> *mut c_void {
+    const CREATE_SUSPENDED: u32 = 4;
+    let create = crate::modules::files::host!(
+        "kernel32.dll",
+        "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void
+    );
+    let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
+        // SAFETY: title passes a Win32 LPTHREAD_START_ROUTINE.
+        let routine = unsafe {
+            std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start)
+        };
+        let boxed = Box::into_raw(Box::new(ThreadStart {
+            start: routine,
+            parameter,
+        }));
+        (
+            title_start as *const c_void,
+            boxed.cast::<c_void>(),
+            Some(boxed),
+        )
+    } else {
+        (start, parameter, None)
+    };
+    let l3_mask = primary_l3_pin_mask();
+    let host_flags = if l3_mask.is_some() {
+        flags | CREATE_SUSPENDED
+    } else {
+        flags
+    };
+    let thread = create(attributes, stack, start, parameter, host_flags, id);
+    if thread.is_null() {
+        if let Some(boxed) = wrapped {
+            // SAFETY: OS failed to create the thread, so we still own the box.
+            drop(unsafe { Box::from_raw(boxed) });
+        }
+    } else if let Some(mask) = l3_mask {
+        bind_to_l3(thread, mask);
+        if flags & CREATE_SUSPENDED == 0 {
+            crate::modules::files::host!(
+                "kernel32.dll",
+                "ResumeThread": extern "system" fn(*mut c_void) -> u32
+            )(thread);
+        }
+    }
+    thread
+}
+
+/// Intercepts `SetThreadAffinityMask`: respects [`title_affinity`], remaps
+/// console masks through the L3/P-core processor order, and constrains to the
+/// primary L3 CCD domain when L3 pinning is active.
+#[cfg(windows)]
+pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
+    let host_set = crate::modules::files::host!(
+        "kernel32.dll",
+        "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize
+    );
+    let mode = title_affinity();
+    if mask == 0 || mode == TitleAffinity::Keep {
+        return host_set(thread, mask);
+    }
+    if mode == TitleAffinity::Free {
+        let mut group = windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY {
+            Mask: 0,
+            Group: 0,
+            Reserved: [0; 3],
+        };
+        // SAFETY: valid thread handle and out struct.
+        let ok = unsafe {
+            windows_sys::Win32::System::Threading::GetThreadGroupAffinity(thread, &mut group)
+        };
+        return if ok != 0 && group.Mask != 0 {
+            group.Mask
+        } else {
+            1
+        };
+    }
+    let bound = primary_l3_pin_mask();
+    let mapped = if let Some((order, fast)) = fast_first() {
+        let m = if title_slow_spread() {
+            spread_mask(mask, order, fast)
+        } else {
+            remap_mask(mask, order)
+        };
+        if m != 0 { m } else { mask }
+    } else {
+        mask
+    };
+    let final_mask = constrain_to_l3(mapped, bound);
+    host_set(thread, final_mask)
+}
+
+/// [`title_affinity`], L3 CCD pinning, and [`title_slow_spread`].
 #[cfg(windows)]
 pub extern "system" fn SetThreadGroupAffinity(
     thread: *mut c_void,
@@ -643,23 +1150,111 @@ pub extern "system" fn SetThreadGroupAffinity(
         } else {
             remap_mask(asked.Mask, order)
         };
+        let given = if mapped != 0 {
+            constrain_to_l3(mapped, primary_l3_pin_mask())
+        } else {
+            constrain_to_l3(asked.Mask, primary_l3_pin_mask())
+        };
         static SAID: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if said.len() < 64 && !said.contains(&asked.Mask) {
             said.push(asked.Mask);
             tracing::info!(
                 asked = format_args!("{:#x}", asked.Mask),
-                given = format_args!("{mapped:#x}"),
+                given = format_args!("{given:#x}"),
                 "a title thread asks for these processors (logged once per mask)"
             );
         }
         drop(said);
-        if mapped != 0 {
-            asked.Mask = mapped;
+        if given != 0 {
+            asked.Mask = given;
         }
     }
     // SAFETY: the title's thread handle and out pointer, our copy of its affinity.
     unsafe { host_set(thread, &asked, previous) }
+}
+
+/// Validates a BCP-47 locale override from `VICTORY_GAME_LANGUAGE` (e.g.
+/// `"en-US"`, `"es-MX"`, `"zh-CN"`, `"fr-FR"`). Returns `None` for empty /
+/// `"auto"` / `"default"` / `"system"`.
+fn parse_game_language(raw: Option<&str>) -> Option<String> {
+    let tag = raw?.trim();
+    if tag.is_empty()
+        || tag.eq_ignore_ascii_case("auto")
+        || tag.eq_ignore_ascii_case("default")
+        || tag.eq_ignore_ascii_case("system")
+    {
+        return None;
+    }
+    if tag.len() <= 32
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(tag.replace('_', "-"))
+    } else {
+        tracing::warn!(
+            value = tag,
+            "VICTORY_GAME_LANGUAGE: invalid locale tag, ignoring"
+        );
+        None
+    }
+}
+
+/// Configured in-game language override from `VICTORY_GAME_LANGUAGE`, if any.
+pub(crate) fn game_language_override() -> Option<&'static str> {
+    static LANG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LANG.get_or_init(|| {
+        let parsed = parse_game_language(std::env::var("VICTORY_GAME_LANGUAGE").ok().as_deref());
+        if let Some(ref locale) = parsed {
+            tracing::info!(
+                locale = %locale,
+                "game language: overriding system locale (VICTORY_GAME_LANGUAGE)"
+            );
+        }
+        parsed
+    })
+    .as_deref()
+}
+
+/// Writes `locale` as NUL-terminated UTF-16 into `out[..cap]`, returning the
+/// number of UTF-16 code units written (including NUL) or `0` on insufficient
+/// buffer.
+fn write_locale_wide(locale: &str, out: *mut u16, cap: i32) -> i32 {
+    let wide: Vec<u16> = locale.encode_utf16().chain(Some(0)).collect();
+    if out.is_null() || cap <= 0 || (cap as usize) < wide.len() {
+        return 0;
+    }
+    // SAFETY: caller supplied `out` writable for `cap` UTF-16 code units.
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), out, wide.len());
+    }
+    wide.len() as i32
+}
+
+/// `int GetUserDefaultLocaleName(LPWSTR lpLocaleName, int cchLocaleName)`:
+/// titles query this at startup (followed by `LocaleNameToLCID`) to choose
+/// their in-game text/subtitle language. Overrides with `VICTORY_GAME_LANGUAGE`
+/// when set; falls back to host `kernelbase.dll!GetUserDefaultLocaleName`.
+pub extern "system" fn GetUserDefaultLocaleName(out: *mut u16, cap: i32) -> i32 {
+    if let Some(locale) = game_language_override() {
+        let written = write_locale_wide(locale, out, cap);
+        if written == 0 {
+            host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        }
+        return written;
+    }
+    #[cfg(windows)]
+    {
+        crate::modules::files::host!(
+            "kernelbase.dll",
+            "GetUserDefaultLocaleName": extern "system" fn(*mut u16, i32) -> i32
+        )(out, cap)
+    }
+    #[cfg(not(windows))]
+    {
+        write_locale_wide("en-US", out, cap)
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -669,6 +1264,7 @@ pub(crate) fn module() -> HleModule {
             "kernel32.dll",
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
+            "api-ms-win-core-localization-*",
             "api-ms-win-core-processthreads-*",
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
@@ -682,6 +1278,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(GetModuleHandleA),
             hle_export!(GetModuleFileNameW),
             hle_export!(GetModuleFileNameA),
+            hle_export!(GetUserDefaultLocaleName),
             hle_export!(LoadLibraryExA),
             hle_export!(LoadLibraryExW),
             hle_export!(LoadLibraryA),
@@ -698,6 +1295,11 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetProcessPriorityBoost),
+            #[cfg(windows)]
+            hle_export!(CreateThread),
+            #[cfg(windows)]
+            hle_export!(SetThreadAffinityMask),
             #[cfg(windows)]
             hle_export!(SetThreadGroupAffinity),
         ],
@@ -1084,5 +1686,94 @@ mod tests {
         let alike_order = order_fast_first(&alike);
         assert_eq!(fastest(&alike), 8);
         assert_eq!(spread_mask(0xF0, &alike_order, 8), 0xF0);
+    }
+
+    #[test]
+    fn priority_cap_preserves_floor_lift_and_time_critical() {
+        let capped: Vec<i32> = [-15, -2, -1, 0, 1, 2, 14, 15, 16]
+            .into_iter()
+            .map(|p| adjust_title_priority(p, true, Some(1)))
+            .collect();
+        assert_eq!(capped, [-1, -1, -1, 0, 1, 1, 1, 15, 16]);
+
+        let raw: Vec<i32> = [-15, -2, 2, 15]
+            .into_iter()
+            .map(|p| adjust_title_priority(p, false, None))
+            .collect();
+        assert_eq!(raw, [-15, -2, 2, 15]);
+    }
+
+    #[test]
+    fn l3_cache_domain_selection_and_ordering() {
+        // Symmetric dual-CCD >= 14T/CCD picks lowest-numbered CCD.
+        let first = 0xffffu64;
+        let second = 0xffff_0000u64;
+        assert_eq!(
+            largest_cache_mask(&[(32, second), (32, first)], first | second),
+            first
+        );
+        // Symmetric dual-CCD < 14T/CCD keeps the union.
+        let twelve_a = 0x0fffu64;
+        let twelve_b = 0x0fff_0000u64;
+        assert_eq!(
+            largest_cache_mask(&[(32, twelve_a), (32, twelve_b)], twelve_a | twelve_b),
+            twelve_a | twelve_b
+        );
+        // Asymmetric X3D picks larger V-Cache CCD (even if higher-numbered).
+        assert_eq!(
+            largest_cache_mask(&[(32, first), (96, second)], first | second),
+            second
+        );
+        // Ordering places primary-L3 P-cores -> other P-cores -> E-cores.
+        let cores = vec![(0, 1), (1, 1), (2, 1), (3, 1), (4, 0), (5, 0)];
+        let ordered = order_with_l3(&cores, 0b1100);
+        assert_eq!(ordered, vec![2, 3, 0, 1, 4, 5]);
+        // Constrain clamps into primary L3 domain.
+        assert_eq!(constrain_to_l3(0b0011, Some(0b1100)), 0b1100);
+        assert_eq!(constrain_to_l3(0b0101, Some(0b1100)), 0b0100);
+    }
+
+    #[test]
+    fn game_language_override_accepts_bcp47_and_ignores_auto_or_invalid() {
+        assert_eq!(parse_game_language(None), None);
+        assert_eq!(parse_game_language(Some("")), None);
+        assert_eq!(parse_game_language(Some("auto")), None);
+        assert_eq!(parse_game_language(Some("Default")), None);
+        assert_eq!(parse_game_language(Some("system")), None);
+        assert_eq!(parse_game_language(Some("es-MX")).as_deref(), Some("es-MX"));
+        assert_eq!(
+            parse_game_language(Some(" zh_CN ")).as_deref(),
+            Some("zh-CN")
+        );
+        assert_eq!(parse_game_language(Some("bad locale!")), None);
+    }
+
+    #[test]
+    fn locale_wide_writes_nul_terminated_utf16_and_checks_capacity() {
+        let mut buf = [0u16; 16];
+        let len = write_locale_wide("fr-FR", buf.as_mut_ptr(), buf.len() as i32);
+        assert_eq!(len, 6);
+        assert_eq!(String::from_utf16_lossy(&buf[..5]), "fr-FR");
+        assert_eq!(buf[5], 0);
+        assert_eq!(write_locale_wide("fr-FR", buf.as_mut_ptr(), 5), 0);
+        assert_eq!(write_locale_wide("fr-FR", std::ptr::null_mut(), 16), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn console_float_mode_sets_ftz_and_daz_bits() {
+        std::thread::spawn(|| {
+            console_float_mode();
+            let mut csr = 0u32;
+            // SAFETY: reads this thread's MXCSR.
+            unsafe {
+                std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            }
+            if flush_denormals() {
+                assert_eq!(csr & FTZ_DAZ, FTZ_DAZ);
+            }
+        })
+        .join()
+        .unwrap();
     }
 }

@@ -27,33 +27,43 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST,
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, EN_CHANGE,
     ES_AUTOHSCROLL, ES_NUMBER, GWL_USERDATA, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, HWND_BOTTOM, IDC_ARROW, IDYES, IsDialogMessageW,
-    LoadCursorW, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MSG,
-    MessageBoxW, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_NOTIFY, WM_SETFONT, WNDCLASSEXW,
-    WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_GROUP,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    GetWindowTextLengthW, GetWindowTextW, HWND_BOTTOM, IDC_ARROW, IDNO, IDYES,
+    IsDialogMessageW, LoadCursorW, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION,
+    MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL, MSG, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW, SW_SHOWNORMAL,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_NOTIFY, WM_SETFONT, WNDCLASSEXW, WS_CAPTION,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_CONTROLPARENT, WS_GROUP, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 const SS_LEFT: u32 = 0;
+const WM_GAME_CRASH: u32 = WM_APP + 1;
 
 use crate::config::{
-    ADS_SENS_PRESETS, AMBIENT_AIR_PRESETS, AMBIENT_PRESETS, CARD_WINDOWS_PRESETS, CONFIG_FILE_NAME,
-    ConsoleProfile, DEFAULT_HOST_RAM_FLOOR_MB, DESCRIPTOR_STRIPES_PRESETS, DarkTitle, DisplayMode,
-    DlssMode, DlssPreset, DsHapticsMode, DsLightbarMode, DsPlayerLedsMode, DsTouchpadMode,
-    DsTriggerStrength, DsTriggersMode, EXPOSURE_PRESETS, FpsCap, FrameGenMode, FsrUpscaleMode,
-    HDR_MAX_NITS_PRESETS, HDR_PAPER_WHITE_PRESETS, HUD_SCALE_PRESETS, HudPlacement,
-    KEPT_MIPS_PRESETS, LAZY_COMPARE_PRESETS, LauncherConfig, MAX_WAIT_SPIN_US, MapMouseMode,
-    MouseCameraMode, NarrowUavBufMode, NvidiaShadowReplace, PRELOAD_THREADS_PRESETS,
-    PipelineHoldPriority, PlacedWaitMode, PromptsMode, ResidencyPriorityMode, ResolutionPreset,
-    STREAMLINE_RELEASE_URL, SkipBink, TEXTURE_DETAIL_PRESETS, UPLOAD_QUEUE_PRESETS,
-    VehicleAutoCenter, WarmManifestMode, cpu_thread_budget, detected_logical_threads,
-    find_game_exe, find_victory_exe, hags_enabled, inspect_streamline,
+    ADS_SENS_PRESETS, AMBIENT_AIR_PRESETS, AMBIENT_PRESETS, AUDIO_BUFFER_MS_PRESETS,
+    CARD_WINDOWS_PRESETS, CONFIG_FILE_NAME, ConsoleProfile, DEFAULT_AUDIO_BUFFER_MS,
+    DEFAULT_HITCH_MS, DEFAULT_HOST_RAM_FLOOR_MB, DEFAULT_STALL_S, DENSITY_PRESETS,
+    DESCRIPTOR_STRIPES_PRESETS, DRAW_SCALE_PRESETS, DSTORAGE_CACHE_GB_PRESETS, DarkTitle,
+    DisplayMode, DlssMode, DlssPreset, DlssRrPreset, DsHapticsMode, DsLightbarMode,
+    DsPlayerLedsMode, DsTouchpadMode, DsTriggerStrength, DsTriggersMode, EXPOSURE_PRESETS, FpsCap,
+    FrameGenMode, FsrUpscaleMode, GAME_LANGUAGE_PRESETS, HDR_MAX_NITS_PRESETS,
+    HDR_PAPER_WHITE_PRESETS, HUD_SCALE_PRESETS, HudPlacement, INFLATE_CACHE_MB_PRESETS,
+    KEPT_MIPS_PRESETS, LAZY_COMPARE_PRESETS, LIVE_FRAME_RATE_PRESETS, LauncherConfig,
+    MAX_WAIT_SPIN_US, MOTION_BLUR_SCALE_PRESETS, MapMouseMode, MipBiasMode, MouseCameraMode,
+    NarrowUavBufMode, NvidiaShadowReplace, OverlayTheme, PRELOAD_THREADS_PRESETS, PerfOverlayMode,
+    PipelineBannerMode, PipelineHoldPriority, PlacedWaitMode, PromptsMode, ReflexMode,
+    ResidencyPriorityMode, ResolutionPreset, SHARPEN_PRESETS, STREAMLINE_RELEASE_URL, SharpenMode,
+    SkipBink, TEXTURE_DETAIL_PRESETS, UPLOAD_QUEUE_PRESETS, VehicleAutoCenter, WarmManifestMode,
+    cpu_thread_budget, detected_logical_threads, find_game_exe, find_victory_exe, hags_enabled,
+    inspect_streamline,
 };
+use crate::crash_diag::{self, CrashDiagnosis};
 use crate::live;
-use crate::runner::{self, NvProfileAction};
+use crate::pc_check::{self, CheckStatus};
+use crate::runner::{self, NvProfileAction, NvProfileCheck};
+use crate::save_import;
 
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
@@ -80,12 +90,29 @@ const ID_FRAMEGEN_COMBO: i32 = 207;
 const ID_FSR_UPSCALE_COMBO: i32 = 208;
 const ID_FIT_BARS_CHECK: i32 = 209;
 const ID_RAW_KEYS_CHECK: i32 = 210;
+const ID_DLSS_RR_CHECK: i32 = 211;
+const ID_DLSS_RR_PRESET_COMBO: i32 = 212;
+const ID_DLSS_KEEP_SR_CHECK: i32 = 213;
+const ID_SHARPEN_COMBO: i32 = 214;
+const ID_SHARPEN_MODE_COMBO: i32 = 215;
+const ID_MIP_BIAS_COMBO: i32 = 216;
+const ID_REFLEX_COMBO: i32 = 217;
+const ID_VSYNC_CHECK: i32 = 218;
+const ID_ULTRAWIDE_CHECK: i32 = 219;
 
 const ID_RT_CHECK: i32 = 301;
 const ID_HAIR_CHECK: i32 = 302;
 const ID_TEXGUARD_CHECK: i32 = 303;
 const ID_AMBIENT_COMBO: i32 = 304;
 const ID_AMBIENT_AIR_COMBO: i32 = 305;
+const ID_WEATHER_FIX_CHECK: i32 = 306;
+const ID_DOF_CHECK: i32 = 307;
+const ID_VIGNETTE_CHECK: i32 = 308;
+const ID_AIM_VIGNETTE_CHECK: i32 = 309;
+const ID_DARK_EDGES_CHECK: i32 = 310;
+const ID_HEAT_HAZE_CHECK: i32 = 311;
+const ID_MOTION_BLUR_CHECK: i32 = 312;
+const ID_MOTION_BLUR_SCALE_COMBO: i32 = 313;
 
 // Tab 1: Optimizations (Waves 1-5A)
 const ID_WCNOBACK_CHECK: i32 = 401;
@@ -107,8 +134,11 @@ const ID_HOST_FLOAT_CHECK: i32 = 418;
 const ID_LDS_LOCKSTEP_CHECK: i32 = 419;
 const ID_MESH_ONE_DIM_CHECK: i32 = 420;
 const ID_HW_RT_CHECK: i32 = 421;
+const ID_MESH_EXACT_CHECK: i32 = 422;
+const ID_CULL_FIRST_CHECK: i32 = 423;
+const ID_DRIVER_CACHE_TRIM_CHECK: i32 = 424;
 
-// Tab 2: Wave 4 Experimental & Diagnostics
+// Tab 2: Wave 4 Experimental, Audio, Language & Logs
 const ID_W4_LAND_CAPTURE: i32 = 451;
 const ID_W4_PRESENT_ASIDE: i32 = 452;
 const ID_W4_GPU_DETILE: i32 = 453;
@@ -119,10 +149,14 @@ const ID_W4_OCCLUSION_QUERIES: i32 = 457;
 const ID_W4_VIEW_REPOINT: i32 = 458;
 const ID_W4_WINDOWS_TILED: i32 = 459;
 const ID_W4_LAZY_TWINS: i32 = 460;
+const ID_GAME_LANGUAGE_COMBO: i32 = 461;
+const ID_AUDIO_ASYNC_CHECK: i32 = 462;
+const ID_AUDIO_BUFFER_MS_COMBO: i32 = 463;
+const ID_DENORMALS_CHECK: i32 = 464;
 const ID_PROFLOG_CHECK: i32 = 406;
 const ID_EXTRA_EDIT: i32 = 407;
 
-// Tab 3: LARP Diagnostics (plan N2, N7-N11, N17)
+// Tab 3: LARP Diagnostics & PC Health (plan N2, N7-N11, N17, V6.4/V6.5)
 const ID_STACKS_AT_KILL_CHECK: i32 = 701;
 const ID_TITLE_WATCHDOG_OFF_CHECK: i32 = 702;
 const ID_AGILITY_SYSTEM_CHECK: i32 = 703;
@@ -138,6 +172,10 @@ const ID_BTN_NV_2048: i32 = 712;
 const ID_BTN_NV_REMOVE: i32 = 713;
 const ID_LOOP_REPORT_CHECK: i32 = 714;
 const ID_SHADOW_REPLACE_COMBO: i32 = 715;
+const ID_HITCH_MS_EDIT: i32 = 716;
+const ID_STALL_S_EDIT: i32 = 717;
+const ID_BTN_PC_CHECK: i32 = 718;
+const ID_SKIP_NVPROFILE_PROMPT_CHECK: i32 = 719;
 
 // Tab 4: LARP VRAM / memory & pipeline cache (plan N1, N3-N6, N18-N23)
 const ID_CVV_CHECK: i32 = 801;
@@ -153,16 +191,23 @@ const ID_QUAD_PREWARM_CHECK: i32 = 810;
 const ID_PRELOAD_THREADS_COMBO: i32 = 811;
 const ID_HOLD_PRIORITY_COMBO: i32 = 812;
 const ID_WARM_MANIFEST_COMBO: i32 = 813;
+const ID_INFLATE_CACHE_COMBO: i32 = 814;
+const ID_DSTORAGE_CACHE_COMBO: i32 = 815;
 
-// Tab 5: LARP Performance (overlap round 2: A4, A5, A6.1, A8, B7)
+// Tab 5: LARP Performance & Live World Sliders (overlap round 2 + V6.2)
 const ID_STATE_POOL_CHECK: i32 = 901;
 const ID_SKIP_UNTOUCHED_CHECK: i32 = 902;
 const ID_VIEW_MIRROR_CHECK: i32 = 903;
 const ID_RELEASE_HELD_CHECK: i32 = 904;
 const ID_DESCRIPTOR_STRIPES_COMBO: i32 = 905;
 const ID_WAIT_SPIN_EDIT: i32 = 906;
+const ID_DRAW_SCALE_COMBO: i32 = 907;
+const ID_CROWD_DENSITY_COMBO: i32 = 908;
+const ID_TRAFFIC_DENSITY_COMBO: i32 = 909;
+const ID_LIVE_FPS_COMBO: i32 = 910;
+const ID_BTN_LIVE_APPLY: i32 = 911;
 
-// Tab 6: convenience round 3 (input / display / UX)
+// Tab 6: convenience round 3 + VODKA controls & Save Import
 const ID_MOUSE_CAMERA_COMBO: i32 = 1001;
 const ID_FIRST_PERSON_CHECK: i32 = 1002;
 const ID_KEYBOARD_DRIVING_CHECK: i32 = 1003;
@@ -182,8 +227,14 @@ const ID_MAP_MOUSE_COMBO: i32 = 1016;
 const ID_MAP_WHEEL_INVERT_CHECK: i32 = 1017;
 const ID_FLIGHT_MOUSE_CHECK: i32 = 1018;
 const ID_PROMPTS_COMBO: i32 = 1019;
+const ID_MOUSE_RAW_THREAD_CHECK: i32 = 1020;
+const ID_KEEP_TURN_LIMIT_CHECK: i32 = 1021;
+const ID_NATIVE_ACTIONS_CHECK: i32 = 1022;
+const ID_MENU_MOUSE_CHECK: i32 = 1023;
+const ID_HIDE_PAD_CURSOR_CHECK: i32 = 1024;
+const ID_BTN_IMPORT_SAVES: i32 = 1025;
 
-// Tab 7: DualSense / HDR / HUD
+// Tab 7: DualSense / HDR / HUD & F9 Overlay
 const ID_HDR_CHECK: i32 = 1101;
 const ID_HDR_MAX_NITS_COMBO: i32 = 1102;
 const ID_HDR_PAPER_WHITE_COMBO: i32 = 1103;
@@ -195,6 +246,9 @@ const ID_DS_LIGHTBAR_COMBO: i32 = 1108;
 const ID_DS_PLAYER_LEDS_COMBO: i32 = 1109;
 const ID_DS_HAPTICS_COMBO: i32 = 1110;
 const ID_DS_TOUCHPAD_COMBO: i32 = 1111;
+const ID_PERF_OVERLAY_COMBO: i32 = 1112;
+const ID_OVERLAY_THEME_COMBO: i32 = 1113;
+const ID_PIPELINE_BANNER_COMBO: i32 = 1114;
 
 // Action bar
 const ID_BTN_LAUNCH: i32 = 501;
@@ -242,13 +296,30 @@ struct AppState {
     combo_dlss_preset: HWND,
     combo_fsr_upscale: HWND,
     combo_framegen: HWND,
+    check_dlss_rr: HWND,
+    combo_dlss_rr_preset: HWND,
+    check_dlss_keep_sr: HWND,
+    combo_sharpen: HWND,
+    combo_sharpen_mode: HWND,
+    combo_mip_bias: HWND,
+    combo_reflex: HWND,
+    check_vsync: HWND,
+    check_ultrawide: HWND,
     check_fit_bars: HWND,
     check_raw_keys: HWND,
     check_rt: HWND,
     check_hair: HWND,
     check_texguard: HWND,
+    check_weather_fix: HWND,
     combo_ambient: HWND,
     combo_ambient_air: HWND,
+    check_dof: HWND,
+    check_vignette: HWND,
+    check_aim_vignette: HWND,
+    check_dark_edges: HWND,
+    check_heat_haze: HWND,
+    check_motion_blur: HWND,
+    combo_motion_blur_scale: HWND,
     // Tab 1
     check_wcnoback: HWND,
     check_earlydepth: HWND,
@@ -268,6 +339,9 @@ struct AppState {
     check_host_float: HWND,
     check_lds_lockstep: HWND,
     check_mesh_one_dim: HWND,
+    check_mesh_exact: HWND,
+    check_cull_first: HWND,
+    check_driver_cache_trim: HWND,
     check_hw_rt: HWND,
     // Tab 2
     check_land_capture: HWND,
@@ -280,16 +354,23 @@ struct AppState {
     check_view_repoint: HWND,
     check_windows_tiled: HWND,
     check_lazy_twins: HWND,
+    combo_game_language: HWND,
+    check_audio_async: HWND,
+    combo_audio_buffer_ms: HWND,
+    check_denormals: HWND,
     check_proflog: HWND,
     edit_extra: HWND,
-    // Tab 3: LARP diagnostics
+    // Tab 3: LARP diagnostics & PC check
     check_stacks_at_kill: HWND,
     check_title_watchdog_off: HWND,
     check_agility_system: HWND,
     check_byte_views: HWND,
+    edit_hitch_ms: HWND,
+    edit_stall_s: HWND,
     edit_aftermath: HWND,
     edit_aftermath_path: HWND,
     edit_leave_out: HWND,
+    check_skip_nvprofile_prompt: HWND,
     check_loop_report: HWND,
     combo_shadow_replace: HWND,
     // Tab 4: LARP VRAM / memory & pipeline cache
@@ -300,20 +381,26 @@ struct AppState {
     edit_host_ram_floor: HWND,
     combo_kept_mips: HWND,
     combo_texture_detail: HWND,
+    combo_inflate_cache: HWND,
+    combo_dstorage_cache: HWND,
     check_keep_drawn: HWND,
     check_quad_wait: HWND,
     check_quad_prewarm: HWND,
     combo_preload_threads: HWND,
     combo_hold_priority: HWND,
     combo_warm_manifest: HWND,
-    // Tab 5: LARP performance (overlap round 2)
+    // Tab 5: LARP performance & live world sliders
     check_state_pool: HWND,
     check_skip_untouched: HWND,
     check_view_mirror: HWND,
     check_release_held: HWND,
     combo_descriptor_stripes: HWND,
     edit_wait_spin: HWND,
-    // Tab 6: convenience round 3 (input / display / UX)
+    combo_draw_scale: HWND,
+    combo_crowd_density: HWND,
+    combo_traffic_density: HWND,
+    combo_live_fps: HWND,
+    // Tab 6: convenience round 3 + VODKA controls & save import
     combo_mouse_camera: HWND,
     check_first_person: HWND,
     check_keyboard_driving: HWND,
@@ -323,6 +410,11 @@ struct AppState {
     combo_map_mouse: HWND,
     check_map_wheel_invert: HWND,
     check_flight_mouse: HWND,
+    check_mouse_raw_thread: HWND,
+    check_keep_turn_limit: HWND,
+    check_native_actions: HWND,
+    check_menu_mouse: HWND,
+    check_hide_pad_cursor: HWND,
     combo_prompts: HWND,
     combo_exposure: HWND,
     check_no_tearing: HWND,
@@ -331,10 +423,13 @@ struct AppState {
     combo_skip_bink: HWND,
     check_no_advisor: HWND,
     check_no_mods: HWND,
-    // Tab 7: DualSense / HDR / HUD
+    // Tab 7: DualSense / HDR / HUD & F9 overlay
     check_hdr: HWND,
     combo_hdr_max_nits: HWND,
     combo_hdr_paper_white: HWND,
+    combo_perf_overlay: HWND,
+    combo_overlay_theme: HWND,
+    combo_pipeline_banner: HWND,
     combo_hud_placement: HWND,
     combo_hud_scale: HWND,
     combo_ds_triggers: HWND,
@@ -629,11 +724,25 @@ impl AppState {
         combo_set(self.combo_dlss_preset, cfg.dlss_preset.index());
         combo_set(self.combo_fsr_upscale, cfg.fsr_upscale.index());
         combo_set(self.combo_framegen, cfg.framegen.index());
+        set_checked(self.check_dlss_rr, cfg.dlss_rr);
+        combo_set(self.combo_dlss_rr_preset, cfg.dlss_rr_preset.index());
+        set_checked(self.check_dlss_keep_sr, cfg.dlss_keep_sr);
+        let sharp_idx = SHARPEN_PRESETS
+            .iter()
+            .position(|(v, _)| *v == cfg.sharpen_pct)
+            .unwrap_or(0);
+        combo_set(self.combo_sharpen, sharp_idx);
+        combo_set(self.combo_sharpen_mode, cfg.sharpen_mode.index());
+        combo_set(self.combo_mip_bias, cfg.mip_bias.index());
+        combo_set(self.combo_reflex, cfg.reflex.index());
+        set_checked(self.check_vsync, cfg.vsync);
+        set_checked(self.check_ultrawide, cfg.ultrawide);
         set_checked(self.check_fit_bars, cfg.fit_bars);
         set_checked(self.check_raw_keys, cfg.raw_keys);
         set_checked(self.check_rt, cfg.full_rt);
         set_checked(self.check_hair, cfg.hair);
         set_checked(self.check_texguard, cfg.texture_guard_strict);
+        set_checked(self.check_weather_fix, cfg.weather_fix);
 
         let amb_idx = AMBIENT_PRESETS
             .iter()
@@ -645,6 +754,17 @@ impl AppState {
             .position(|(v, _)| *v == cfg.ambient_air.as_str())
             .unwrap_or(0);
         combo_set(self.combo_ambient_air, air_idx);
+        set_checked(self.check_dof, cfg.depth_of_field);
+        set_checked(self.check_vignette, cfg.vignette);
+        set_checked(self.check_aim_vignette, cfg.aim_vignette);
+        set_checked(self.check_dark_edges, cfg.dark_edges);
+        set_checked(self.check_heat_haze, cfg.heat_haze);
+        set_checked(self.check_motion_blur, cfg.motion_blur);
+        let mbs_idx = MOTION_BLUR_SCALE_PRESETS
+            .iter()
+            .position(|(v, _)| *v == cfg.motion_blur_scale_pct)
+            .unwrap_or(3);
+        combo_set(self.combo_motion_blur_scale, mbs_idx);
 
         // Tab 1
         set_checked(self.check_wcnoback, cfg.wc_no_back);
@@ -677,6 +797,9 @@ impl AppState {
         set_checked(self.check_host_float, cfg.host_float);
         set_checked(self.check_lds_lockstep, cfg.lds_lockstep);
         set_checked(self.check_mesh_one_dim, cfg.mesh_one_dim);
+        set_checked(self.check_mesh_exact, cfg.mesh_exact);
+        set_checked(self.check_cull_first, cfg.cull_first);
+        set_checked(self.check_driver_cache_trim, cfg.driver_cache_trim);
         set_checked(self.check_hw_rt, cfg.hw_rt);
 
         // Tab 2
@@ -690,17 +813,32 @@ impl AppState {
         set_checked(self.check_view_repoint, cfg.view_repoint);
         set_checked(self.check_windows_tiled, cfg.windows_tiled);
         set_checked(self.check_lazy_twins, cfg.lazy_twins);
+        let lang_idx = GAME_LANGUAGE_PRESETS
+            .iter()
+            .position(|(v, _)| v.eq_ignore_ascii_case(cfg.game_language.trim()))
+            .unwrap_or(0);
+        combo_set(self.combo_game_language, lang_idx);
+        set_checked(self.check_audio_async, cfg.audio_async);
+        let abuf_idx = AUDIO_BUFFER_MS_PRESETS
+            .iter()
+            .position(|(v, _)| *v == cfg.audio_buffer_ms)
+            .unwrap_or(1);
+        combo_set(self.combo_audio_buffer_ms, abuf_idx);
+        set_checked(self.check_denormals, cfg.denormals_ftz);
         set_checked(self.check_proflog, cfg.profile_log);
         set_text(self.edit_extra, &cfg.extra_env);
 
-        // Tab 3: LARP diagnostics
+        // Tab 3: LARP diagnostics & PC check
         set_checked(self.check_stacks_at_kill, cfg.stacks_at_kill);
         set_checked(self.check_title_watchdog_off, cfg.title_watchdog_off);
         set_checked(self.check_agility_system, cfg.agility_system);
         set_checked(self.check_byte_views, cfg.byte_views);
+        set_text(self.edit_hitch_ms, &cfg.hitch_ms.to_string());
+        set_text(self.edit_stall_s, &cfg.stall_s.to_string());
         set_text(self.edit_aftermath, &cfg.aftermath_dir);
         set_text(self.edit_aftermath_path, &cfg.aftermath_path);
         set_text(self.edit_leave_out, &cfg.leave_out);
+        set_checked(self.check_skip_nvprofile_prompt, cfg.skip_nvprofile_prompt);
         set_checked(self.check_loop_report, cfg.loop_report);
         combo_set(self.combo_shadow_replace, cfg.nvidia_shadow_replace.index());
 
@@ -720,6 +858,16 @@ impl AppState {
             .position(|(v, _)| *v == cfg.texture_detail)
             .unwrap_or(0);
         combo_set(self.combo_texture_detail, detail_idx);
+        let inflate_idx = INFLATE_CACHE_MB_PRESETS
+            .iter()
+            .position(|(v, _)| *v == cfg.inflate_cache_mb.as_str())
+            .unwrap_or(0);
+        combo_set(self.combo_inflate_cache, inflate_idx);
+        let dstore_idx = DSTORAGE_CACHE_GB_PRESETS
+            .iter()
+            .position(|(v, _)| *v == cfg.dstorage_cache_gb)
+            .unwrap_or(0);
+        combo_set(self.combo_dstorage_cache, dstore_idx);
         set_checked(self.check_keep_drawn, cfg.keep_drawn_pipelines);
         set_checked(self.check_quad_wait, cfg.quad_variant_wait);
         set_checked(self.check_quad_prewarm, cfg.quad_prewarm);
@@ -731,7 +879,7 @@ impl AppState {
         combo_set(self.combo_hold_priority, cfg.pipeline_hold_priority.index());
         combo_set(self.combo_warm_manifest, cfg.warm_manifest.index());
 
-        // Tab 5: LARP performance (overlap round 2)
+        // Tab 5: LARP performance & live world sliders
         set_checked(self.check_state_pool, cfg.state_pool);
         set_checked(self.check_skip_untouched, cfg.skip_untouched_lists);
         set_checked(self.check_view_mirror, cfg.opt_view_mirror);
@@ -742,8 +890,28 @@ impl AppState {
             .unwrap_or(0);
         combo_set(self.combo_descriptor_stripes, stripes_idx);
         set_text(self.edit_wait_spin, &cfg.wait_spin_us.to_string());
+        let draw_idx = DRAW_SCALE_PRESETS
+            .iter()
+            .position(|(v, _)| *v == cfg.draw_scale_pct)
+            .unwrap_or(5);
+        combo_set(self.combo_draw_scale, draw_idx);
+        let crowd_idx = DENSITY_PRESETS
+            .iter()
+            .position(|(v, _)| *v == cfg.crowd_density_pct)
+            .unwrap_or(4);
+        combo_set(self.combo_crowd_density, crowd_idx);
+        let traffic_idx = DENSITY_PRESETS
+            .iter()
+            .position(|(v, _)| *v == cfg.traffic_density_pct)
+            .unwrap_or(4);
+        combo_set(self.combo_traffic_density, traffic_idx);
+        let live_fps_idx = LIVE_FRAME_RATE_PRESETS
+            .iter()
+            .position(|(v, _)| *v == cfg.live_frame_rate)
+            .unwrap_or(0);
+        combo_set(self.combo_live_fps, live_fps_idx);
 
-        // Tab 6: convenience round 3
+        // Tab 6: convenience round 3 + VODKA controls
         combo_set(self.combo_mouse_camera, cfg.mouse_camera.index());
         set_checked(self.check_first_person, cfg.first_person);
         set_checked(self.check_keyboard_driving, cfg.keyboard_driving);
@@ -756,6 +924,11 @@ impl AppState {
         combo_set(self.combo_map_mouse, cfg.map_mouse.index());
         set_checked(self.check_map_wheel_invert, cfg.map_wheel_invert);
         set_checked(self.check_flight_mouse, cfg.flight_mouse);
+        set_checked(self.check_mouse_raw_thread, cfg.mouse_raw_thread);
+        set_checked(self.check_keep_turn_limit, cfg.keep_turn_limit);
+        set_checked(self.check_native_actions, cfg.native_actions);
+        set_checked(self.check_menu_mouse, cfg.menu_mouse);
+        set_checked(self.check_hide_pad_cursor, cfg.hide_pad_cursor);
         combo_set(self.combo_prompts, cfg.prompts_mode.index());
         combo_set(
             self.combo_exposure,
@@ -768,7 +941,7 @@ impl AppState {
         set_checked(self.check_no_advisor, cfg.no_advisor);
         set_checked(self.check_no_mods, cfg.no_mods);
 
-        // Tab 7: DualSense / HDR / HUD
+        // Tab 7: DualSense / HDR / HUD & F9 Overlay
         set_checked(self.check_hdr, cfg.hdr);
         let hdr_nits_idx = HDR_MAX_NITS_PRESETS
             .iter()
@@ -780,6 +953,9 @@ impl AppState {
             .position(|(v, _)| *v == cfg.hdr_paper_white)
             .unwrap_or(0);
         combo_set(self.combo_hdr_paper_white, hdr_pw_idx);
+        combo_set(self.combo_perf_overlay, cfg.perf_overlay.index());
+        combo_set(self.combo_overlay_theme, cfg.overlay_theme.index());
+        combo_set(self.combo_pipeline_banner, cfg.pipeline_banner.index());
         combo_set(self.combo_hud_placement, cfg.hud_placement.index());
         combo_set(
             self.combo_hud_scale,
@@ -802,13 +978,23 @@ impl AppState {
     fn read_config(&self) -> LauncherConfig {
         let amb_idx = combo_get(self.combo_ambient);
         let air_idx = combo_get(self.combo_ambient_air);
+        let sharp_idx = combo_get(self.combo_sharpen);
+        let mbs_idx = combo_get(self.combo_motion_blur_scale);
         let cw_idx = combo_get(self.combo_cardwin);
         let upq_idx = combo_get(self.combo_upq);
         let lazy_idx = combo_get(self.combo_lazy);
+        let lang_idx = combo_get(self.combo_game_language);
+        let abuf_idx = combo_get(self.combo_audio_buffer_ms);
         let kept_idx = combo_get(self.combo_kept_mips);
         let detail_idx = combo_get(self.combo_texture_detail);
+        let inflate_idx = combo_get(self.combo_inflate_cache);
+        let dstore_idx = combo_get(self.combo_dstorage_cache);
         let preload_idx = combo_get(self.combo_preload_threads);
         let stripes_idx = combo_get(self.combo_descriptor_stripes);
+        let draw_idx = combo_get(self.combo_draw_scale);
+        let crowd_idx = combo_get(self.combo_crowd_density);
+        let traffic_idx = combo_get(self.combo_traffic_density);
+        let live_fps_idx = combo_get(self.combo_live_fps);
         let hdr_nits_idx = combo_get(self.combo_hdr_max_nits);
         let hdr_pw_idx = combo_get(self.combo_hdr_paper_white);
         LauncherConfig {
@@ -956,6 +1142,75 @@ impl AppState {
             ds_haptics: DsHapticsMode::from_index(combo_get(self.combo_ds_haptics)),
             ds_touchpad: DsTouchpadMode::from_index(combo_get(self.combo_ds_touchpad)),
             hw_rt: is_checked(self.check_hw_rt),
+            dlss_rr: is_checked(self.check_dlss_rr),
+            dlss_rr_preset: DlssRrPreset::from_index(combo_get(self.combo_dlss_rr_preset)),
+            dlss_keep_sr: is_checked(self.check_dlss_keep_sr),
+            sharpen_pct: SHARPEN_PRESETS
+                .get(sharp_idx)
+                .map_or(0, |(v, _)| *v),
+            sharpen_mode: SharpenMode::from_index(combo_get(self.combo_sharpen_mode)),
+            mip_bias: MipBiasMode::from_index(combo_get(self.combo_mip_bias)),
+            reflex: ReflexMode::from_index(combo_get(self.combo_reflex)),
+            vsync: is_checked(self.check_vsync),
+            ultrawide: is_checked(self.check_ultrawide),
+            weather_fix: is_checked(self.check_weather_fix),
+            depth_of_field: is_checked(self.check_dof),
+            vignette: is_checked(self.check_vignette),
+            aim_vignette: is_checked(self.check_aim_vignette),
+            dark_edges: is_checked(self.check_dark_edges),
+            heat_haze: is_checked(self.check_heat_haze),
+            motion_blur: is_checked(self.check_motion_blur),
+            motion_blur_scale_pct: MOTION_BLUR_SCALE_PRESETS
+                .get(mbs_idx)
+                .map_or(100, |(v, _)| *v),
+            draw_scale_pct: DRAW_SCALE_PRESETS
+                .get(draw_idx)
+                .map_or(100, |(v, _)| *v),
+            crowd_density_pct: DENSITY_PRESETS
+                .get(crowd_idx)
+                .map_or(100, |(v, _)| *v),
+            traffic_density_pct: DENSITY_PRESETS
+                .get(traffic_idx)
+                .map_or(100, |(v, _)| *v),
+            live_frame_rate: LIVE_FRAME_RATE_PRESETS
+                .get(live_fps_idx)
+                .map_or(0, |(v, _)| *v),
+            game_language: GAME_LANGUAGE_PRESETS
+                .get(lang_idx)
+                .map_or("", |(v, _)| *v)
+                .to_owned(),
+            audio_async: is_checked(self.check_audio_async),
+            audio_buffer_ms: AUDIO_BUFFER_MS_PRESETS
+                .get(abuf_idx)
+                .map_or(DEFAULT_AUDIO_BUFFER_MS, |(v, _)| *v),
+            denormals_ftz: is_checked(self.check_denormals),
+            inflate_cache_mb: INFLATE_CACHE_MB_PRESETS
+                .get(inflate_idx)
+                .map_or("", |(v, _)| *v)
+                .to_owned(),
+            dstorage_cache_gb: DSTORAGE_CACHE_GB_PRESETS
+                .get(dstore_idx)
+                .map_or(0, |(v, _)| *v),
+            mesh_exact: is_checked(self.check_mesh_exact),
+            cull_first: is_checked(self.check_cull_first),
+            driver_cache_trim: is_checked(self.check_driver_cache_trim),
+            hitch_ms: get_text(self.edit_hitch_ms)
+                .trim()
+                .parse()
+                .unwrap_or(DEFAULT_HITCH_MS),
+            stall_s: get_text(self.edit_stall_s)
+                .trim()
+                .parse()
+                .unwrap_or(DEFAULT_STALL_S),
+            skip_nvprofile_prompt: is_checked(self.check_skip_nvprofile_prompt),
+            mouse_raw_thread: is_checked(self.check_mouse_raw_thread),
+            keep_turn_limit: is_checked(self.check_keep_turn_limit),
+            native_actions: is_checked(self.check_native_actions),
+            menu_mouse: is_checked(self.check_menu_mouse),
+            hide_pad_cursor: is_checked(self.check_hide_pad_cursor),
+            perf_overlay: PerfOverlayMode::from_index(combo_get(self.combo_perf_overlay)),
+            overlay_theme: OverlayTheme::from_index(combo_get(self.combo_overlay_theme)),
+            pipeline_banner: PipelineBannerMode::from_index(combo_get(self.combo_pipeline_banner)),
         }
     }
 
@@ -1154,19 +1409,85 @@ impl AppState {
                     }
                 }
             }
-            ID_BTN_LIVE_DETAIL => {
+            ID_BTN_PC_CHECK => {
+                let cfg = self.read_config();
+                let report = pc_check::run_pc_health_report(&cfg, &self.launcher_dir);
+                let summary = report.status_summary();
+                self.refresh_status(Some(&summary));
+                let icon = match report.worst {
+                    CheckStatus::Bad => MB_ICONERROR,
+                    CheckStatus::Warn => MB_ICONWARNING,
+                    CheckStatus::Ok | CheckStatus::Info => MB_ICONINFORMATION,
+                };
+                msg_box(hwnd, "Проверка ПК", &report.format_text(), MB_OK | icon);
+            }
+            ID_BTN_LIVE_DETAIL | ID_BTN_LIVE_APPLY => {
                 let cfg = self.read_config();
                 let dir = find_victory_exe(&self.launcher_dir)
                     .and_then(|p| p.parent().map(Path::to_path_buf))
                     .unwrap_or_else(|| self.launcher_dir.clone());
-                match live::write_texture_detail(&dir, cfg.texture_detail) {
+                let live_cfg = live::LiveSettings {
+                    texture_detail: cfg.texture_detail,
+                    draw_scale_pct: cfg.draw_scale_pct,
+                    crowd_density_pct: cfg.crowd_density_pct,
+                    traffic_density_pct: cfg.traffic_density_pct,
+                    frame_rate: cfg.live_frame_rate,
+                    motion_blur: cfg.motion_blur,
+                    motion_blur_scale_pct: cfg.motion_blur_scale_pct,
+                };
+                match live::write_all(&dir, &live_cfg) {
                     Ok(()) => self.refresh_status(Some(&format!(
-                        "Live: детализация текстур {} записана в {}",
-                        cfg.texture_detail,
+                        "Live: настройки мира/FPS/текстур записаны в {}",
                         live::live_file(&dir).display()
                     ))),
                     Err(e) => {
                         msg_box(hwnd, "Live-канал", &e, MB_OK | MB_ICONERROR);
+                    }
+                }
+            }
+            ID_BTN_IMPORT_SAVES => {
+                let dest = crash_diag::default_data_dir();
+                let suggested = save_import::suggest_import_dir(&dest);
+                let initial = suggested
+                    .as_ref()
+                    .map(|(p, _)| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let prompt = if let Some((ref dir, slots)) = suggested {
+                    format!(
+                        "Выберите папку сохранений (найдены сохранения: {} — {slots} слот.)",
+                        dir.display()
+                    )
+                } else {
+                    "Выберите папку data или 7952987A с сохранениями (larp / VODKA)".to_owned()
+                };
+                if let Some(picked) = pick_folder(hwnd, &prompt, &initial) {
+                    let source = save_import::resolve_picked_data_dir(Path::new(&picked));
+                    let question = format!(
+                        "Импортировать сохранения из:\n{}\n\nв папку VIctory:\n{}\n\nТекущие сохранения VIctory (если есть) будут сохранены в резервную копию saves-backup-<время>.",
+                        source.display(),
+                        dest.display()
+                    );
+                    if msg_box(
+                        hwnd,
+                        "Импорт сохранений",
+                        &question,
+                        MB_YESNO | MB_ICONQUESTION,
+                    ) == IDYES
+                    {
+                        match save_import::import_saves(&source, &dest) {
+                            Ok(msg) => {
+                                self.refresh_status(Some("Сохранения успешно импортированы."));
+                                msg_box(
+                                    hwnd,
+                                    "Импорт сохранений",
+                                    &msg,
+                                    MB_OK | MB_ICONINFORMATION,
+                                );
+                            }
+                            Err(e) => {
+                                msg_box(hwnd, "Импорт сохранений", &e, MB_OK | MB_ICONERROR);
+                            }
+                        }
                     }
                 }
             }
@@ -1256,7 +1577,54 @@ impl AppState {
                 if let Err(e) = cfg.save_to(&self.config_path) {
                     msg_box(hwnd, "Ошибка сохранения", &e, MB_OK | MB_ICONWARNING);
                 }
-                let wants_dlss = cfg.dlss_mode.is_on() && cfg.fsr_upscale != FsrUpscaleMode::On;
+                let hw_facts = pc_check::query_hardware_facts();
+                if let Some(pf_warn) = pc_check::check_pagefile_live(hw_facts.ram_gb).prelaunch_warning()
+                    && msg_box(
+                        hwnd,
+                        "Предупреждение: файл подкачки Windows",
+                        &pf_warn,
+                        MB_YESNO | MB_ICONWARNING,
+                    ) != IDYES
+                {
+                    return;
+                }
+                if !cfg.skip_nvprofile_prompt
+                    && runner::check_nv_profile(&self.launcher_dir) == NvProfileCheck::NeedsSetup
+                {
+                    let rec_mb = pc_check::recommended_nv_heap_mb(hw_facts.vram_gb);
+                    let nv_prompt = format!(
+                        "Для видеокарты NVIDIA не увеличен размер shader heap (по умолчанию 512 МБ).\n\n\
+                         Рекомендуется применить профиль «VIctory (shader heap) = {rec_mb} МБ» (первый fix от 0x887A0005).\n\n\
+                         • «Да» — применить {rec_mb} МБ через запрос администратора (UAC) и запустить игру\n\
+                         • «Нет» — запустить игру без изменения драйвера\n\
+                         • «Отмена» — вернуться в лаунчер"
+                    );
+                    match msg_box(
+                        hwnd,
+                        "NVIDIA shader heap (nv-profile)",
+                        &nv_prompt,
+                        MB_YESNOCANCEL | MB_ICONWARNING,
+                    ) {
+                        IDYES => {
+                            if let Err(e) = runner::run_nv_profile(
+                                &cfg,
+                                &self.launcher_dir,
+                                NvProfileAction::Apply(rec_mb),
+                            ) {
+                                msg_box(
+                                    hwnd,
+                                    "NVIDIA shader heap (nv-profile)",
+                                    &e,
+                                    MB_OK | MB_ICONWARNING,
+                                );
+                            }
+                        }
+                        IDNO => {}
+                        _ => return,
+                    }
+                }
+                let wants_dlss = (cfg.dlss_mode.is_on() || cfg.dlss_rr)
+                    && cfg.fsr_upscale != FsrUpscaleMode::On;
                 let wants_dlss_fg = cfg.framegen.is_dlss();
                 if wants_dlss || wants_dlss_fg {
                     let sl_path = if cfg.streamline_dir.is_empty() {
@@ -1300,7 +1668,19 @@ impl AppState {
                         MB_OK | MB_ICONINFORMATION,
                     );
                 }
-                match runner::launch_game(&cfg, &self.launcher_dir) {
+                let hwnd_raw = hwnd as usize;
+                match runner::launch_game_monitored(&cfg, &self.launcher_dir, move |diag| {
+                    let boxed = Box::into_raw(Box::new(diag));
+                    // SAFETY: `hwnd_raw` is the launcher's top-level window; if the window was
+                    // already closed, `PostMessageW` returns 0 and we reclaim the boxed payload.
+                    let posted = unsafe {
+                        PostMessageW(hwnd_raw as HWND, WM_GAME_CRASH, 0, boxed as LPARAM)
+                    };
+                    if posted == 0 {
+                        // SAFETY: message was not queued, so ownership never transferred.
+                        unsafe { drop(Box::from_raw(boxed)) };
+                    }
+                }) {
                     Ok(msg) => self.refresh_status(Some(&msg)),
                     Err(e) => {
                         msg_box(hwnd, "Ошибка запуска", &e, MB_OK | MB_ICONERROR);
@@ -1309,43 +1689,56 @@ impl AppState {
             }
             ID_GAME_EDIT | ID_SL_EDIT | ID_CACHE_EDIT | ID_AFTERMATH_EDIT
             | ID_AFTERMATH_PATH_EDIT | ID_LEAVE_OUT_EDIT | ID_HOST_RAM_FLOOR_EDIT
-            | ID_WAIT_SPIN_EDIT
+            | ID_WAIT_SPIN_EDIT | ID_HITCH_MS_EDIT | ID_STALL_S_EDIT
                 if notify == EN_CHANGE as u16 =>
             {
                 self.refresh_status(None);
             }
             ID_CONSOLE_COMBO | ID_RES_COMBO | ID_DISPLAY_COMBO | ID_FPS_COMBO | ID_DLSS_COMBO
             | ID_DLSS_PRESET_COMBO | ID_FSR_UPSCALE_COMBO | ID_FRAMEGEN_COMBO
-            | ID_AMBIENT_COMBO | ID_AMBIENT_AIR_COMBO | ID_CARDWIN_COMBO | ID_UPQ_COMBO
-            | ID_LAZY_COMBO | ID_NARROW_UAV_COMBO | ID_PLACED_WAIT_COMBO | ID_RESIDENCY_COMBO
-            | ID_KEPT_MIPS_COMBO | ID_TEXTURE_DETAIL_COMBO | ID_PRELOAD_THREADS_COMBO
-            | ID_HOLD_PRIORITY_COMBO | ID_WARM_MANIFEST_COMBO | ID_SHADOW_REPLACE_COMBO
-            | ID_DESCRIPTOR_STRIPES_COMBO | ID_MOUSE_CAMERA_COMBO | ID_AUTO_CENTER_COMBO
-            | ID_ADS_SENS_COMBO | ID_EXPOSURE_COMBO | ID_DARK_TITLE_COMBO | ID_SKIP_BINK_COMBO
-            | ID_MAP_MOUSE_COMBO | ID_PROMPTS_COMBO | ID_HDR_MAX_NITS_COMBO
-            | ID_HDR_PAPER_WHITE_COMBO | ID_HUD_PLACEMENT_COMBO | ID_HUD_SCALE_COMBO
-            | ID_DS_TRIGGERS_COMBO | ID_DS_TRIGGER_STRENGTH_COMBO | ID_DS_LIGHTBAR_COMBO
-            | ID_DS_PLAYER_LEDS_COMBO | ID_DS_HAPTICS_COMBO | ID_DS_TOUCHPAD_COMBO
+            | ID_DLSS_RR_PRESET_COMBO | ID_SHARPEN_COMBO | ID_SHARPEN_MODE_COMBO
+            | ID_MIP_BIAS_COMBO | ID_REFLEX_COMBO | ID_AMBIENT_COMBO | ID_AMBIENT_AIR_COMBO
+            | ID_MOTION_BLUR_SCALE_COMBO | ID_CARDWIN_COMBO | ID_UPQ_COMBO | ID_LAZY_COMBO
+            | ID_NARROW_UAV_COMBO | ID_PLACED_WAIT_COMBO | ID_RESIDENCY_COMBO
+            | ID_GAME_LANGUAGE_COMBO | ID_AUDIO_BUFFER_MS_COMBO | ID_KEPT_MIPS_COMBO
+            | ID_TEXTURE_DETAIL_COMBO | ID_INFLATE_CACHE_COMBO | ID_DSTORAGE_CACHE_COMBO
+            | ID_PRELOAD_THREADS_COMBO | ID_HOLD_PRIORITY_COMBO | ID_WARM_MANIFEST_COMBO
+            | ID_SHADOW_REPLACE_COMBO | ID_DESCRIPTOR_STRIPES_COMBO | ID_DRAW_SCALE_COMBO
+            | ID_CROWD_DENSITY_COMBO | ID_TRAFFIC_DENSITY_COMBO | ID_LIVE_FPS_COMBO
+            | ID_MOUSE_CAMERA_COMBO | ID_AUTO_CENTER_COMBO | ID_ADS_SENS_COMBO
+            | ID_EXPOSURE_COMBO | ID_DARK_TITLE_COMBO | ID_SKIP_BINK_COMBO | ID_MAP_MOUSE_COMBO
+            | ID_PROMPTS_COMBO | ID_HDR_MAX_NITS_COMBO | ID_HDR_PAPER_WHITE_COMBO
+            | ID_PERF_OVERLAY_COMBO | ID_OVERLAY_THEME_COMBO | ID_PIPELINE_BANNER_COMBO
+            | ID_HUD_PLACEMENT_COMBO | ID_HUD_SCALE_COMBO | ID_DS_TRIGGERS_COMBO
+            | ID_DS_TRIGGER_STRENGTH_COMBO | ID_DS_LIGHTBAR_COMBO | ID_DS_PLAYER_LEDS_COMBO
+            | ID_DS_HAPTICS_COMBO | ID_DS_TOUCHPAD_COMBO
                 if notify == CBN_SELCHANGE as u16 =>
             {
                 self.refresh_status(None);
             }
-            ID_FIT_BARS_CHECK | ID_RAW_KEYS_CHECK | ID_RT_CHECK | ID_HAIR_CHECK
-            | ID_TEXGUARD_CHECK | ID_WCNOBACK_CHECK | ID_EARLYDEPTH_CHECK | ID_THIN_CHECK
+            ID_FIT_BARS_CHECK | ID_RAW_KEYS_CHECK | ID_DLSS_RR_CHECK | ID_DLSS_KEEP_SR_CHECK
+            | ID_VSYNC_CHECK | ID_ULTRAWIDE_CHECK | ID_RT_CHECK | ID_HAIR_CHECK
+            | ID_TEXGUARD_CHECK | ID_WEATHER_FIX_CHECK | ID_DOF_CHECK | ID_VIGNETTE_CHECK
+            | ID_AIM_VIGNETTE_CHECK | ID_DARK_EDGES_CHECK | ID_HEAT_HAZE_CHECK
+            | ID_MOTION_BLUR_CHECK | ID_WCNOBACK_CHECK | ID_EARLYDEPTH_CHECK | ID_THIN_CHECK
             | ID_ALLMIPS_CHECK | ID_ALIAS_VIEW_CHECK | ID_UNIFIED_BACK_CHECK | ID_BVH_STUB_CHECK
             | ID_RT_SKIP_CONST_GI_CHECK | ID_SKIP_DEFRAG_CHECK | ID_HOST_FLOAT_CHECK
-            | ID_LDS_LOCKSTEP_CHECK | ID_MESH_ONE_DIM_CHECK | ID_HW_RT_CHECK | ID_W4_LAND_CAPTURE
-            | ID_W4_PRESENT_ASIDE | ID_W4_GPU_DETILE | ID_W4_POOLED_BUFFERS
+            | ID_LDS_LOCKSTEP_CHECK | ID_MESH_ONE_DIM_CHECK | ID_MESH_EXACT_CHECK
+            | ID_CULL_FIRST_CHECK | ID_DRIVER_CACHE_TRIM_CHECK | ID_HW_RT_CHECK
+            | ID_W4_LAND_CAPTURE | ID_W4_PRESENT_ASIDE | ID_W4_GPU_DETILE | ID_W4_POOLED_BUFFERS
             | ID_W4_TEXTURE_PARTIAL | ID_W4_TABLE_DEDUPE | ID_W4_OCCLUSION_QUERIES
-            | ID_W4_VIEW_REPOINT | ID_W4_WINDOWS_TILED | ID_W4_LAZY_TWINS | ID_PROFLOG_CHECK
-            | ID_STACKS_AT_KILL_CHECK | ID_TITLE_WATCHDOG_OFF_CHECK | ID_AGILITY_SYSTEM_CHECK
-            | ID_BYTE_VIEWS_CHECK | ID_CVV_CHECK | ID_RESIDENCY_TIERS_CHECK | ID_AUDIO_LOCK_CHECK
-            | ID_FG_PACE_CHECK | ID_KEEP_DRAWN_CHECK | ID_QUAD_WAIT_CHECK | ID_QUAD_PREWARM_CHECK
-            | ID_LOOP_REPORT_CHECK | ID_STATE_POOL_CHECK | ID_SKIP_UNTOUCHED_CHECK
-            | ID_VIEW_MIRROR_CHECK | ID_RELEASE_HELD_CHECK | ID_FIRST_PERSON_CHECK
-            | ID_KEYBOARD_DRIVING_CHECK | ID_LMB_MELEE_CHECK | ID_NO_TEARING_CHECK
-            | ID_SKIP_INTRO_CHECK | ID_NO_ADVISOR_CHECK | ID_NO_MODS_CHECK
-            | ID_MAP_WHEEL_INVERT_CHECK | ID_FLIGHT_MOUSE_CHECK | ID_HDR_CHECK =>
+            | ID_W4_VIEW_REPOINT | ID_W4_WINDOWS_TILED | ID_W4_LAZY_TWINS | ID_AUDIO_ASYNC_CHECK
+            | ID_DENORMALS_CHECK | ID_PROFLOG_CHECK | ID_STACKS_AT_KILL_CHECK
+            | ID_TITLE_WATCHDOG_OFF_CHECK | ID_AGILITY_SYSTEM_CHECK | ID_BYTE_VIEWS_CHECK
+            | ID_SKIP_NVPROFILE_PROMPT_CHECK | ID_CVV_CHECK | ID_RESIDENCY_TIERS_CHECK
+            | ID_AUDIO_LOCK_CHECK | ID_FG_PACE_CHECK | ID_KEEP_DRAWN_CHECK | ID_QUAD_WAIT_CHECK
+            | ID_QUAD_PREWARM_CHECK | ID_LOOP_REPORT_CHECK | ID_STATE_POOL_CHECK
+            | ID_SKIP_UNTOUCHED_CHECK | ID_VIEW_MIRROR_CHECK | ID_RELEASE_HELD_CHECK
+            | ID_FIRST_PERSON_CHECK | ID_KEYBOARD_DRIVING_CHECK | ID_LMB_MELEE_CHECK
+            | ID_NO_TEARING_CHECK | ID_SKIP_INTRO_CHECK | ID_NO_ADVISOR_CHECK | ID_NO_MODS_CHECK
+            | ID_MAP_WHEEL_INVERT_CHECK | ID_FLIGHT_MOUSE_CHECK | ID_MOUSE_RAW_THREAD_CHECK
+            | ID_KEEP_TURN_LIMIT_CHECK | ID_NATIVE_ACTIONS_CHECK | ID_MENU_MOUSE_CHECK
+            | ID_HIDE_PAD_CURSOR_CHECK | ID_HDR_CHECK =>
             {
                 self.refresh_status(None);
             }
@@ -1361,6 +1754,39 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_GAME_CRASH => {
+            if lparam != 0 {
+                // SAFETY: `lparam` was created by `Box::into_raw(Box::new(diag))` in `ID_BTN_LAUNCH`.
+                let diag = unsafe { Box::from_raw(lparam as *mut CrashDiagnosis) };
+                let ptr = unsafe { GetWindowLongPtrW(hwnd, GWL_USERDATA) } as *mut AppState;
+                if !ptr.is_null() {
+                    let state = unsafe { &mut *ptr };
+                    state.refresh_status(Some(&diag.status_line()));
+                    let body = format!(
+                        "{}\n\nОткрыть папку с логами и собрать zip-архив для диагностики?",
+                        diag.summary
+                    );
+                    if msg_box(
+                        hwnd,
+                        "Диагностика завершения игры",
+                        &body,
+                        MB_YESNO | MB_ICONERROR,
+                    ) == IDYES
+                    {
+                        match runner::run_zip_logs(&state.launcher_dir) {
+                            Ok(msg) => state.refresh_status(Some(&msg)),
+                            Err(e) => {
+                                msg_box(hwnd, "Сбор логов", &e, MB_OK | MB_ICONWARNING);
+                            }
+                        }
+                        if diag.logs_dir.exists() {
+                            open_url(hwnd, &diag.logs_dir.to_string_lossy());
+                        }
+                    }
+                }
+            }
+            0
+        }
         WM_COMMAND => {
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWL_USERDATA) } as *mut AppState;
             if !ptr.is_null() {
@@ -1469,8 +1895,8 @@ pub fn run() {
     let mut rect = RECT {
         left: 0,
         top: 0,
-        right: s(780, dpi),
-        bottom: s(776, dpi),
+        right: s(820, dpi),
+        bottom: s(812, dpi),
     };
     unsafe { AdjustWindowRectEx(&mut rect, style, 0, ex_style) };
     let win_w = rect.right - rect.left;
@@ -1481,7 +1907,7 @@ pub fn run() {
     let pos_y = ((scr_h - win_h) / 2).max(10);
 
     let title = wide(&format!(
-        "VIctory Launcher — Мега-пак Волны 1–5A (Win10/11, DLSS / AMD FSR) · {}",
+        "VIctory Launcher — Мега-пак + VODKA (Win10/11, DLSS/RR/FG, AMD FSR, HWRT) · {}",
         version_string()
     ));
     let hwnd = unsafe {
@@ -1510,20 +1936,20 @@ pub fn run() {
     let combo_style = CBS_DROPDOWNLIST as u32 | WS_VSCROLL | WS_TABSTOP;
 
     // Always-visible Group 1: Paths & Streamline SDK
-    create_ctrl(hwnd, inst, "BUTTON", "Пути и NVIDIA Streamline SDK", 0, BS_GROUPBOX as u32, 12, 10, 756, 148, 0, font_bold, dpi);
-    create_ctrl(hwnd, inst, "STATIC", "Папка игры:", 0, SS_LEFT, 24, 35, 122, 20, 0, font_normal, dpi);
-    let edit_game = create_ctrl(hwnd, inst, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 150, 32, 506, 24, ID_GAME_EDIT, font_normal, dpi);
-    create_ctrl(hwnd, inst, "BUTTON", "Обзор...", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 662, 32, 94, 24, ID_GAME_BROWSE, font_normal, dpi);
+    create_ctrl(hwnd, inst, "BUTTON", "Пути и NVIDIA Streamline SDK", 0, BS_GROUPBOX as u32, 12, 8, 796, 144, 0, font_bold, dpi);
+    create_ctrl(hwnd, inst, "STATIC", "Папка игры:", 0, SS_LEFT, 24, 33, 122, 20, 0, font_normal, dpi);
+    let edit_game = create_ctrl(hwnd, inst, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 150, 30, 546, 24, ID_GAME_EDIT, font_normal, dpi);
+    create_ctrl(hwnd, inst, "BUTTON", "Обзор...", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 702, 30, 94, 24, ID_GAME_BROWSE, font_normal, dpi);
 
-    create_ctrl(hwnd, inst, "STATIC", "Streamline SDK:", 0, SS_LEFT, 24, 65, 122, 20, 0, font_normal, dpi);
-    let edit_sl = create_ctrl(hwnd, inst, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 150, 62, 406, 24, ID_SL_EDIT, font_normal, dpi);
-    create_ctrl(hwnd, inst, "BUTTON", "Обзор...", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 562, 62, 94, 24, ID_SL_BROWSE, font_normal, dpi);
-    create_ctrl(hwnd, inst, "BUTTON", "Скачать SDK", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 662, 62, 94, 24, ID_SL_DOWNLOAD, font_normal, dpi);
-    let label_sl_status = create_ctrl(hwnd, inst, "STATIC", "", 0, SS_LEFT, 150, 90, 606, 18, ID_SL_STATUS, font_normal, dpi);
+    create_ctrl(hwnd, inst, "STATIC", "Streamline SDK:", 0, SS_LEFT, 24, 62, 122, 20, 0, font_normal, dpi);
+    let edit_sl = create_ctrl(hwnd, inst, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 150, 59, 446, 24, ID_SL_EDIT, font_normal, dpi);
+    create_ctrl(hwnd, inst, "BUTTON", "Обзор...", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 602, 59, 94, 24, ID_SL_BROWSE, font_normal, dpi);
+    create_ctrl(hwnd, inst, "BUTTON", "Скачать SDK", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 702, 59, 94, 24, ID_SL_DOWNLOAD, font_normal, dpi);
+    let label_sl_status = create_ctrl(hwnd, inst, "STATIC", "", 0, SS_LEFT, 150, 86, 646, 18, ID_SL_STATUS, font_normal, dpi);
 
-    create_ctrl(hwnd, inst, "STATIC", "Папка кеша:", 0, SS_LEFT, 24, 117, 122, 20, 0, font_normal, dpi);
-    let edit_cache = create_ctrl(hwnd, inst, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 150, 114, 506, 24, ID_CACHE_EDIT, font_normal, dpi);
-    create_ctrl(hwnd, inst, "BUTTON", "Обзор...", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 662, 114, 94, 24, ID_CACHE_BROWSE, font_normal, dpi);
+    create_ctrl(hwnd, inst, "STATIC", "Папка кеша:", 0, SS_LEFT, 24, 113, 122, 20, 0, font_normal, dpi);
+    let edit_cache = create_ctrl(hwnd, inst, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 150, 110, 546, 24, ID_CACHE_EDIT, font_normal, dpi);
+    create_ctrl(hwnd, inst, "BUTTON", "Обзор...", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 702, 110, 94, 24, ID_CACHE_BROWSE, font_normal, dpi);
 
     // Native 8-tab control (`SysTabControl32`), placed behind page controls in Z-order
     let tab_ctrl = create_ctrl(
@@ -1534,21 +1960,21 @@ pub fn run() {
         0,
         WS_TABSTOP,
         12,
-        166,
-        756,
-        462,
+        158,
+        796,
+        510,
         ID_TAB_MAIN,
         font_bold,
         dpi,
     );
-    tab_insert(tab_ctrl, 0, "  Графика и апскейлеры  ");
-    tab_insert(tab_ctrl, 1, "  Оптимизации (Волны 1–5A)  ");
-    tab_insert(tab_ctrl, 2, "  Волна 4 и логи  ");
-    tab_insert(tab_ctrl, 3, "  Диагностика (LARP)  ");
-    tab_insert(tab_ctrl, 4, "  VRAM и кэш (LARP)  ");
-    tab_insert(tab_ctrl, 5, "  Производительность (LARP)  ");
-    tab_insert(tab_ctrl, 6, "  Удобства (раунд 3)  ");
-    tab_insert(tab_ctrl, 7, "  DualSense / HDR / HUD  ");
+    tab_insert(tab_ctrl, 0, " Графика ");
+    tab_insert(tab_ctrl, 1, " Оптимизации ");
+    tab_insert(tab_ctrl, 2, " Волна 4 и звук ");
+    tab_insert(tab_ctrl, 3, " Диагностика и ПК ");
+    tab_insert(tab_ctrl, 4, " VRAM и кэш ");
+    tab_insert(tab_ctrl, 5, " Произв. и Live ");
+    tab_insert(tab_ctrl, 6, " Управление ");
+    tab_insert(tab_ctrl, 7, " DualSense / HDR / F9 ");
     unsafe {
         SendMessageW(tab_ctrl, TCM_SETCURSEL, 0, 0);
     }
@@ -1570,334 +1996,451 @@ pub fn run() {
         }};
     }
 
-    // ==================== TAB 0: Graphics, Upscalers & Visuals ====================
-    pctrl!(page0, "BUTTON", "Дисплей, DLSS / AMD FSR и Frame Generation", 0, BS_GROUPBOX as u32, 24, 202, 732, 222, 0, font_bold);
+    // ==================== TAB 0: Graphics, Upscalers, RR & Post-FX ====================
+    pctrl!(page0, "BUTTON", "Дисплей, DLSS / Ray Recon / AMD FSR, Frame Gen и резкость", 0, BS_GROUPBOX as u32, 24, 194, 772, 282, 0, font_bold);
 
-    pctrl!(page0, "STATIC", "Профиль консоли:", 0, SS_LEFT, 36, 229, 116, 20, 0, font_normal);
-    let combo_console = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 156, 226, 212, 160, ID_CONSOLE_COMBO, font_normal);
+    pctrl!(page0, "STATIC", "Профиль консоли:", 0, SS_LEFT, 36, 219, 114, 20, 0, font_normal);
+    let combo_console = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 154, 216, 224, 160, ID_CONSOLE_COMBO, font_normal);
     combo_add(combo_console, &ConsoleProfile::ALL.map(ConsoleProfile::label));
 
-    pctrl!(page0, "STATIC", "Разрешение:", 0, SS_LEFT, 384, 229, 114, 20, 0, font_normal);
-    let combo_res = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 502, 226, 242, 180, ID_RES_COMBO, font_normal);
+    pctrl!(page0, "STATIC", "Разрешение:", 0, SS_LEFT, 396, 219, 110, 20, 0, font_normal);
+    let combo_res = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 510, 216, 274, 180, ID_RES_COMBO, font_normal);
     combo_add(combo_res, &ResolutionPreset::ALL.map(ResolutionPreset::label));
 
-    pctrl!(page0, "STATIC", "Режим окна:", 0, SS_LEFT, 36, 261, 116, 20, 0, font_normal);
-    let combo_display = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 156, 258, 212, 160, ID_DISPLAY_COMBO, font_normal);
+    pctrl!(page0, "STATIC", "Режим окна:", 0, SS_LEFT, 36, 247, 114, 20, 0, font_normal);
+    let combo_display = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 154, 244, 224, 160, ID_DISPLAY_COMBO, font_normal);
     combo_add(combo_display, &DisplayMode::ALL.map(DisplayMode::label));
 
-    pctrl!(page0, "STATIC", "Лимит FPS:", 0, SS_LEFT, 384, 261, 114, 20, 0, font_normal);
-    let combo_fps = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 502, 258, 242, 180, ID_FPS_COMBO, font_normal);
+    pctrl!(page0, "STATIC", "Лимит FPS:", 0, SS_LEFT, 396, 247, 110, 20, 0, font_normal);
+    let combo_fps = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 510, 244, 274, 180, ID_FPS_COMBO, font_normal);
     combo_add(combo_fps, &FpsCap::ALL.map(FpsCap::label));
 
-    pctrl!(page0, "STATIC", "DLSS / Масштаб:", 0, SS_LEFT, 36, 293, 116, 20, 0, font_normal);
-    let combo_dlss = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 156, 290, 212, 200, ID_DLSS_COMBO, font_normal);
+    pctrl!(page0, "STATIC", "DLSS / Масштаб:", 0, SS_LEFT, 36, 275, 114, 20, 0, font_normal);
+    let combo_dlss = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 154, 272, 224, 200, ID_DLSS_COMBO, font_normal);
     combo_add(combo_dlss, &DlssMode::ALL.map(DlssMode::label));
 
-    pctrl!(page0, "STATIC", "Пресет DLSS:", 0, SS_LEFT, 384, 293, 114, 20, 0, font_normal);
-    let combo_dlss_preset = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 502, 290, 242, 180, ID_DLSS_PRESET_COMBO, font_normal);
+    pctrl!(page0, "STATIC", "Пресет DLSS:", 0, SS_LEFT, 396, 275, 110, 20, 0, font_normal);
+    let combo_dlss_preset = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 510, 272, 274, 180, ID_DLSS_PRESET_COMBO, font_normal);
     combo_add(combo_dlss_preset, &DlssPreset::ALL.map(DlssPreset::label));
 
-    pctrl!(page0, "STATIC", "AMD FSR 3.1/4:", 0, SS_LEFT, 36, 325, 116, 20, 0, font_normal);
-    let combo_fsr_upscale = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 156, 322, 256, 160, ID_FSR_UPSCALE_COMBO, font_normal);
+    pctrl!(page0, "STATIC", "AMD FSR 3.1/4:", 0, SS_LEFT, 36, 303, 114, 20, 0, font_normal);
+    let combo_fsr_upscale = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 154, 300, 224, 160, ID_FSR_UPSCALE_COMBO, font_normal);
     combo_add(combo_fsr_upscale, &FsrUpscaleMode::ALL.map(FsrUpscaleMode::label));
-    pctrl!(page0, "STATIC", "Масштаб FSR задаётся полем «DLSS / Масштаб»", 0, SS_LEFT, 422, 326, 322, 20, 0, font_normal);
 
-    pctrl!(page0, "STATIC", "Frame Generation:", 0, SS_LEFT, 36, 357, 116, 20, 0, font_normal);
-    let combo_framegen = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 156, 354, 324, 220, ID_FRAMEGEN_COMBO, font_normal);
+    pctrl!(page0, "STATIC", "Frame Gen:", 0, SS_LEFT, 396, 303, 110, 20, 0, font_normal);
+    let combo_framegen = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 510, 300, 274, 220, ID_FRAMEGEN_COMBO, font_normal);
     combo_add(combo_framegen, &FrameGenMode::ALL.map(FrameGenMode::label));
+
+    let check_dlss_rr = pctrl!(page0, "BUTTON", "DLSS Ray Recon (RR)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 331, 168, 22, ID_DLSS_RR_CHECK, font_normal);
+    pctrl!(page0, "STATIC", "Пресет RR:", 0, SS_LEFT, 212, 334, 72, 20, 0, font_normal);
+    let combo_dlss_rr_preset = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 286, 330, 146, 160, ID_DLSS_RR_PRESET_COMBO, font_normal);
+    combo_add(combo_dlss_rr_preset, &DlssRrPreset::ALL.map(DlssRrPreset::label));
+    let check_dlss_keep_sr = pctrl!(page0, "BUTTON", "Оставлять DLSS SR fallback (катсцены без хитча)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 444, 331, 340, 22, ID_DLSS_KEEP_SR_CHECK, font_normal);
+
+    pctrl!(page0, "STATIC", "Резкость:", 0, SS_LEFT, 36, 362, 74, 20, 0, font_normal);
+    let combo_sharpen = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 112, 359, 134, 180, ID_SHARPEN_COMBO, font_normal);
+    let sharp_labels: Vec<&str> = SHARPEN_PRESETS.iter().map(|(_, l)| *l).collect();
+    combo_add(combo_sharpen, &sharp_labels);
+    let combo_sharpen_mode = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 252, 359, 126, 120, ID_SHARPEN_MODE_COMBO, font_normal);
+    combo_add(combo_sharpen_mode, &SharpenMode::ALL.map(SharpenMode::label));
+
+    pctrl!(page0, "STATIC", "MIP LOD Bias:", 0, SS_LEFT, 396, 362, 110, 20, 0, font_normal);
+    let combo_mip_bias = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 510, 359, 274, 140, ID_MIP_BIAS_COMBO, font_normal);
+    combo_add(combo_mip_bias, &MipBiasMode::ALL.map(MipBiasMode::label));
+
+    pctrl!(page0, "STATIC", "NVIDIA Reflex:", 0, SS_LEFT, 36, 391, 114, 20, 0, font_normal);
+    let combo_reflex = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 154, 388, 224, 140, ID_REFLEX_COMBO, font_normal);
+    combo_add(combo_reflex, &ReflexMode::ALL.map(ReflexMode::label));
+    let check_vsync = pctrl!(page0, "BUTTON", "VSync (с проверкой DLSS-G)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 396, 390, 194, 22, ID_VSYNC_CHECK, font_normal);
+    let check_ultrawide = pctrl!(page0, "BUTTON", "Ultrawide (VI-UW)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 598, 390, 186, 22, ID_ULTRAWIDE_CHECK, font_normal);
+
+    let check_fit_bars = pctrl!(page0, "BUTTON", "Поля (letterbox, FIT_BARS)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 419, 210, 22, ID_FIT_BARS_CHECK, font_normal);
+    let check_raw_keys = pctrl!(page0, "BUTTON", "Raw Input клав. (RAW_KEYS)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 254, 419, 212, 22, ID_RAW_KEYS_CHECK, font_normal);
     let hags_text = match hags_enabled() {
-        Some(true) => "HAGS ВКЛ — DLSS FG готов к работе",
-        Some(false) => "HAGS ВЫКЛ (нужен DLSS FG; FSR3 без HAGS)",
-        None => "DLSS FG требует HAGS; FSR 3 — любая GPU",
+        Some(true) => "HAGS: ВКЛ (DLSS FG готов)",
+        Some(false) => "HAGS: ВЫКЛ (нужен DLSS FG)",
+        None => "HAGS: по умолч. Windows",
     };
-    pctrl!(page0, "STATIC", hags_text, 0, SS_LEFT, 490, 358, 254, 20, 0, font_normal);
+    pctrl!(page0, "STATIC", hags_text, 0, SS_LEFT, 474, 422, 310, 18, 0, font_normal);
+    pctrl!(page0, "STATIC", "HDR-безопасная резкость RCAS/CAS, MIP Bias и standalone Reflex работают без перекомпиляции шейдеров.", 0, SS_LEFT, 36, 449, 748, 18, 0, font_normal);
 
-    let check_fit_bars = pctrl!(page0, "BUTTON", "Поля (letterbox) вместо растягивания (FIT_BARS)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 390, 350, 22, ID_FIT_BARS_CHECK, font_normal);
-    let check_raw_keys = pctrl!(page0, "BUTTON", "Raw Input клавиатуры (VICTORY_RAW_KEYS)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 396, 390, 348, 22, ID_RAW_KEYS_CHECK, font_normal);
+    pctrl!(page0, "BUTTON", "Трассировка лучей, погода и пост-обработка", 0, BS_GROUPBOX as u32, 24, 482, 772, 178, 0, font_bold);
+    let check_rt = pctrl!(page0, "BUTTON", "Полный Ray Tracing", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 504, 158, 22, ID_RT_CHECK, font_normal);
+    let check_hair = pctrl!(page0, "BUTTON", "Волосы (HAIR=1)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 200, 504, 140, 22, ID_HAIR_CHECK, font_normal);
+    let check_texguard = pctrl!(page0, "BUTTON", "Перехеш текстур (-CPU)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 348, 504, 188, 22, ID_TEXGUARD_CHECK, font_normal);
+    let check_weather_fix = pctrl!(page0, "BUTTON", "Фикс динам. погоды (11 хуков)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 542, 504, 242, 22, ID_WEATHER_FIX_CHECK, font_normal);
 
-    pctrl!(page0, "BUTTON", "Трассировка лучей и качество картинки", 0, BS_GROUPBOX as u32, 24, 432, 732, 104, 0, font_bold);
-    let check_rt = pctrl!(page0, "BUTTON", "Полный Ray Tracing (BVH Builder)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 456, 244, 22, ID_RT_CHECK, font_normal);
-    let check_hair = pctrl!(page0, "BUTTON", "Волосы (VICTORY_HAIR=1)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 288, 456, 194, 22, ID_HAIR_CHECK, font_normal);
-    let check_texguard = pctrl!(page0, "BUTTON", "Перехеш текстур каждый кадр (-CPU)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 490, 456, 254, 22, ID_TEXGUARD_CHECK, font_normal);
-
-    pctrl!(page0, "STATIC", "Освещение Ambient:", 0, SS_LEFT, 36, 495, 116, 20, 0, font_normal);
-    let combo_ambient = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 156, 492, 212, 150, ID_AMBIENT_COMBO, font_normal);
+    pctrl!(page0, "STATIC", "Освещение Ambient:", 0, SS_LEFT, 36, 535, 118, 20, 0, font_normal);
+    let combo_ambient = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 156, 532, 222, 150, ID_AMBIENT_COMBO, font_normal);
     let amb_labels: Vec<&str> = AMBIENT_PRESETS.iter().map(|(_, l)| *l).collect();
     combo_add(combo_ambient, &amb_labels);
 
-    pctrl!(page0, "STATIC", "Ambient Air:", 0, SS_LEFT, 384, 495, 114, 20, 0, font_normal);
-    let combo_ambient_air = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 502, 492, 242, 150, ID_AMBIENT_AIR_COMBO, font_normal);
+    pctrl!(page0, "STATIC", "Ambient Air:", 0, SS_LEFT, 396, 535, 110, 20, 0, font_normal);
+    let combo_ambient_air = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 510, 532, 274, 150, ID_AMBIENT_AIR_COMBO, font_normal);
     let air_labels: Vec<&str> = AMBIENT_AIR_PRESETS.iter().map(|(_, l)| *l).collect();
     combo_add(combo_ambient_air, &air_labels);
 
-    // ==================== TAB 1: Optimizations (Waves 1-5A) ====================
-    pctrl!(page1, "BUTTON", "Ядро GPU, память, барьеры и No-RT ускорители", 0, BS_GROUPBOX as u32, 24, 202, 732, 222, 0, font_bold);
-    let check_wcnoback = pctrl!(page1, "BUTTON", "WC No-Back (>=1 МБ GPU)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 226, 194, 22, ID_WCNOBACK_CHECK, font_normal);
-    let check_earlydepth = pctrl!(page1, "BUTTON", "Early Depth-Stencil", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 236, 226, 146, 22, ID_EARLYDEPTH_CHECK, font_normal);
-    let check_thin = pctrl!(page1, "BUTTON", "Асинхр. списки (THIN=1)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 388, 226, 170, 22, ID_THIN_CHECK, font_normal);
-    let check_allmips = pctrl!(page1, "BUTTON", "Все мипы (24–32 ГБ)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 564, 226, 180, 22, ID_ALLMIPS_CHECK, font_normal);
+    let check_dof = pctrl!(page0, "BUTTON", "Глубина резкости (DoF)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 565, 186, 22, ID_DOF_CHECK, font_normal);
+    let check_vignette = pctrl!(page0, "BUTTON", "Виньетка (Vignette)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 228, 565, 168, 22, ID_VIGNETTE_CHECK, font_normal);
+    let check_aim_vignette = pctrl!(page0, "BUTTON", "Виньетка прицела/скорости", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 404, 565, 200, 22, ID_AIM_VIGNETTE_CHECK, font_normal);
+    let check_dark_edges = pctrl!(page0, "BUTTON", "Тёмные края", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 612, 565, 172, 22, ID_DARK_EDGES_CHECK, font_normal);
 
-    let check_alias_view = pctrl!(page1, "BUTTON", "Alias View (-3.8 мс, Dev10)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 254, 224, 22, ID_ALIAS_VIEW_CHECK, font_normal);
-    let check_unified_back = pctrl!(page1, "BUTTON", "Unified Back (No-RT, -5..8%)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 266, 254, 224, 22, ID_UNIFIED_BACK_CHECK, font_normal);
-    let check_bvh_stub = pctrl!(page1, "BUTTON", "BVH Stub (No-RT, -350 disp.)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 496, 254, 248, 22, ID_BVH_STUB_CHECK, font_normal);
+    let check_heat_haze = pctrl!(page0, "BUTTON", "Марево (Heat Haze)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 593, 186, 22, ID_HEAT_HAZE_CHECK, font_normal);
+    let check_motion_blur = pctrl!(page0, "BUTTON", "Motion Blur (тайтл, live)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 228, 593, 186, 22, ID_MOTION_BLUR_CHECK, font_normal);
+    pctrl!(page0, "STATIC", "Сила Motion Blur:", 0, SS_LEFT, 424, 596, 114, 20, 0, font_normal);
+    let combo_motion_blur_scale = pctrl!(page0, "COMBOBOX", "", 0, combo_style, 542, 593, 242, 160, ID_MOTION_BLUR_SCALE_COMBO, font_normal);
+    let mbs_labels: Vec<&str> = MOTION_BLUR_SCALE_PRESETS.iter().map(|(_, l)| *l).collect();
+    combo_add(combo_motion_blur_scale, &mbs_labels);
+    pctrl!(page0, "STATIC", "Пост-эффекты по умолчанию ВКЛ (0% пересборки кэша); при снятии пересобираются только затронутые шейдеры.", 0, SS_LEFT, 36, 628, 748, 18, 0, font_normal);
 
-    let check_rt_skip_const_gi = pctrl!(page1, "BUTTON", "Skip Const GI (No-RT, +GPU)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 282, 224, 22, ID_RT_SKIP_CONST_GI_CHECK, font_normal);
-    let check_skip_defrag = pctrl!(page1, "BUTTON", "Пропустить DefragHeap + Heat Haze (-15 мс GPU)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 266, 282, 478, 22, ID_SKIP_DEFRAG_CHECK, font_normal);
+    // ==================== TAB 1: Optimizations (Waves 1-5A + VODKA Core) ====================
+    pctrl!(page1, "BUTTON", "Ядро GPU, память, барьеры и No-RT ускорители", 0, BS_GROUPBOX as u32, 24, 194, 772, 218, 0, font_bold);
+    let check_wcnoback = pctrl!(page1, "BUTTON", "WC No-Back (>=1 МБ GPU)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 218, 198, 22, ID_WCNOBACK_CHECK, font_normal);
+    let check_earlydepth = pctrl!(page1, "BUTTON", "Early Depth-Stencil", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 242, 218, 152, 22, ID_EARLYDEPTH_CHECK, font_normal);
+    let check_thin = pctrl!(page1, "BUTTON", "Асинхр. списки (THIN=1)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 402, 218, 184, 22, ID_THIN_CHECK, font_normal);
+    let check_allmips = pctrl!(page1, "BUTTON", "Все мипы (24–32 ГБ)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 594, 218, 190, 22, ID_ALLMIPS_CHECK, font_normal);
 
-    pctrl!(page1, "STATIC", "Окна в VRAM:", 0, SS_LEFT, 36, 319, 116, 20, 0, font_normal);
-    let combo_cardwin = pctrl!(page1, "COMBOBOX", "", 0, combo_style, 156, 316, 218, 180, ID_CARDWIN_COMBO, font_normal);
+    let check_alias_view = pctrl!(page1, "BUTTON", "Alias View (-3.8 мс, Dev10)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 246, 238, 22, ID_ALIAS_VIEW_CHECK, font_normal);
+    let check_unified_back = pctrl!(page1, "BUTTON", "Unified Back (No-RT, -5..8%)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 282, 246, 238, 22, ID_UNIFIED_BACK_CHECK, font_normal);
+    let check_bvh_stub = pctrl!(page1, "BUTTON", "BVH Stub (No-RT, -350 disp.)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 528, 246, 256, 22, ID_BVH_STUB_CHECK, font_normal);
+
+    let check_rt_skip_const_gi = pctrl!(page1, "BUTTON", "Skip Const GI (No-RT, +GPU)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 274, 238, 22, ID_RT_SKIP_CONST_GI_CHECK, font_normal);
+    let check_skip_defrag = pctrl!(page1, "BUTTON", "Пропустить DefragHeap + Heat Haze (-15 мс GPU)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 282, 274, 502, 22, ID_SKIP_DEFRAG_CHECK, font_normal);
+
+    pctrl!(page1, "STATIC", "Окна в VRAM:", 0, SS_LEFT, 36, 309, 114, 20, 0, font_normal);
+    let combo_cardwin = pctrl!(page1, "COMBOBOX", "", 0, combo_style, 154, 306, 224, 180, ID_CARDWIN_COMBO, font_normal);
     let cw_labels: Vec<&str> = CARD_WINDOWS_PRESETS.iter().map(|(_, l)| *l).collect();
     combo_add(combo_cardwin, &cw_labels);
 
-    pctrl!(page1, "STATIC", "Placed Wait:", 0, SS_LEFT, 386, 319, 112, 20, 0, font_normal);
-    let combo_placed_wait = pctrl!(page1, "COMBOBOX", "", 0, combo_style, 502, 316, 242, 160, ID_PLACED_WAIT_COMBO, font_normal);
+    pctrl!(page1, "STATIC", "Placed Wait:", 0, SS_LEFT, 396, 309, 110, 20, 0, font_normal);
+    let combo_placed_wait = pctrl!(page1, "COMBOBOX", "", 0, combo_style, 510, 306, 274, 160, ID_PLACED_WAIT_COMBO, font_normal);
     combo_add(combo_placed_wait, &PlacedWaitMode::ALL.map(PlacedWaitMode::label));
 
-    pctrl!(page1, "STATIC", "Narrow UAV Buf:", 0, SS_LEFT, 36, 351, 116, 20, 0, font_normal);
-    let combo_narrow_uav = pctrl!(page1, "COMBOBOX", "", 0, combo_style, 156, 348, 218, 150, ID_NARROW_UAV_COMBO, font_normal);
+    pctrl!(page1, "STATIC", "Narrow UAV Buf:", 0, SS_LEFT, 36, 341, 114, 20, 0, font_normal);
+    let combo_narrow_uav = pctrl!(page1, "COMBOBOX", "", 0, combo_style, 154, 338, 224, 150, ID_NARROW_UAV_COMBO, font_normal);
     combo_add(combo_narrow_uav, &NarrowUavBufMode::ALL.map(NarrowUavBufMode::label));
 
-    pctrl!(page1, "STATIC", "Copy Queue DMA:", 0, SS_LEFT, 386, 351, 112, 20, 0, font_normal);
-    let combo_upq = pctrl!(page1, "COMBOBOX", "", 0, combo_style, 502, 348, 242, 160, ID_UPQ_COMBO, font_normal);
+    pctrl!(page1, "STATIC", "Copy Queue DMA:", 0, SS_LEFT, 396, 341, 110, 20, 0, font_normal);
+    let combo_upq = pctrl!(page1, "COMBOBOX", "", 0, combo_style, 510, 338, 274, 160, ID_UPQ_COMBO, font_normal);
     let upq_labels: Vec<&str> = UPLOAD_QUEUE_PRESETS.iter().map(|(_, l)| *l).collect();
     combo_add(combo_upq, &upq_labels);
 
-    pctrl!(page1, "STATIC", "Ленивое сравн.:", 0, SS_LEFT, 36, 383, 116, 20, 0, font_normal);
-    let combo_lazy = pctrl!(page1, "COMBOBOX", "", 0, combo_style, 156, 380, 218, 160, ID_LAZY_COMBO, font_normal);
+    pctrl!(page1, "STATIC", "Ленивое сравн.:", 0, SS_LEFT, 36, 373, 114, 20, 0, font_normal);
+    let combo_lazy = pctrl!(page1, "COMBOBOX", "", 0, combo_style, 154, 370, 224, 160, ID_LAZY_COMBO, font_normal);
     let lazy_labels: Vec<&str> = LAZY_COMPARE_PRESETS.iter().map(|(_, l)| *l).collect();
     combo_add(combo_lazy, &lazy_labels);
 
-    pctrl!(page1, "STATIC", "Residency Prio:", 0, SS_LEFT, 386, 383, 112, 20, 0, font_normal);
-    let combo_residency = pctrl!(page1, "COMBOBOX", "", 0, combo_style, 502, 380, 242, 160, ID_RESIDENCY_COMBO, font_normal);
+    pctrl!(page1, "STATIC", "Residency Prio:", 0, SS_LEFT, 396, 373, 110, 20, 0, font_normal);
+    let combo_residency = pctrl!(page1, "COMBOBOX", "", 0, combo_style, 510, 370, 274, 160, ID_RESIDENCY_COMBO, font_normal);
     combo_add(combo_residency, &ResidencyPriorityMode::ALL.map(ResidencyPriorityMode::label));
 
-    pctrl!(page1, "BUTTON", "Шейдерный компилятор (Волна 5A) и геометрия", 0, BS_GROUPBOX as u32, 24, 432, 732, 104, 0, font_bold);
-    let check_host_float = pctrl!(page1, "BUTTON", "Wave 5A Host Float (NVIDIA, быстрее DXIL)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 456, 336, 22, ID_HOST_FLOAT_CHECK, font_normal);
-    let check_lds_lockstep = pctrl!(page1, "BUTTON", "LDS Lockstep Wave64 (точные барьеры LDS)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 386, 456, 358, 22, ID_LDS_LOCKSTEP_CHECK, font_normal);
-    let check_mesh_one_dim = pctrl!(page1, "BUTTON", "Mesh 1D Clamp (VICTORY_MESH_ONE_DIM)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 484, 336, 22, ID_MESH_ONE_DIM_CHECK, font_normal);
-    pctrl!(page1, "STATIC", "Изменение Host Float / LDS Lockstep перегреет кэш шейдеров", 0, SS_LEFT, 386, 487, 358, 18, 0, font_normal);
-    pctrl!(page1, "STATIC", "Быстрый откат при артефактах: снимите Host Float, Alias View, Unified Back или Placed Wait -> Выкл", 0, SS_LEFT, 36, 511, 708, 18, 0, font_normal);
+    pctrl!(page1, "BUTTON", "Шейдерный компилятор (Волна 5A) и оптимизации VODKA", 0, BS_GROUPBOX as u32, 24, 418, 772, 140, 0, font_bold);
+    let check_host_float = pctrl!(page1, "BUTTON", "Wave 5A Host Float (NVIDIA, быстрее DXIL)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 442, 356, 22, ID_HOST_FLOAT_CHECK, font_normal);
+    let check_lds_lockstep = pctrl!(page1, "BUTTON", "LDS Lockstep Wave64 (точные барьеры LDS)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 404, 442, 380, 22, ID_LDS_LOCKSTEP_CHECK, font_normal);
+    let check_mesh_one_dim = pctrl!(page1, "BUTTON", "Mesh 1D Clamp (VICTORY_MESH_ONE_DIM)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 470, 356, 22, ID_MESH_ONE_DIM_CHECK, font_normal);
+    let check_mesh_exact = pctrl!(page1, "BUTTON", "Mesh Exact Counts (VICTORY_MESH_EXACT)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 404, 470, 380, 22, ID_MESH_EXACT_CHECK, font_normal);
+    let check_cull_first = pctrl!(page1, "BUTTON", "Cull-First синхр. PSO (без мигания деревьев)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 498, 356, 22, ID_CULL_FIRST_CHECK, font_normal);
+    let check_driver_cache_trim = pctrl!(page1, "BUTTON", "Трим NVIDIA DXCache из ОЗУ (-2..3 ГБ RAM)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 404, 498, 380, 22, ID_DRIVER_CACHE_TRIM_CHECK, font_normal);
+    pctrl!(page1, "STATIC", "Быстрый откат при артефактах: снимите Host Float, Mesh Exact, Alias View или Placed Wait -> Выкл.", 0, SS_LEFT, 36, 528, 748, 18, 0, font_normal);
 
-    pctrl!(page1, "BUTTON", "Аппаратный Ray Tracing (C2 HWRT — DXR 1.1 Inline RayQuery)", 0, BS_GROUPBOX as u32, 24, 544, 732, 76, 0, font_bold);
-    let check_hw_rt = pctrl!(page1, "BUTTON", "Аппаратный RayQuery DXR 1.1 (VICTORY_HW_RT=1, нужен Full RT)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 568, 708, 22, ID_HW_RT_CHECK, font_normal);
-    pctrl!(page1, "STATIC", "Опционально (по умолчанию выкл). Перекомпилирует только RT-шейдеры; на GPU без Tier 1.1 откатится в софт.", 0, SS_LEFT, 36, 594, 708, 18, 0, font_normal);
+    pctrl!(page1, "BUTTON", "Аппаратный Ray Tracing (C2 HWRT — DXR 1.1 Inline RayQuery)", 0, BS_GROUPBOX as u32, 24, 564, 772, 84, 0, font_bold);
+    let check_hw_rt = pctrl!(page1, "BUTTON", "Аппаратный RayQuery DXR 1.1 (VICTORY_HW_RT=1, нужен Full RT; с фиксами VODKA LiveSlab/TLAS)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 588, 748, 22, ID_HW_RT_CHECK, font_normal);
+    pctrl!(page1, "STATIC", "Опционально (по умолчанию выкл). Перекомпилирует только RT-шейдеры; на GPU без Tier 1.1 откатится в софт.", 0, SS_LEFT, 36, 616, 748, 18, 0, font_normal);
 
-    // ==================== TAB 2: Wave 4 Experimental & Diagnostics ====================
-    pctrl!(page2, "BUTTON", "Экспериментальные opt-in оптимизации Волны 4 (по умолчанию выкл — включайте по одной)", 0, BS_GROUPBOX as u32, 24, 202, 732, 190, 0, font_bold);
-    let check_land_capture = pctrl!(page2, "BUTTON", "Land Capture — 1 проход copy-back на GPU", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 228, 346, 22, ID_W4_LAND_CAPTURE, font_normal);
-    let check_present_aside = pctrl!(page2, "BUTTON", "Present Aside — отдельный поток Present (FG)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 258, 346, 22, ID_W4_PRESENT_ASIDE, font_normal);
-    let check_gpu_detile = pctrl!(page2, "BUTTON", "GPU Detile — детайлинг текстур на GPU", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 288, 346, 22, ID_W4_GPU_DETILE, font_normal);
-    let check_pooled_buffers = pctrl!(page2, "BUTTON", "Pooled Buffers — пул буферов D3D12", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 318, 346, 22, ID_W4_POOLED_BUFFERS, font_normal);
-    let check_texture_partial = pctrl!(page2, "BUTTON", "Partial Texture Update — только грязные тайлы", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 348, 346, 22, ID_W4_TEXTURE_PARTIAL, font_normal);
+    // ==================== TAB 2: Wave 4 Experimental, Audio & Language ====================
+    pctrl!(page2, "BUTTON", "Экспериментальные opt-in оптимизации Волны 4 (по умолчанию выкл — включайте по одной)", 0, BS_GROUPBOX as u32, 24, 194, 772, 178, 0, font_bold);
+    let check_land_capture = pctrl!(page2, "BUTTON", "Land Capture — 1 проход copy-back на GPU", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 218, 366, 22, ID_W4_LAND_CAPTURE, font_normal);
+    let check_present_aside = pctrl!(page2, "BUTTON", "Present Aside — отдельный поток Present (FG)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 246, 366, 22, ID_W4_PRESENT_ASIDE, font_normal);
+    let check_gpu_detile = pctrl!(page2, "BUTTON", "GPU Detile — детайлинг текстур на GPU", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 274, 366, 22, ID_W4_GPU_DETILE, font_normal);
+    let check_pooled_buffers = pctrl!(page2, "BUTTON", "Pooled Buffers — пул буферов D3D12", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 302, 366, 22, ID_W4_POOLED_BUFFERS, font_normal);
+    let check_texture_partial = pctrl!(page2, "BUTTON", "Partial Texture Update — только грязные тайлы", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 330, 366, 22, ID_W4_TEXTURE_PARTIAL, font_normal);
 
-    let check_table_dedupe = pctrl!(page2, "BUTTON", "Table Dedupe — экономия дескрипторов", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 228, 350, 22, ID_W4_TABLE_DEDUPE, font_normal);
-    let check_occlusion_queries = pctrl!(page2, "BUTTON", "GPU Occlusion Queries — отсечение невидимого", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 258, 350, 22, ID_W4_OCCLUSION_QUERIES, font_normal);
-    let check_view_repoint = pctrl!(page2, "BUTTON", "View Repoint — перепривязка orphaned-слотов", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 288, 350, 22, ID_W4_VIEW_REPOINT, font_normal);
-    let check_windows_tiled = pctrl!(page2, "BUTTON", "Tiled VRAM Windows — меньше пиков VRAM", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 318, 350, 22, ID_W4_WINDOWS_TILED, font_normal);
-    let check_lazy_twins = pctrl!(page2, "BUTTON", "Lazy Twins — экономия VRAM на алиасах", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 348, 350, 22, ID_W4_LAZY_TWINS, font_normal);
+    let check_table_dedupe = pctrl!(page2, "BUTTON", "Table Dedupe — экономия дескрипторов", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 414, 218, 370, 22, ID_W4_TABLE_DEDUPE, font_normal);
+    let check_occlusion_queries = pctrl!(page2, "BUTTON", "GPU Occlusion Queries — отсечение невидимого", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 414, 246, 370, 22, ID_W4_OCCLUSION_QUERIES, font_normal);
+    let check_view_repoint = pctrl!(page2, "BUTTON", "View Repoint — перепривязка orphaned-слотов", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 414, 274, 370, 22, ID_W4_VIEW_REPOINT, font_normal);
+    let check_windows_tiled = pctrl!(page2, "BUTTON", "Tiled VRAM Windows — меньше пиков VRAM", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 414, 302, 370, 22, ID_W4_WINDOWS_TILED, font_normal);
+    let check_lazy_twins = pctrl!(page2, "BUTTON", "Lazy Twins — экономия VRAM на алиасах", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 414, 330, 370, 22, ID_W4_LAZY_TWINS, font_normal);
 
-    pctrl!(page2, "BUTTON", "Логирование и произвольные переменные среды", 0, BS_GROUPBOX as u32, 24, 400, 732, 136, 0, font_bold);
-    let check_proflog = pctrl!(page2, "BUTTON", "Профиль-лог INFO (писать last-run-prof-rt.log + учёт VRAM)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 424, 520, 22, ID_PROFLOG_CHECK, font_normal);
-    pctrl!(page2, "STATIC", "Доп. переменные:", 0, SS_LEFT, 36, 461, 116, 20, 0, font_normal);
-    let edit_extra = pctrl!(page2, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 156, 458, 588, 24, ID_EXTRA_EDIT, font_normal);
-    pctrl!(page2, "STATIC", "Пример: AMBIENT=constant:0.7; TEXSPK_PASS_MS=4; VICTORY_HOST_FLOAT=0 (переопределяет всё выше)", 0, SS_LEFT, 156, 490, 588, 18, 0, font_normal);
+    pctrl!(page2, "BUTTON", "Язык игры и звук (лечение треска VODKA / GIMZZY)", 0, BS_GROUPBOX as u32, 24, 378, 772, 130, 0, font_bold);
+    pctrl!(page2, "STATIC", "Язык игры:", 0, SS_LEFT, 36, 405, 114, 20, 0, font_normal);
+    let combo_game_language = pctrl!(page2, "COMBOBOX", "", 0, combo_style, 154, 402, 224, 240, ID_GAME_LANGUAGE_COMBO, font_normal);
+    let lang_labels: Vec<&str> = GAME_LANGUAGE_PRESETS.iter().map(|(_, l)| *l).collect();
+    combo_add(combo_game_language, &lang_labels);
 
-    // ==================== TAB 3: LARP Diagnostics (N2, N7-N11, N17) ====================
-    pctrl!(page3, "BUTTON", "Диагностика LARP (N2, N7–N11) — по умолчанию всё как раньше", 0, BS_GROUPBOX as u32, 24, 202, 732, 222, 0, font_bold);
-    let check_stacks_at_kill = pctrl!(page3, "BUTTON", "Стеки потоков при watchdog-kill (N8)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 228, 346, 22, ID_STACKS_AT_KILL_CHECK, font_normal);
-    let check_title_watchdog_off = pctrl!(page3, "BUTTON", "Отключить watchdog тайтла (N9)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 228, 350, 22, ID_TITLE_WATCHDOG_OFF_CHECK, font_normal);
-    let check_agility_system = pctrl!(page3, "BUTTON", "Системный Agility runtime (N10)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 258, 346, 22, ID_AGILITY_SYSTEM_CHECK, font_normal);
-    let check_byte_views = pctrl!(page3, "BUTTON", "Байтовые offset-вьюхи (N2, Device15)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 258, 350, 22, ID_BYTE_VIEWS_CHECK, font_normal);
-    pctrl!(page3, "STATIC", "N9: реальное зависание останется зависанием. N10: SM 6.6 на Win10 перестаёт работать.", 0, SS_LEFT, 36, 286, 708, 18, 0, font_normal);
+    pctrl!(page2, "STATIC", "Буфер XMA (мс):", 0, SS_LEFT, 396, 405, 110, 20, 0, font_normal);
+    let combo_audio_buffer_ms = pctrl!(page2, "COMBOBOX", "", 0, combo_style, 510, 402, 274, 180, ID_AUDIO_BUFFER_MS_COMBO, font_normal);
+    let abuf_labels: Vec<&str> = AUDIO_BUFFER_MS_PRESETS.iter().map(|(_, l)| *l).collect();
+    combo_add(combo_audio_buffer_ms, &abuf_labels);
 
-    pctrl!(page3, "STATIC", "Aftermath дампы:", 0, SS_LEFT, 36, 316, 116, 20, 0, font_normal);
-    let edit_aftermath = pctrl!(page3, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 156, 312, 480, 24, ID_AFTERMATH_EDIT, font_normal);
-    pctrl!(page3, "BUTTON", "Обзор...", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 642, 312, 102, 24, ID_AFTERMATH_BROWSE, font_normal);
+    let check_audio_async = pctrl!(page2, "BUTTON", "Асинхр. Opus и DSP-свёртка (VICTORY_AUDIO_ASYNC)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 438, 366, 22, ID_AUDIO_ASYNC_CHECK, font_normal);
+    let check_denormals = pctrl!(page2, "BUTTON", "MXCSR FTZ+DAZ без денормалов (VICTORY_DENORMALS)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 414, 438, 370, 22, ID_DENORMALS_CHECK, font_normal);
+    pctrl!(page2, "STATIC", "2-поточный XMA декодер (TIME_CRITICAL + MMCSS Pro Audio), 60 мс предбуфер и FTZ+DAZ устраняют треск звука.", 0, SS_LEFT, 36, 472, 748, 18, 0, font_normal);
 
-    pctrl!(page3, "STATIC", "Aftermath DLL:", 0, SS_LEFT, 36, 348, 116, 20, 0, font_normal);
-    let edit_aftermath_path = pctrl!(page3, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 156, 344, 480, 24, ID_AFTERMATH_PATH_EDIT, font_normal);
-    pctrl!(page3, "BUTTON", "Обзор...", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 642, 344, 102, 24, ID_AFTERMATH_PATH_BROWSE, font_normal);
+    pctrl!(page2, "BUTTON", "Логирование и произвольные переменные среды", 0, BS_GROUPBOX as u32, 24, 514, 772, 136, 0, font_bold);
+    let check_proflog = pctrl!(page2, "BUTTON", "Профиль-лог INFO (писать last-run-prof-rt.log + учёт VRAM)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 538, 560, 22, ID_PROFLOG_CHECK, font_normal);
+    pctrl!(page2, "STATIC", "Доп. переменные:", 0, SS_LEFT, 36, 575, 114, 20, 0, font_normal);
+    let edit_extra = pctrl!(page2, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 154, 572, 630, 24, ID_EXTRA_EDIT, font_normal);
+    pctrl!(page2, "STATIC", "Пример: AMBIENT=constant:0.7; TEXSPK_PASS_MS=4; VICTORY_HOST_FLOAT=0 (переопределяет всё выше)", 0, SS_LEFT, 154, 604, 630, 18, 0, font_normal);
 
-    pctrl!(page3, "STATIC", "Пропуск шейдеров:", 0, SS_LEFT, 36, 380, 116, 20, 0, font_normal);
-    let edit_leave_out = pctrl!(page3, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 156, 376, 588, 24, ID_LEAVE_OUT_EDIT, font_normal);
-    pctrl!(page3, "STATIC", "N11: хэши 16-hex через запятую. N7: пусто = выкл; DLL ищется в «Aftermath DLL» или рядом с exe.", 0, SS_LEFT, 36, 404, 708, 16, 0, font_normal);
+    // ==================== TAB 3: Diagnostics & PC Health ====================
+    pctrl!(page3, "BUTTON", "Диагностика, watchdog зависаний и хитч-логгер", 0, BS_GROUPBOX as u32, 24, 194, 772, 238, 0, font_bold);
+    let check_stacks_at_kill = pctrl!(page3, "BUTTON", "Стеки потоков при watchdog-kill (N8)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 218, 366, 22, ID_STACKS_AT_KILL_CHECK, font_normal);
+    let check_title_watchdog_off = pctrl!(page3, "BUTTON", "Отключить watchdog тайтла (N9)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 414, 218, 370, 22, ID_TITLE_WATCHDOG_OFF_CHECK, font_normal);
+    let check_agility_system = pctrl!(page3, "BUTTON", "Системный Agility runtime (N10)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 246, 366, 22, ID_AGILITY_SYSTEM_CHECK, font_normal);
+    let check_byte_views = pctrl!(page3, "BUTTON", "Байтовые offset-вьюхи (N2, Device15)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 414, 246, 370, 22, ID_BYTE_VIEWS_CHECK, font_normal);
 
-    pctrl!(page3, "BUTTON", "NVIDIA shader heap (nv-profile, N17)", 0, BS_GROUPBOX as u32, 24, 432, 732, 104, 0, font_bold);
-    pctrl!(page3, "BUTTON", "Показать текущий", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP | WS_GROUP, 36, 456, 160, 28, ID_BTN_NV_SHOW, font_normal);
-    pctrl!(page3, "BUTTON", "Применить 1024 МБ", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 204, 456, 180, 28, ID_BTN_NV_1024, font_normal);
-    pctrl!(page3, "BUTTON", "Применить 2048 МБ", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 392, 456, 180, 28, ID_BTN_NV_2048, font_normal);
-    pctrl!(page3, "BUTTON", "Снять профиль", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 580, 456, 164, 28, ID_BTN_NV_REMOVE, font_normal);
-    pctrl!(page3, "STATIC", "Первый fix для 0x887A0005 на NVIDIA. «Показать» — без Admin; применить/снять — нужен Admin (UAC).", 0, SS_LEFT, 36, 492, 708, 18, 0, font_normal);
+    pctrl!(page3, "STATIC", "Хитч-логгер, мс:", 0, SS_LEFT, 36, 279, 114, 20, 0, font_normal);
+    let edit_hitch_ms = pctrl!(page3, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | ES_NUMBER as u32 | WS_TABSTOP, 154, 276, 68, 24, ID_HITCH_MS_EDIT, font_normal);
+    pctrl!(page3, "STATIC", "0=выкл (деф. 65)", 0, SS_LEFT, 228, 279, 160, 18, 0, font_normal);
 
-    pctrl!(page3, "BUTTON", "Диагностика раунда 2 (loop report, тени Blackwell)", 0, BS_GROUPBOX as u32, 24, 544, 732, 76, 0, font_bold);
-    let check_loop_report = pctrl!(page3, "BUTTON", "Loop report-буфер циклов (diagnostics)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 570, 346, 22, ID_LOOP_REPORT_CHECK, font_normal);
-    pctrl!(page3, "STATIC", "Shadow policy:", 0, SS_LEFT, 394, 573, 100, 20, 0, font_normal);
-    let combo_shadow_replace = pctrl!(page3, "COMBOBOX", "", 0, combo_style, 502, 570, 242, 180, ID_SHADOW_REPLACE_COMBO, font_normal);
+    pctrl!(page3, "STATIC", "Stall watchdog, с:", 0, SS_LEFT, 414, 279, 112, 20, 0, font_normal);
+    let edit_stall_s = pctrl!(page3, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | ES_NUMBER as u32 | WS_TABSTOP, 530, 276, 68, 24, ID_STALL_S_EDIT, font_normal);
+    pctrl!(page3, "STATIC", "0=выкл (деф. 20, stalls.log)", 0, SS_LEFT, 604, 279, 180, 18, 0, font_normal);
+
+    pctrl!(page3, "STATIC", "Aftermath дампы:", 0, SS_LEFT, 36, 311, 114, 20, 0, font_normal);
+    let edit_aftermath = pctrl!(page3, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 154, 308, 522, 24, ID_AFTERMATH_EDIT, font_normal);
+    pctrl!(page3, "BUTTON", "Обзор...", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 682, 308, 102, 24, ID_AFTERMATH_BROWSE, font_normal);
+
+    pctrl!(page3, "STATIC", "Aftermath DLL:", 0, SS_LEFT, 36, 343, 114, 20, 0, font_normal);
+    let edit_aftermath_path = pctrl!(page3, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 154, 340, 522, 24, ID_AFTERMATH_PATH_EDIT, font_normal);
+    pctrl!(page3, "BUTTON", "Обзор...", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 682, 340, 102, 24, ID_AFTERMATH_PATH_BROWSE, font_normal);
+
+    pctrl!(page3, "STATIC", "Пропуск шейдеров:", 0, SS_LEFT, 36, 375, 114, 20, 0, font_normal);
+    let edit_leave_out = pctrl!(page3, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | WS_TABSTOP, 154, 372, 630, 24, ID_LEAVE_OUT_EDIT, font_normal);
+    pctrl!(page3, "STATIC", "N9: реальное зависание не прервётся. N10: на Win10 отключит SM 6.6. N11: 16-hex хэши через запятую.", 0, SS_LEFT, 36, 404, 748, 18, 0, font_normal);
+
+    pctrl!(page3, "BUTTON", "NVIDIA shader heap (nv-profile) и проверка здоровья ПК", 0, BS_GROUPBOX as u32, 24, 438, 772, 126, 0, font_bold);
+    pctrl!(page3, "BUTTON", "Показать heap", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP | WS_GROUP, 36, 462, 134, 28, ID_BTN_NV_SHOW, font_normal);
+    pctrl!(page3, "BUTTON", "1024 МБ", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 178, 462, 118, 28, ID_BTN_NV_1024, font_normal);
+    pctrl!(page3, "BUTTON", "2048 МБ", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 304, 462, 118, 28, ID_BTN_NV_2048, font_normal);
+    pctrl!(page3, "BUTTON", "Снять профиль", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 430, 462, 140, 28, ID_BTN_NV_REMOVE, font_normal);
+    pctrl!(page3, "BUTTON", "Проверить ПК", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 578, 462, 206, 28, ID_BTN_PC_CHECK, font_bold);
+    let check_skip_nvprofile_prompt = pctrl!(page3, "BUTTON", "Не напоминать об увеличении NVIDIA shader heap при нажатии «Запустить игру»", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 498, 748, 22, ID_SKIP_NVPROFILE_PROMPT_CHECK, font_normal);
+    pctrl!(page3, "STATIC", "«Проверить ПК» проверяет GPU/драйвер, Pagefile, HAGS, nv-profile, файлы игры, ремапперы и оверлеи (<10 мс).", 0, SS_LEFT, 36, 528, 748, 18, 0, font_normal);
+
+    pctrl!(page3, "BUTTON", "Диагностика раунда 2 (loop report, тени Blackwell)", 0, BS_GROUPBOX as u32, 24, 570, 772, 82, 0, font_bold);
+    let check_loop_report = pctrl!(page3, "BUTTON", "Loop report-буфер циклов (diagnostics)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 594, 356, 22, ID_LOOP_REPORT_CHECK, font_normal);
+    pctrl!(page3, "STATIC", "Shadow policy:", 0, SS_LEFT, 414, 597, 94, 20, 0, font_normal);
+    let combo_shadow_replace = pctrl!(page3, "COMBOBOX", "", 0, combo_style, 512, 594, 272, 180, ID_SHADOW_REPLACE_COMBO, font_normal);
     combo_add(combo_shadow_replace, &NvidiaShadowReplace::ALL.map(NvidiaShadowReplace::label));
-    pctrl!(page3, "STATIC", "LOOP_REPORT: только diagnostics-сборки. SHADOW_REPLACE (B12): эффект требует замера на RTX 5090.", 0, SS_LEFT, 36, 598, 708, 16, 0, font_normal);
+    pctrl!(page3, "STATIC", "LOOP_REPORT: только diagnostics-сборки. SHADOW_REPLACE (B12): актуально для RTX 5090.", 0, SS_LEFT, 36, 624, 748, 18, 0, font_normal);
 
-    // ==================== TAB 4: LARP VRAM / memory & pipeline cache ====================
-    pctrl!(page4, "BUTTON", "VRAM и память (N1, N3–N6, N22, N23)", 0, BS_GROUPBOX as u32, 24, 202, 732, 196, 0, font_bold);
-    let check_cvv = pctrl!(page4, "BUTTON", "CPU-Visible VRAM (N1, со след. старта)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 228, 346, 22, ID_CVV_CHECK, font_normal);
-    let check_residency_tiers = pctrl!(page4, "BUTTON", "4 тира residency-приоритетов (N3)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 228, 350, 22, ID_RESIDENCY_TIERS_CHECK, font_normal);
-    let check_audio_lock = pctrl!(page4, "BUTTON", "VirtualLock аудио-страниц (N22)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 258, 346, 22, ID_AUDIO_LOCK_CHECK, font_normal);
-    let check_fg_pace = pctrl!(page4, "BUTTON", "FG-пейсинг от готовности GPU (N23)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 258, 350, 22, ID_FG_PACE_CHECK, font_normal);
+    // ==================== TAB 4: VRAM, Memory, DirectStorage & Pipeline Cache ====================
+    pctrl!(page4, "BUTTON", "VRAM, память и DirectStorage кэш", 0, BS_GROUPBOX as u32, 24, 194, 772, 260, 0, font_bold);
+    let check_cvv = pctrl!(page4, "BUTTON", "CPU-Visible VRAM (N1, со след. старта)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 218, 366, 22, ID_CVV_CHECK, font_normal);
+    let check_residency_tiers = pctrl!(page4, "BUTTON", "4 тира residency-приоритетов (N3)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 414, 218, 370, 22, ID_RESIDENCY_TIERS_CHECK, font_normal);
+    let check_audio_lock = pctrl!(page4, "BUTTON", "VirtualLock аудио-страниц (N22)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 246, 366, 22, ID_AUDIO_LOCK_CHECK, font_normal);
+    let check_fg_pace = pctrl!(page4, "BUTTON", "FG-пейсинг от готовности GPU (N23)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 414, 246, 370, 22, ID_FG_PACE_CHECK, font_normal);
 
-    pctrl!(page4, "STATIC", "Пол RAM, МБ:", 0, SS_LEFT, 36, 295, 116, 20, 0, font_normal);
-    let edit_host_ram_floor = pctrl!(page4, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | ES_NUMBER as u32 | WS_TABSTOP, 156, 292, 80, 24, ID_HOST_RAM_FLOOR_EDIT, font_normal);
-    pctrl!(page4, "STATIC", "0 = выкл (деф. 768)", 0, SS_LEFT, 244, 295, 140, 18, 0, font_normal);
+    pctrl!(page4, "STATIC", "Пол RAM, МБ:", 0, SS_LEFT, 36, 281, 114, 20, 0, font_normal);
+    let edit_host_ram_floor = pctrl!(page4, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | ES_NUMBER as u32 | WS_TABSTOP, 154, 278, 80, 24, ID_HOST_RAM_FLOOR_EDIT, font_normal);
+    pctrl!(page4, "STATIC", "0 = выкл (деф. 768)", 0, SS_LEFT, 242, 281, 146, 18, 0, font_normal);
 
-    pctrl!(page4, "STATIC", "Кэш mip'ов:", 0, SS_LEFT, 394, 295, 100, 20, 0, font_normal);
-    let combo_kept_mips = pctrl!(page4, "COMBOBOX", "", 0, combo_style, 502, 292, 242, 200, ID_KEPT_MIPS_COMBO, font_normal);
+    pctrl!(page4, "STATIC", "Кэш mip'ов:", 0, SS_LEFT, 414, 281, 94, 20, 0, font_normal);
+    let combo_kept_mips = pctrl!(page4, "COMBOBOX", "", 0, combo_style, 512, 278, 272, 200, ID_KEPT_MIPS_COMBO, font_normal);
     let kept_labels: Vec<&str> = KEPT_MIPS_PRESETS.iter().map(|(_, l)| *l).collect();
     combo_add(combo_kept_mips, &kept_labels);
 
-    pctrl!(page4, "STATIC", "Детализация:", 0, SS_LEFT, 36, 327, 116, 20, 0, font_normal);
-    let combo_texture_detail = pctrl!(page4, "COMBOBOX", "", 0, combo_style, 156, 324, 218, 150, ID_TEXTURE_DETAIL_COMBO, font_normal);
+    pctrl!(page4, "STATIC", "Детализация:", 0, SS_LEFT, 36, 313, 114, 20, 0, font_normal);
+    let combo_texture_detail = pctrl!(page4, "COMBOBOX", "", 0, combo_style, 154, 310, 224, 150, ID_TEXTURE_DETAIL_COMBO, font_normal);
     let detail_labels: Vec<&str> = TEXTURE_DETAIL_PRESETS.iter().map(|(_, l)| *l).collect();
     combo_add(combo_texture_detail, &detail_labels);
-    pctrl!(page4, "STATIC", "N6: картинка грубее на всех дистанциях", 0, SS_LEFT, 386, 327, 358, 18, 0, font_normal);
 
-    pctrl!(page4, "STATIC", "CVV (N1): только NVIDIA + ReBAR (>256 МБ BAR) без GPU-Upload-heap; применяется со следующего старта.", 0, SS_LEFT, 36, 358, 708, 18, 0, font_normal);
-    pctrl!(page4, "STATIC", "Кэш mip'ов (N5) — агрессивный клапан: «Off» полностью откатывает трим; «0» отключает кэш.", 0, SS_LEFT, 36, 378, 708, 18, 0, font_normal);
+    pctrl!(page4, "STATIC", "RAM zlib кэш:", 0, SS_LEFT, 414, 313, 94, 20, 0, font_normal);
+    let combo_inflate_cache = pctrl!(page4, "COMBOBOX", "", 0, combo_style, 512, 310, 272, 180, ID_INFLATE_CACHE_COMBO, font_normal);
+    let inflate_labels: Vec<&str> = INFLATE_CACHE_MB_PRESETS.iter().map(|(_, l)| *l).collect();
+    combo_add(combo_inflate_cache, &inflate_labels);
 
-    pctrl!(page4, "BUTTON", "Кэш пайплайнов (N18–N21)", 0, BS_GROUPBOX as u32, 24, 406, 732, 130, 0, font_bold);
-    let check_keep_drawn = pctrl!(page4, "BUTTON", "Hot-PSO residency drawn-pipelines (N19)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 430, 346, 22, ID_KEEP_DRAWN_CHECK, font_normal);
-    let check_quad_wait = pctrl!(page4, "BUTTON", "Ждать quad-mask варианты (N20)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 430, 350, 22, ID_QUAD_WAIT_CHECK, font_normal);
-    let check_quad_prewarm = pctrl!(page4, "BUTTON", "Прогрев quad-вариантов (N20, opt-in)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 460, 346, 22, ID_QUAD_PREWARM_CHECK, font_normal);
+    pctrl!(page4, "STATIC", "Disk BCPack:", 0, SS_LEFT, 36, 345, 114, 20, 0, font_normal);
+    let combo_dstorage_cache = pctrl!(page4, "COMBOBOX", "", 0, combo_style, 154, 342, 224, 180, ID_DSTORAGE_CACHE_COMBO, font_normal);
+    let dstore_labels: Vec<&str> = DSTORAGE_CACHE_GB_PRESETS.iter().map(|(_, l)| *l).collect();
+    combo_add(combo_dstorage_cache, &dstore_labels);
+    pctrl!(page4, "STATIC", "По умолчанию 0 (выкл); хранит декодированные текстуры на SSD", 0, SS_LEFT, 396, 345, 388, 18, 0, font_normal);
 
-    pctrl!(page4, "STATIC", "Preload threads:", 0, SS_LEFT, 394, 463, 100, 20, 0, font_normal);
-    let combo_preload_threads = pctrl!(page4, "COMBOBOX", "", 0, combo_style, 502, 460, 242, 220, ID_PRELOAD_THREADS_COMBO, font_normal);
+    pctrl!(page4, "STATIC", "CVV (N1): NVIDIA + ReBAR (>256 МБ BAR) на Win10. RAM zlib кэш: 16-шардовый CLOCK-кэш в ОЗУ.", 0, SS_LEFT, 36, 384, 748, 18, 0, font_normal);
+    pctrl!(page4, "STATIC", "Кэш mip'ов (N5): «Off» откатывает трим; «0» отключает кэш. Детализация (N6) доступна также в live.toml.", 0, SS_LEFT, 36, 408, 748, 18, 0, font_normal);
+
+    pctrl!(page4, "BUTTON", "Кэш пайплайнов (N18–N21)", 0, BS_GROUPBOX as u32, 24, 462, 772, 144, 0, font_bold);
+    let check_keep_drawn = pctrl!(page4, "BUTTON", "Hot-PSO residency drawn-pipelines (N19)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 486, 366, 22, ID_KEEP_DRAWN_CHECK, font_normal);
+    let check_quad_wait = pctrl!(page4, "BUTTON", "Ждать quad-mask варианты (N20)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 414, 486, 370, 22, ID_QUAD_WAIT_CHECK, font_normal);
+    let check_quad_prewarm = pctrl!(page4, "BUTTON", "Прогрев quad-вариантов (N20, opt-in)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 516, 366, 22, ID_QUAD_PREWARM_CHECK, font_normal);
+
+    pctrl!(page4, "STATIC", "Preload threads:", 0, SS_LEFT, 414, 519, 96, 20, 0, font_normal);
+    let combo_preload_threads = pctrl!(page4, "COMBOBOX", "", 0, combo_style, 512, 516, 272, 220, ID_PRELOAD_THREADS_COMBO, font_normal);
     let preload_labels: Vec<&str> = PRELOAD_THREADS_PRESETS.iter().map(|(_, l)| *l).collect();
     combo_add(combo_preload_threads, &preload_labels);
 
-    pctrl!(page4, "STATIC", "Warm-манифест:", 0, SS_LEFT, 36, 495, 116, 20, 0, font_normal);
-    let combo_warm_manifest = pctrl!(page4, "COMBOBOX", "", 0, combo_style, 156, 492, 218, 150, ID_WARM_MANIFEST_COMBO, font_normal);
+    pctrl!(page4, "STATIC", "Warm-манифест:", 0, SS_LEFT, 36, 551, 114, 20, 0, font_normal);
+    let combo_warm_manifest = pctrl!(page4, "COMBOBOX", "", 0, combo_style, 154, 548, 224, 150, ID_WARM_MANIFEST_COMBO, font_normal);
     combo_add(combo_warm_manifest, &WarmManifestMode::ALL.map(WarmManifestMode::label));
 
-    pctrl!(page4, "STATIC", "Hold prio:", 0, SS_LEFT, 386, 495, 100, 20, 0, font_normal);
-    let combo_hold_priority = pctrl!(page4, "COMBOBOX", "", 0, combo_style, 502, 492, 242, 150, ID_HOLD_PRIORITY_COMBO, font_normal);
+    pctrl!(page4, "STATIC", "Hold prio:", 0, SS_LEFT, 414, 551, 96, 20, 0, font_normal);
+    let combo_hold_priority = pctrl!(page4, "COMBOBOX", "", 0, combo_style, 512, 548, 272, 150, ID_HOLD_PRIORITY_COMBO, font_normal);
     combo_add(combo_hold_priority, &PipelineHoldPriority::ALL.map(PipelineHoldPriority::label));
 
-    // ==================== TAB 5: LARP Performance (overlap round 2) ====================
-    pctrl!(page5, "BUTTON", "Производительность раунда 2 (A4–A8, B7) — дефолты как в рантайме", 0, BS_GROUPBOX as u32, 24, 202, 732, 214, 0, font_bold);
-    let check_state_pool = pctrl!(page5, "BUTTON", "Пул draw::State (A5, снять = откат)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 228, 346, 22, ID_STATE_POOL_CHECK, font_normal);
-    let check_skip_untouched = pctrl!(page5, "BUTTON", "Пропуск пустых title-списков (A8, opt-in)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 228, 350, 22, ID_SKIP_UNTOUCHED_CHECK, font_normal);
-    pctrl!(page5, "STATIC", "A8: включать только после A/B на риге — пропуск нетронутых списков меняет поведение submit.", 0, SS_LEFT, 36, 256, 708, 18, 0, font_normal);
+    // ==================== TAB 5: Performance & Live World Sliders ====================
+    pctrl!(page5, "BUTTON", "Производительность раунда 2 (A4–A8, B7) — дефолты как в рантайме", 0, BS_GROUPBOX as u32, 24, 194, 772, 214, 0, font_bold);
+    let check_state_pool = pctrl!(page5, "BUTTON", "Пул draw::State (A5, снять = откат)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 218, 366, 22, ID_STATE_POOL_CHECK, font_normal);
+    let check_skip_untouched = pctrl!(page5, "BUTTON", "Пропуск пустых title-списков (A8, opt-in)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 414, 218, 370, 22, ID_SKIP_UNTOUCHED_CHECK, font_normal);
+    pctrl!(page5, "STATIC", "A8: включать только после A/B на риге — пропуск нетронутых списков меняет поведение submit.", 0, SS_LEFT, 36, 246, 748, 18, 0, font_normal);
 
-    let check_view_mirror = pctrl!(page5, "BUTTON", "Зеркало null_kind дескрипторов (A6.1)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 284, 346, 22, ID_VIEW_MIRROR_CHECK, font_normal);
-    let check_release_held = pctrl!(page5, "BUTTON", "Гигиена COM-reaper (A4, байт-бюджет)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 394, 284, 350, 22, ID_RELEASE_HELD_CHECK, font_normal);
+    let check_view_mirror = pctrl!(page5, "BUTTON", "Зеркало null_kind дескрипторов (A6.1)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 274, 366, 22, ID_VIEW_MIRROR_CHECK, font_normal);
+    let check_release_held = pctrl!(page5, "BUTTON", "Гигиена COM-reaper (A4, байт-бюджет)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 414, 274, 370, 22, ID_RELEASE_HELD_CHECK, font_normal);
 
-    pctrl!(page5, "STATIC", "Шарды локов Made:", 0, SS_LEFT, 36, 321, 116, 20, 0, font_normal);
-    let combo_descriptor_stripes = pctrl!(page5, "COMBOBOX", "", 0, combo_style, 156, 318, 218, 150, ID_DESCRIPTOR_STRIPES_COMBO, font_normal);
+    pctrl!(page5, "STATIC", "Шарды локов Made:", 0, SS_LEFT, 36, 311, 114, 20, 0, font_normal);
+    let combo_descriptor_stripes = pctrl!(page5, "COMBOBOX", "", 0, combo_style, 154, 308, 224, 150, ID_DESCRIPTOR_STRIPES_COMBO, font_normal);
     let stripes_labels: Vec<&str> = DESCRIPTOR_STRIPES_PRESETS.iter().map(|(_, l)| *l).collect();
     combo_add(combo_descriptor_stripes, &stripes_labels);
-    pctrl!(page5, "STATIC", "B7: применяется с рестарта; mode 2 +1 МБ/хип", 0, SS_LEFT, 386, 321, 358, 18, 0, font_normal);
+    pctrl!(page5, "STATIC", "B7: применяется с рестарта; mode 2 +1 МБ/хип", 0, SS_LEFT, 396, 311, 388, 18, 0, font_normal);
 
-    pctrl!(page5, "STATIC", "Спин wait, мкс:", 0, SS_LEFT, 36, 353, 116, 20, 0, font_normal);
-    let edit_wait_spin = pctrl!(page5, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | ES_NUMBER as u32 | WS_TABSTOP, 156, 350, 80, 24, ID_WAIT_SPIN_EDIT, font_normal);
-    pctrl!(page5, "STATIC", "0 = выкл (деф.), макс. 200", 0, SS_LEFT, 244, 353, 140, 18, 0, font_normal);
-    pctrl!(page5, "STATIC", "WAIT_SPIN_US может воровать CPU у workers на 8C/16T — включайте только после A/B. 0 = хуки не ставятся.", 0, SS_LEFT, 36, 382, 708, 18, 0, font_normal);
+    pctrl!(page5, "STATIC", "Спин wait, мкс:", 0, SS_LEFT, 36, 343, 114, 20, 0, font_normal);
+    let edit_wait_spin = pctrl!(page5, "EDIT", "", WS_EX_CLIENTEDGE, ES_AUTOHSCROLL as u32 | ES_NUMBER as u32 | WS_TABSTOP, 154, 340, 80, 24, ID_WAIT_SPIN_EDIT, font_normal);
+    pctrl!(page5, "STATIC", "0 = выкл (деф.), макс. 200", 0, SS_LEFT, 242, 343, 160, 18, 0, font_normal);
+    pctrl!(page5, "STATIC", "WAIT_SPIN_US может воровать CPU у workers на 8C/16T — включайте только после A/B.", 0, SS_LEFT, 36, 374, 748, 18, 0, font_normal);
 
-    // ==================== TAB 6: Convenience round 3 ====================
-    pctrl!(page6, "BUTTON", "Камера, управление и ввод", 0, BS_GROUPBOX as u32, 24, 200, 732, 166, 0, font_bold);
-    pctrl!(page6, "STATIC", "Камера мыши:", 0, SS_LEFT, 36, 225, 116, 20, 0, font_normal);
-    let combo_mouse_camera = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 156, 222, 218, 160, ID_MOUSE_CAMERA_COMBO, font_normal);
+    pctrl!(page5, "BUTTON", "Живые слайдеры мира и FPS (SettingsManager + population + live.toml)", 0, BS_GROUPBOX as u32, 24, 416, 772, 188, 0, font_bold);
+    pctrl!(page5, "STATIC", "Дальность прор.:", 0, SS_LEFT, 36, 445, 114, 20, 0, font_normal);
+    let combo_draw_scale = pctrl!(page5, "COMBOBOX", "", 0, combo_style, 154, 442, 224, 220, ID_DRAW_SCALE_COMBO, font_normal);
+    let draw_labels: Vec<&str> = DRAW_SCALE_PRESETS.iter().map(|(_, l)| *l).collect();
+    combo_add(combo_draw_scale, &draw_labels);
+
+    pctrl!(page5, "STATIC", "Лимит FPS (live):", 0, SS_LEFT, 396, 445, 112, 20, 0, font_normal);
+    let combo_live_fps = pctrl!(page5, "COMBOBOX", "", 0, combo_style, 512, 442, 272, 180, ID_LIVE_FPS_COMBO, font_normal);
+    let live_fps_labels: Vec<&str> = LIVE_FRAME_RATE_PRESETS.iter().map(|(_, l)| *l).collect();
+    combo_add(combo_live_fps, &live_fps_labels);
+
+    pctrl!(page5, "STATIC", "Плотность толпы:", 0, SS_LEFT, 36, 479, 114, 20, 0, font_normal);
+    let combo_crowd_density = pctrl!(page5, "COMBOBOX", "", 0, combo_style, 154, 476, 224, 200, ID_CROWD_DENSITY_COMBO, font_normal);
+    let density_labels: Vec<&str> = DENSITY_PRESETS.iter().map(|(_, l)| *l).collect();
+    combo_add(combo_crowd_density, &density_labels);
+
+    pctrl!(page5, "STATIC", "Плотность трафика:", 0, SS_LEFT, 396, 479, 112, 20, 0, font_normal);
+    let combo_traffic_density = pctrl!(page5, "COMBOBOX", "", 0, combo_style, 512, 476, 272, 200, ID_TRAFFIC_DENSITY_COMBO, font_normal);
+    combo_add(combo_traffic_density, &density_labels);
+
+    pctrl!(page5, "BUTTON", "Применить живые слайдеры в работающей игре (live.toml)", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 36, 518, 410, 30, ID_BTN_LIVE_APPLY, font_bold);
+    pctrl!(page5, "STATIC", "Записывает texture_detail, draw_scale, crowd/traffic_density, frame_rate и motion_blur в live.toml.", 0, SS_LEFT, 36, 558, 748, 18, 0, font_normal);
+    pctrl!(page5, "STATIC", "Игра применяет изменения каждые 0.5 с без перезапуска (для билда 1.0.2.1; 0% пересборки кэша).", 0, SS_LEFT, 36, 578, 748, 18, 0, font_normal);
+
+    // ==================== TAB 6: Controls, Native Actions & Save Import ====================
+    pctrl!(page6, "BUTTON", "Камера, сырая мышь, транспорт и Native RAGE Actions", 0, BS_GROUPBOX as u32, 24, 194, 772, 218, 0, font_bold);
+    pctrl!(page6, "STATIC", "Камера мыши:", 0, SS_LEFT, 36, 219, 114, 20, 0, font_normal);
+    let combo_mouse_camera = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 154, 216, 224, 160, ID_MOUSE_CAMERA_COMBO, font_normal);
     combo_add(combo_mouse_camera, &MouseCameraMode::ALL.map(MouseCameraMode::label));
-    pctrl!(page6, "STATIC", "Авто-центр камеры:", 0, SS_LEFT, 386, 225, 122, 20, 0, font_normal);
-    let combo_auto_center = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 512, 222, 232, 160, ID_AUTO_CENTER_COMBO, font_normal);
+    pctrl!(page6, "STATIC", "Авто-центр камеры:", 0, SS_LEFT, 396, 219, 116, 20, 0, font_normal);
+    let combo_auto_center = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 516, 216, 268, 160, ID_AUTO_CENTER_COMBO, font_normal);
     combo_add(combo_auto_center, &VehicleAutoCenter::ALL.map(VehicleAutoCenter::label));
 
-    pctrl!(page6, "STATIC", "Мышь на карте:", 0, SS_LEFT, 36, 257, 116, 20, 0, font_normal);
-    let combo_map_mouse = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 156, 254, 218, 160, ID_MAP_MOUSE_COMBO, font_normal);
+    pctrl!(page6, "STATIC", "Мышь на карте:", 0, SS_LEFT, 36, 249, 114, 20, 0, font_normal);
+    let combo_map_mouse = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 154, 246, 224, 160, ID_MAP_MOUSE_COMBO, font_normal);
     combo_add(combo_map_mouse, &MapMouseMode::ALL.map(MapMouseMode::label));
-    pctrl!(page6, "STATIC", "Чувств. в прицеле:", 0, SS_LEFT, 386, 257, 122, 20, 0, font_normal);
-    let combo_ads_sens = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 512, 254, 232, 160, ID_ADS_SENS_COMBO, font_normal);
+    pctrl!(page6, "STATIC", "Чувств. в прицеле:", 0, SS_LEFT, 396, 249, 116, 20, 0, font_normal);
+    let combo_ads_sens = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 516, 246, 268, 160, ID_ADS_SENS_COMBO, font_normal);
     let ads_labels: Vec<&str> = ADS_SENS_PRESETS.iter().map(|(_, l)| *l).collect();
     combo_add(combo_ads_sens, &ads_labels);
 
-    let check_first_person = pctrl!(page6, "BUTTON", "Вид от первого лица (F7)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 286, 228, 22, ID_FIRST_PERSON_CHECK, font_normal);
-    let check_keyboard_driving = pctrl!(page6, "BUTTON", "Вождение с клавиатуры (W/S)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 270, 286, 254, 22, ID_KEYBOARD_DRIVING_CHECK, font_normal);
-    let check_lmb_melee = pctrl!(page6, "BUTTON", "ЛКМ = удар (без оружия)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 530, 286, 214, 22, ID_LMB_MELEE_CHECK, font_normal);
+    let check_first_person = pctrl!(page6, "BUTTON", "От первого лица (F7)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 277, 178, 22, ID_FIRST_PERSON_CHECK, font_normal);
+    let check_keyboard_driving = pctrl!(page6, "BUTTON", "Вождение W/S + Space/Ctrl", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 222, 277, 204, 22, ID_KEYBOARD_DRIVING_CHECK, font_normal);
+    let check_lmb_melee = pctrl!(page6, "BUTTON", "ЛКМ = удар (без оружия)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 434, 277, 184, 22, ID_LMB_MELEE_CHECK, font_normal);
+    let check_flight_mouse = pctrl!(page6, "BUTTON", "Полёт мышью", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 624, 277, 160, 22, ID_FLIGHT_MOUSE_CHECK, font_normal);
 
-    let check_map_wheel_invert = pctrl!(page6, "BUTTON", "Инверсия колеса на карте", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 314, 256, 22, ID_MAP_WHEEL_INVERT_CHECK, font_normal);
-    let check_flight_mouse = pctrl!(page6, "BUTTON", "Управление полётом мышью (VICTORY_FLIGHT_MOUSE)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 298, 314, 446, 22, ID_FLIGHT_MOUSE_CHECK, font_normal);
-    pctrl!(page6, "STATIC", "Хуки геймплея ставятся только для билда 1.0.2.1 (хеш сверяется); на другом билде они сами отключаются.", 0, SS_LEFT, 36, 342, 708, 16, 0, font_normal);
+    let check_map_wheel_invert = pctrl!(page6, "BUTTON", "Инверсия колеса карты", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 305, 178, 22, ID_MAP_WHEEL_INVERT_CHECK, font_normal);
+    let check_mouse_raw_thread = pctrl!(page6, "BUTTON", "Выдел. Raw Mouse поток", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 222, 305, 204, 22, ID_MOUSE_RAW_THREAD_CHECK, font_normal);
+    let check_keep_turn_limit = pctrl!(page6, "BUTTON", "Оставить лимит 330°/с", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 434, 305, 184, 22, ID_KEEP_TURN_LIMIT_CHECK, font_normal);
+    let check_hide_pad_cursor = pctrl!(page6, "BUTTON", "Скрывать курсор (пад)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 624, 305, 160, 22, ID_HIDE_PAD_CURSOR_CHECK, font_normal);
 
-    pctrl!(page6, "BUTTON", "Картинка, окно, ролики и иконки кнопок", 0, BS_GROUPBOX as u32, 24, 374, 732, 122, 0, font_bold);
-    pctrl!(page6, "STATIC", "Яркость:", 0, SS_LEFT, 36, 401, 116, 20, 0, font_normal);
-    let combo_exposure = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 156, 398, 218, 180, ID_EXPOSURE_COMBO, font_normal);
+    let check_native_actions = pctrl!(page6, "BUTTON", "Native RAGE Actions (Колесо/H/G/X/Ctrl/ПКМ авто, opt-in)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 36, 333, 412, 22, ID_NATIVE_ACTIONS_CHECK, font_normal);
+    let check_menu_mouse = pctrl!(page6, "BUTTON", "Мышь в меню (hover-to-select, opt-in)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 456, 333, 328, 22, ID_MENU_MOUSE_CHECK, font_normal);
+
+    pctrl!(page6, "STATIC", "Клавиши в игре: F5 пешком · F6 курсор · F7 1-е лицо · F8 авто-центр · F9 оверлей · [ / ] чувств. прицела.", 0, SS_LEFT, 36, 364, 748, 18, 0, font_normal);
+    pctrl!(page6, "STATIC", "Хуки геймплея ставятся только для билда 1.0.2.1 (хеш сверяется); снятие 330°/с улучшает DLSS/FG при поворотах.", 0, SS_LEFT, 36, 386, 748, 18, 0, font_normal);
+
+    pctrl!(page6, "BUTTON", "Картинка, окно, ролики и живые иконки кнопок", 0, BS_GROUPBOX as u32, 24, 418, 772, 116, 0, font_bold);
+    pctrl!(page6, "STATIC", "Яркость:", 0, SS_LEFT, 36, 443, 114, 20, 0, font_normal);
+    let combo_exposure = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 154, 440, 224, 180, ID_EXPOSURE_COMBO, font_normal);
     let exposure_labels: Vec<&str> = EXPOSURE_PRESETS.iter().map(|(_, l)| *l).collect();
     combo_add(combo_exposure, &exposure_labels);
-    let check_no_tearing = pctrl!(page6, "BUTTON", "Без разрывов (vsync, без tearing)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 386, 400, 358, 22, ID_NO_TEARING_CHECK, font_normal);
+    let check_no_tearing = pctrl!(page6, "BUTTON", "Без разрывов (no tearing)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 396, 442, 388, 22, ID_NO_TEARING_CHECK, font_normal);
 
-    pctrl!(page6, "STATIC", "Заголовок окна:", 0, SS_LEFT, 36, 433, 116, 20, 0, font_normal);
-    let combo_dark_title = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 156, 430, 218, 160, ID_DARK_TITLE_COMBO, font_normal);
+    pctrl!(page6, "STATIC", "Заголовок окна:", 0, SS_LEFT, 36, 473, 114, 20, 0, font_normal);
+    let combo_dark_title = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 154, 470, 224, 160, ID_DARK_TITLE_COMBO, font_normal);
     combo_add(combo_dark_title, &DarkTitle::ALL.map(DarkTitle::label));
-    let check_skip_intro = pctrl!(page6, "BUTTON", "Пропустить интро (сразу в меню)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 386, 432, 358, 22, ID_SKIP_INTRO_CHECK, font_normal);
+    let check_skip_intro = pctrl!(page6, "BUTTON", "Пропустить интро (сразу в меню)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 396, 472, 388, 22, ID_SKIP_INTRO_CHECK, font_normal);
 
-    pctrl!(page6, "STATIC", "Ролики Bink:", 0, SS_LEFT, 36, 465, 116, 20, 0, font_normal);
-    let combo_skip_bink = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 156, 462, 218, 160, ID_SKIP_BINK_COMBO, font_normal);
+    pctrl!(page6, "STATIC", "Ролики Bink:", 0, SS_LEFT, 36, 503, 114, 20, 0, font_normal);
+    let combo_skip_bink = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 154, 500, 224, 160, ID_SKIP_BINK_COMBO, font_normal);
     combo_add(combo_skip_bink, &SkipBink::ALL.map(SkipBink::label));
-    pctrl!(page6, "STATIC", "Иконки кнопок:", 0, SS_LEFT, 386, 465, 122, 20, 0, font_normal);
-    let combo_prompts = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 512, 462, 232, 180, ID_PROMPTS_COMBO, font_normal);
+    pctrl!(page6, "STATIC", "Иконки кнопок:", 0, SS_LEFT, 396, 503, 116, 20, 0, font_normal);
+    let combo_prompts = pctrl!(page6, "COMBOBOX", "", 0, combo_style, 516, 500, 268, 180, ID_PROMPTS_COMBO, font_normal);
     combo_add(combo_prompts, &PromptsMode::ALL.map(PromptsMode::label));
 
-    pctrl!(page6, "BUTTON", "Запуск и диагностика", 0, BS_GROUPBOX as u32, 24, 504, 732, 116, 0, font_bold);
-    let check_no_advisor = pctrl!(page6, "BUTTON", "Без советника при старте (XMP/EXPO, heap)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 528, 340, 22, ID_NO_ADVISOR_CHECK, font_normal);
-    let check_no_mods = pctrl!(page6, "BUTTON", "Не загружать сторонние DLL (моды)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 386, 528, 358, 22, ID_NO_MODS_CHECK, font_normal);
-    pctrl!(page6, "BUTTON", "Применить детализацию текстур в игре (live)", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 36, 558, 330, 28, ID_BTN_LIVE_DETAIL, font_normal);
-    pctrl!(page6, "BUTTON", "Собрать логи (zip)", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 386, 558, 200, 28, ID_BTN_ZIP_LOGS, font_normal);
-    pctrl!(page6, "STATIC", "Live: игра читает live.toml рядом с victory.exe раз в 0.5 с; уровень берётся с вкладки «VRAM и кэш».", 0, SS_LEFT, 36, 594, 708, 18, 0, font_normal);
+    pctrl!(page6, "BUTTON", "Запуск, импорт сохранений и диагностика", 0, BS_GROUPBOX as u32, 24, 540, 772, 114, 0, font_bold);
+    let check_no_advisor = pctrl!(page6, "BUTTON", "Без советника при старте (XMP/EXPO, heap)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 563, 366, 22, ID_NO_ADVISOR_CHECK, font_normal);
+    let check_no_mods = pctrl!(page6, "BUTTON", "Не загружать сторонние DLL (моды)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP, 414, 563, 370, 22, ID_NO_MODS_CHECK, font_normal);
+    pctrl!(page6, "BUTTON", "Применить live.toml", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 36, 593, 218, 28, ID_BTN_LIVE_DETAIL, font_normal);
+    pctrl!(page6, "BUTTON", "Собрать логи (zip)", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 264, 593, 218, 28, ID_BTN_ZIP_LOGS, font_normal);
+    pctrl!(page6, "BUTTON", "Импорт сохранений...", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 492, 593, 292, 28, ID_BTN_IMPORT_SAVES, font_bold);
+    pctrl!(page6, "STATIC", "Импорт сохранений атомарно переносит SARC* из larp/VODKA с автоматическим бэкапом и откатом при ошибке.", 0, SS_LEFT, 36, 628, 748, 18, 0, font_normal);
 
-    // ==================== TAB 7: DualSense / HDR / HUD ====================
-    pctrl!(page7, "BUTTON", "HDR10 вывод (T-HDR)", 0, BS_GROUPBOX as u32, 24, 202, 732, 114, 0, font_bold);
-    let check_hdr = pctrl!(page7, "BUTTON", "Включить HDR10 вывод (VICTORY_HDR=1, требуется включённый HDR в Windows)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 226, 708, 22, ID_HDR_CHECK, font_normal);
-    pctrl!(page7, "STATIC", "Пик HDR (нит):", 0, SS_LEFT, 36, 261, 116, 20, 0, font_normal);
-    let combo_hdr_max_nits = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 156, 258, 218, 220, ID_HDR_MAX_NITS_COMBO, font_normal);
+    // ==================== TAB 7: DualSense / HDR / HUD / F9 Overlay ====================
+    pctrl!(page7, "BUTTON", "HDR10 вывод (T-HDR)", 0, BS_GROUPBOX as u32, 24, 194, 772, 102, 0, font_bold);
+    let check_hdr = pctrl!(page7, "BUTTON", "Включить HDR10 вывод (VICTORY_HDR=1; multi-monitor + HDR10 метаданные + FSR FG PQ)", 0, BS_AUTOCHECKBOX as u32 | WS_TABSTOP | WS_GROUP, 36, 217, 748, 22, ID_HDR_CHECK, font_normal);
+    pctrl!(page7, "STATIC", "Пик HDR (нит):", 0, SS_LEFT, 36, 249, 114, 20, 0, font_normal);
+    let combo_hdr_max_nits = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 154, 246, 224, 220, ID_HDR_MAX_NITS_COMBO, font_normal);
     let hdr_nits_labels: Vec<&str> = HDR_MAX_NITS_PRESETS.iter().map(|(_, l)| *l).collect();
     combo_add(combo_hdr_max_nits, &hdr_nits_labels);
-    pctrl!(page7, "STATIC", "Яркость UI (нит):", 0, SS_LEFT, 386, 261, 122, 20, 0, font_normal);
-    let combo_hdr_paper_white = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 512, 258, 232, 220, ID_HDR_PAPER_WHITE_COMBO, font_normal);
+    pctrl!(page7, "STATIC", "Яркость UI (нит):", 0, SS_LEFT, 396, 249, 116, 20, 0, font_normal);
+    let combo_hdr_paper_white = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 516, 246, 268, 220, ID_HDR_PAPER_WHITE_COMBO, font_normal);
     let hdr_pw_labels: Vec<&str> = HDR_PAPER_WHITE_PRESETS.iter().map(|(_, l)| *l).collect();
     combo_add(combo_hdr_paper_white, &hdr_pw_labels);
-    pctrl!(page7, "STATIC", "По умолчанию выкл. «Авто» берёт пик из EDID монитора и 150 нит для UI; без HDR в Windows откатится в SDR.", 0, SS_LEFT, 36, 290, 708, 18, 0, font_normal);
+    pctrl!(page7, "STATIC", "«Авто» берёт пик из EDID и 150 нит для UI; без HDR в Windows откатится в SDR.", 0, SS_LEFT, 36, 274, 748, 16, 0, font_normal);
 
-    pctrl!(page7, "BUTTON", "Радар и HUD для Ultrawide (T-HUD)", 0, BS_GROUPBOX as u32, 24, 324, 732, 84, 0, font_bold);
-    pctrl!(page7, "STATIC", "Позиция радара:", 0, SS_LEFT, 36, 353, 116, 20, 0, font_normal);
-    let combo_hud_placement = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 156, 350, 218, 140, ID_HUD_PLACEMENT_COMBO, font_normal);
+    pctrl!(page7, "BUTTON", "Оверлей производительности F9 и баннер компиляции (VODKA)", 0, BS_GROUPBOX as u32, 24, 302, 772, 94, 0, font_bold);
+    pctrl!(page7, "STATIC", "Оверлей F9:", 0, SS_LEFT, 36, 329, 114, 20, 0, font_normal);
+    let combo_perf_overlay = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 154, 326, 224, 150, ID_PERF_OVERLAY_COMBO, font_normal);
+    combo_add(combo_perf_overlay, &PerfOverlayMode::ALL.map(PerfOverlayMode::label));
+    pctrl!(page7, "STATIC", "Тема оверлея:", 0, SS_LEFT, 396, 329, 116, 20, 0, font_normal);
+    let combo_overlay_theme = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 516, 326, 268, 180, ID_OVERLAY_THEME_COMBO, font_normal);
+    combo_add(combo_overlay_theme, &OverlayTheme::ALL.map(OverlayTheme::label));
+    pctrl!(page7, "STATIC", "Баннер PSO:", 0, SS_LEFT, 36, 361, 114, 20, 0, font_normal);
+    let combo_pipeline_banner = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 154, 358, 224, 150, ID_PIPELINE_BANNER_COMBO, font_normal);
+    combo_add(combo_pipeline_banner, &PipelineBannerMode::ALL.map(PipelineBannerMode::label));
+    pctrl!(page7, "STATIC", "F9 в игре: Выкл -> Компакт (FPS/FG/1% low) -> Полный (график/VRAM/CPU)", 0, SS_LEFT, 396, 362, 388, 18, 0, font_normal);
+
+    pctrl!(page7, "BUTTON", "Радар и HUD для Ultrawide (T-HUD, при выкл. VI-Ultrawide)", 0, BS_GROUPBOX as u32, 24, 402, 772, 76, 0, font_bold);
+    pctrl!(page7, "STATIC", "Позиция радара:", 0, SS_LEFT, 36, 429, 114, 20, 0, font_normal);
+    let combo_hud_placement = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 154, 426, 224, 140, ID_HUD_PLACEMENT_COMBO, font_normal);
     combo_add(combo_hud_placement, &HudPlacement::ALL.map(HudPlacement::label));
-    pctrl!(page7, "STATIC", "Масштаб радара:", 0, SS_LEFT, 386, 353, 122, 20, 0, font_normal);
-    let combo_hud_scale = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 512, 350, 232, 200, ID_HUD_SCALE_COMBO, font_normal);
+    pctrl!(page7, "STATIC", "Масштаб радара:", 0, SS_LEFT, 396, 429, 116, 20, 0, font_normal);
+    let combo_hud_scale = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 516, 426, 268, 200, ID_HUD_SCALE_COMBO, font_normal);
     let hud_scale_labels: Vec<&str> = HUD_SCALE_PRESETS.iter().map(|(_, l)| *l).collect();
     combo_add(combo_hud_scale, &hud_scale_labels);
-    pctrl!(page7, "STATIC", "Опционально для 21:9 / 32:9 (VICTORY_HUD_PLACEMENT, VICTORY_HUD_SCALE). По умолчанию не задаётся.", 0, SS_LEFT, 36, 382, 708, 18, 0, font_normal);
+    pctrl!(page7, "STATIC", "Опционально для 21:9 / 32:9 (автоматически уступает встроенному VI-Ultrawide, если тот включён).", 0, SS_LEFT, 36, 456, 748, 16, 0, font_normal);
 
-    pctrl!(page7, "BUTTON", "PlayStation DualSense — триггеры, Haptics, тачпад и подсветка (T-DUALSENSE)", 0, BS_GROUPBOX as u32, 24, 416, 732, 202, 0, font_bold);
-    pctrl!(page7, "STATIC", "Адапт. триггеры:", 0, SS_LEFT, 36, 447, 116, 20, 0, font_normal);
-    let combo_ds_triggers = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 156, 444, 218, 150, ID_DS_TRIGGERS_COMBO, font_normal);
+    pctrl!(page7, "BUTTON", "PlayStation DualSense — триггеры, Haptics, тачпад и подсветка (T-DUALSENSE)", 0, BS_GROUPBOX as u32, 24, 484, 772, 174, 0, font_bold);
+    pctrl!(page7, "STATIC", "Адапт. триггеры:", 0, SS_LEFT, 36, 511, 114, 20, 0, font_normal);
+    let combo_ds_triggers = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 154, 508, 224, 150, ID_DS_TRIGGERS_COMBO, font_normal);
     combo_add(combo_ds_triggers, &DsTriggersMode::ALL.map(DsTriggersMode::label));
-    pctrl!(page7, "STATIC", "Сила триггеров:", 0, SS_LEFT, 386, 447, 122, 20, 0, font_normal);
-    let combo_ds_trigger_strength = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 512, 444, 232, 160, ID_DS_TRIGGER_STRENGTH_COMBO, font_normal);
+    pctrl!(page7, "STATIC", "Сила триггеров:", 0, SS_LEFT, 396, 511, 116, 20, 0, font_normal);
+    let combo_ds_trigger_strength = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 516, 508, 268, 160, ID_DS_TRIGGER_STRENGTH_COMBO, font_normal);
     combo_add(combo_ds_trigger_strength, &DsTriggerStrength::ALL.map(DsTriggerStrength::label));
 
-    pctrl!(page7, "STATIC", "Светодиод:", 0, SS_LEFT, 36, 481, 116, 20, 0, font_normal);
-    let combo_ds_lightbar = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 156, 478, 218, 220, ID_DS_LIGHTBAR_COMBO, font_normal);
+    pctrl!(page7, "STATIC", "Светодиод:", 0, SS_LEFT, 36, 543, 114, 20, 0, font_normal);
+    let combo_ds_lightbar = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 154, 540, 224, 220, ID_DS_LIGHTBAR_COMBO, font_normal);
     combo_add(combo_ds_lightbar, &DsLightbarMode::ALL.map(DsLightbarMode::label));
-    pctrl!(page7, "STATIC", "Индикатор LED:", 0, SS_LEFT, 386, 481, 122, 20, 0, font_normal);
-    let combo_ds_player_leds = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 512, 478, 232, 200, ID_DS_PLAYER_LEDS_COMBO, font_normal);
+    pctrl!(page7, "STATIC", "Индикатор LED:", 0, SS_LEFT, 396, 543, 116, 20, 0, font_normal);
+    let combo_ds_player_leds = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 516, 540, 268, 200, ID_DS_PLAYER_LEDS_COMBO, font_normal);
     combo_add(combo_ds_player_leds, &DsPlayerLedsMode::ALL.map(DsPlayerLedsMode::label));
 
-    pctrl!(page7, "STATIC", "Haptics (USB):", 0, SS_LEFT, 36, 515, 116, 20, 0, font_normal);
-    let combo_ds_haptics = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 156, 512, 218, 150, ID_DS_HAPTICS_COMBO, font_normal);
+    pctrl!(page7, "STATIC", "Haptics (USB):", 0, SS_LEFT, 36, 575, 114, 20, 0, font_normal);
+    let combo_ds_haptics = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 154, 572, 224, 150, ID_DS_HAPTICS_COMBO, font_normal);
     combo_add(combo_ds_haptics, &DsHapticsMode::ALL.map(DsHapticsMode::label));
-    pctrl!(page7, "STATIC", "Тачпад:", 0, SS_LEFT, 386, 515, 122, 20, 0, font_normal);
-    let combo_ds_touchpad = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 512, 512, 232, 160, ID_DS_TOUCHPAD_COMBO, font_normal);
+    pctrl!(page7, "STATIC", "Тачпад:", 0, SS_LEFT, 396, 575, 116, 20, 0, font_normal);
+    let combo_ds_touchpad = pctrl!(page7, "COMBOBOX", "", 0, combo_style, 516, 572, 268, 160, ID_DS_TOUCHPAD_COMBO, font_normal);
     combo_add(combo_ds_touchpad, &DsTouchpadMode::ALL.map(DsTouchpadMode::label));
 
-    pctrl!(page7, "STATIC", "Все функции DualSense строго opt-in (по умолчанию выкл). Триггеры/динамическая подсветка — для билда 1.0.2.1.", 0, SS_LEFT, 36, 548, 708, 18, 0, font_normal);
-    pctrl!(page7, "STATIC", "Haptics (WASAPI) требует USB-подключение DualSense; тачпад (map/on/split) работает по USB и Bluetooth.", 0, SS_LEFT, 36, 570, 708, 18, 0, font_normal);
-    pctrl!(page7, "STATIC", "Для кнопок PlayStation выберите «PlayStation» или «Авто» в «Иконки кнопок» на вкладке «Удобства (раунд 3)».", 0, SS_LEFT, 36, 592, 708, 18, 0, font_normal);
+    pctrl!(page7, "STATIC", "DualSense (USB+BT без SDL3, с MAC-дедупликацией и rumble_motors=0xF). Haptics требует USB.", 0, SS_LEFT, 36, 606, 748, 18, 0, font_normal);
+    pctrl!(page7, "STATIC", "Живое переключение кнопок KBM <-> PS5 <-> Xbox: выберите «Авто» в «Иконки кнопок» на вкладке «Управление».", 0, SS_LEFT, 36, 628, 748, 18, 0, font_normal);
 
     // Push `tab_ctrl` to bottom of Z-order so page controls always paint cleanly on top.
     unsafe {
@@ -1913,17 +2456,17 @@ pub fn run() {
     }
 
     // Always-visible Action bar
-    create_ctrl(hwnd, inst, "BUTTON", "ЗАПУСТИТЬ ИГРУ", 0, BS_DEFPUSHBUTTON as u32 | WS_TABSTOP, 12, 638, 206, 40, ID_BTN_LAUNCH, font_launch, dpi);
-    create_ctrl(hwnd, inst, "BUTTON", "Сохранить", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 226, 642, 104, 32, ID_BTN_SAVE, font_normal, dpi);
-    create_ctrl(hwnd, inst, "BUTTON", "Проверить DLSS", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 338, 642, 134, 32, ID_BTN_CHECK_DLSS, font_normal, dpi);
-    create_ctrl(hwnd, inst, "BUTTON", "Очистить старый кэш", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 480, 642, 166, 32, ID_BTN_CLEAN_CACHE, font_normal, dpi);
-    create_ctrl(hwnd, inst, "BUTTON", "Сброс", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 654, 642, 114, 32, ID_BTN_RESET, font_normal, dpi);
+    create_ctrl(hwnd, inst, "BUTTON", "ЗАПУСТИТЬ ИГРУ", 0, BS_DEFPUSHBUTTON as u32 | WS_TABSTOP, 12, 676, 218, 38, ID_BTN_LAUNCH, font_launch, dpi);
+    create_ctrl(hwnd, inst, "BUTTON", "Сохранить", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 238, 679, 108, 32, ID_BTN_SAVE, font_normal, dpi);
+    create_ctrl(hwnd, inst, "BUTTON", "Проверить DLSS", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 354, 679, 140, 32, ID_BTN_CHECK_DLSS, font_normal, dpi);
+    create_ctrl(hwnd, inst, "BUTTON", "Очистить старый кэш", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 502, 679, 174, 32, ID_BTN_CLEAN_CACHE, font_normal, dpi);
+    create_ctrl(hwnd, inst, "BUTTON", "Сброс", 0, BS_PUSHBUTTON as u32 | WS_TABSTOP, 684, 679, 124, 32, ID_BTN_RESET, font_normal, dpi);
 
     // Always-visible Status panel
-    create_ctrl(hwnd, inst, "BUTTON", "Состояние", 0, BS_GROUPBOX as u32, 12, 688, 756, 84, 0, font_bold, dpi);
-    let label_status_main = create_ctrl(hwnd, inst, "STATIC", "", 0, SS_LEFT, 24, 708, 732, 20, ID_STATUS_MAIN, font_bold, dpi);
-    let label_status_hint = create_ctrl(hwnd, inst, "STATIC", "", 0, SS_LEFT, 24, 732, 732, 20, ID_STATUS_HINT, font_normal, dpi);
-    let label_status_version = create_ctrl(hwnd, inst, "STATIC", "", 0, SS_LEFT, 24, 752, 732, 16, ID_STATUS_VERSION, font_normal, dpi);
+    create_ctrl(hwnd, inst, "BUTTON", "Состояние", 0, BS_GROUPBOX as u32, 12, 722, 796, 82, 0, font_bold, dpi);
+    let label_status_main = create_ctrl(hwnd, inst, "STATIC", "", 0, SS_LEFT, 24, 742, 772, 20, ID_STATUS_MAIN, font_bold, dpi);
+    let label_status_hint = create_ctrl(hwnd, inst, "STATIC", "", 0, SS_LEFT, 24, 764, 772, 18, ID_STATUS_HINT, font_normal, dpi);
+    let label_status_version = create_ctrl(hwnd, inst, "STATIC", "", 0, SS_LEFT, 24, 783, 772, 16, ID_STATUS_VERSION, font_normal, dpi);
     set_text(label_status_version, &format!("Версия: {}", version_string()));
 
     let mut state = Box::new(AppState {
@@ -1947,13 +2490,30 @@ pub fn run() {
         combo_dlss_preset,
         combo_fsr_upscale,
         combo_framegen,
+        check_dlss_rr,
+        combo_dlss_rr_preset,
+        check_dlss_keep_sr,
+        combo_sharpen,
+        combo_sharpen_mode,
+        combo_mip_bias,
+        combo_reflex,
+        check_vsync,
+        check_ultrawide,
         check_fit_bars,
         check_raw_keys,
         check_rt,
         check_hair,
         check_texguard,
+        check_weather_fix,
         combo_ambient,
         combo_ambient_air,
+        check_dof,
+        check_vignette,
+        check_aim_vignette,
+        check_dark_edges,
+        check_heat_haze,
+        check_motion_blur,
+        combo_motion_blur_scale,
         check_wcnoback,
         check_earlydepth,
         check_thin,
@@ -1972,6 +2532,9 @@ pub fn run() {
         check_host_float,
         check_lds_lockstep,
         check_mesh_one_dim,
+        check_mesh_exact,
+        check_cull_first,
+        check_driver_cache_trim,
         check_hw_rt,
         check_land_capture,
         check_present_aside,
@@ -1983,15 +2546,22 @@ pub fn run() {
         check_view_repoint,
         check_windows_tiled,
         check_lazy_twins,
+        combo_game_language,
+        check_audio_async,
+        combo_audio_buffer_ms,
+        check_denormals,
         check_proflog,
         edit_extra,
         check_stacks_at_kill,
         check_title_watchdog_off,
         check_agility_system,
         check_byte_views,
+        edit_hitch_ms,
+        edit_stall_s,
         edit_aftermath,
         edit_aftermath_path,
         edit_leave_out,
+        check_skip_nvprofile_prompt,
         check_loop_report,
         combo_shadow_replace,
         check_cvv,
@@ -2001,6 +2571,8 @@ pub fn run() {
         edit_host_ram_floor,
         combo_kept_mips,
         combo_texture_detail,
+        combo_inflate_cache,
+        combo_dstorage_cache,
         check_keep_drawn,
         check_quad_wait,
         check_quad_prewarm,
@@ -2013,6 +2585,10 @@ pub fn run() {
         check_release_held,
         combo_descriptor_stripes,
         edit_wait_spin,
+        combo_draw_scale,
+        combo_crowd_density,
+        combo_traffic_density,
+        combo_live_fps,
         combo_mouse_camera,
         check_first_person,
         check_keyboard_driving,
@@ -2022,6 +2598,11 @@ pub fn run() {
         combo_map_mouse,
         check_map_wheel_invert,
         check_flight_mouse,
+        check_mouse_raw_thread,
+        check_keep_turn_limit,
+        check_native_actions,
+        check_menu_mouse,
+        check_hide_pad_cursor,
         combo_prompts,
         combo_exposure,
         check_no_tearing,
@@ -2033,6 +2614,9 @@ pub fn run() {
         check_hdr,
         combo_hdr_max_nits,
         combo_hdr_paper_white,
+        combo_perf_overlay,
+        combo_overlay_theme,
+        combo_pipeline_banner,
         combo_hud_placement,
         combo_hud_scale,
         combo_ds_triggers,

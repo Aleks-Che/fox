@@ -652,6 +652,42 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
+    // A breakpoint (`0x80000003`) is a title assertion. One of them fires on a
+    // pointer read from the thread's static TLS block (the texture-request
+    // job's lists at +0x188 to +0x1C8): dumping +0x180..+0x1D0 shows how wide
+    // any corrupting write was (ported from VODKA `crash.rs`, GPL-3.0-or-later).
+    #[cfg(target_arch = "x86_64")]
+    if code == EXCEPTION_BREAKPOINT
+        && let Some(index) = crate::tls::title_tls_index()
+    {
+        let array: usize;
+        // SAFETY: reads `TEB.ThreadLocalStoragePointer` (`gs:[0x58]`), a plain load.
+        unsafe {
+            std::arch::asm!(
+                "mov {}, gs:[0x58]",
+                out(reg) array,
+                options(nostack, readonly, preserves_flags)
+            );
+        }
+        let slot = array.saturating_add(index as usize * 8);
+        // SAFETY: `slot` is verified committed and readable before dereferencing.
+        let block = if array != 0 && is_readable(slot, 8) {
+            unsafe { (slot as *const usize).read() }
+        } else {
+            0
+        };
+        if block != 0 && is_readable(block.saturating_add(0x180), 0x50) {
+            // SAFETY: `[block+0x180, block+0x1D0)` verified committed and readable above.
+            let words: Vec<String> = (0x180..0x1D0)
+                .step_by(8)
+                .map(|off| format!("{:#x}", unsafe { ((block + off) as *const u64).read() }))
+                .collect();
+            line(format!(
+                "  the title's thread-local block at {block:#x}, +0x180 to +0x1c8: {}",
+                words.join(" ")
+            ));
+        }
+    }
     if to_file {
         let said = title_output();
         eprint!("{said}");
@@ -669,10 +705,8 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         );
     }
     // The title's watchdog kill (a write to address 0): name what every
-    // other thread was stuck in, once (`VICTORY_STACKS_AT_KILL=1`). The
-    // stacks themselves are a diagnostics build's; without it, nothing.
+    // other thread was stuck in, once (`VICTORY_STACKS_AT_KILL=1`).
     if writes_zero(record) && stacks_at_kill() {
-        #[cfg(feature = "diagnostics")]
         crate::stacks::dump_stacks();
     }
 }
@@ -806,6 +840,36 @@ fn memory_at(address: usize) -> String {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
         _ => protect,
     }
+}
+
+/// True if every byte in `[addr, addr + len)` lies in committed, readable,
+/// non-guard memory (checked before reading TLS words inside the crash handler).
+#[cfg(target_arch = "x86_64")]
+fn is_readable(addr: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let mut cur = addr;
+    while cur < end {
+        // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: queries VM metadata without dereferencing `cur`.
+        if unsafe { VirtualQuery(cur as *const _, &mut info, size_of_val(&info)) } == 0 {
+            return false;
+        }
+        if info.State != MEM_COMMIT || info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 {
+            return false;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= cur {
+            return false;
+        }
+        cur = next;
+    }
+    true
 }
 
 #[cfg(test)]

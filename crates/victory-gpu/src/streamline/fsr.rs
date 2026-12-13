@@ -747,6 +747,7 @@ pub(crate) fn before_present(
                         max_render = ?render,
                         format = format.0,
                         hudless_format = hudless_format.0,
+                        hdr = crate::hdr::hdr_active(),
                         flags = format_args!("{flags:#x}"),
                         "FSR 3 frame generation: its context was made"
                     );
@@ -919,6 +920,13 @@ fn create_context(
     Some(context)
 }
 
+/// Whether `format` carries high dynamic range content (scRGB half-float, or
+/// HDR10 PQ 10-bit while `hdr_active` is true).
+fn is_hdr_back_buffer(format: DXGI_FORMAT, hdr_active: bool) -> bool {
+    format == DXGI_FORMAT_R16G16B16A16_FLOAT
+        || (format == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active)
+}
+
 /// The frame generation context's flags from the title's upscaler's (the
 /// same meanings, other bits) and our back buffer.
 #[allow(dead_code)] // Phase 2 wires before_present
@@ -936,9 +944,9 @@ fn create_flags(camera: &plan::Camera, format: DXGI_FORMAT) -> u32 {
     if camera.flags & plan::FFX_DEPTH_INFINITE != 0 {
         flags |= FG_DEPTH_INFINITE;
     }
-    // (The title's upscaler takes the scene before its tone mapping; what we
-    // present is after it: high dynamic range only for a float back buffer.)
-    if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+    // High dynamic range applies to linear scRGB half-float buffers and to
+    // 10-bit PQ buffers when HDR10 is active on the swap chain.
+    if is_hdr_back_buffer(format, crate::hdr::hdr_active()) {
         flags |= FG_HIGH_DYNAMIC_RANGE;
     }
     flags
@@ -1085,5 +1093,9 @@ mod tests {
         assert_eq!(surface_format(DXGI_FORMAT_R8G8B8A8_UNORM), 10);
         assert_eq!(surface_format(DXGI_FORMAT_R10G10B10A2_UNORM), 17);
         assert_eq!(surface_format(DXGI_FORMAT_R32_TYPELESS), 37);
+        assert!(is_hdr_back_buffer(DXGI_FORMAT_R16G16B16A16_FLOAT, false));
+        assert!(is_hdr_back_buffer(DXGI_FORMAT_R10G10B10A2_UNORM, true));
+        assert!(!is_hdr_back_buffer(DXGI_FORMAT_R10G10B10A2_UNORM, false));
+        assert!(!is_hdr_back_buffer(DXGI_FORMAT_R8G8B8A8_UNORM, true));
     }
 }

@@ -243,6 +243,7 @@ fn packed_pixel_inputs_find_their_second_row() {
         inputs: vec![entry(0, 0, true), entry(3, 3, true), entry(5, 6, true)],
         input_addr: 0,
         db_shader_control: 0,
+        cb_shader_mask: 0,
         patches: vec![],
     };
     let sig: Vec<_> = [0, 1, 3, 4, 5, 6, 7].map(element).into();
@@ -1133,6 +1134,7 @@ fn divergent_broadcast_quad_read_is_guarded() {
             inputs: vec![],
             input_addr: 0,
             db_shader_control: 0,
+            cb_shader_mask: 0,
             patches: vec![],
         },
         code,
@@ -1212,6 +1214,7 @@ fn lower_sample_offsets(dim: u32, a16: bool, pixel: bool, offset: Option<u32>) {
                 inputs: vec![],
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0,
                 patches: vec![],
             },
             code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
@@ -1300,6 +1303,7 @@ fn scrub_nan_uses_bitwise_iuge_and_clamp_hdr_replaces_nan_with_zero() {
             inputs: vec![],
             input_addr: 0,
             db_shader_control: 0,
+            cb_shader_mask: 0,
             patches: vec![],
         },
         code,
@@ -1515,4 +1519,312 @@ fn host_float_excludes_fract_and_includes_nvidia_safe_bits() {
     if std::env::var_os("VICTORY_HOST_FLOAT").is_none() {
         assert_eq!(host_float(), HOST_FLOAT_ALL);
     }
+}
+
+/// V3.1a (#2811): `USER_ZERO = 0x110` is emitted on NVIDIA graphics stages
+/// (VS/PS/GS/MS) when loading user data, and NOT on CS or non-NVIDIA hosts.
+#[test]
+fn user_zero_added_on_nvidia_graphics_not_compute_or_amd() {
+    use super::super::container::SigElement;
+    use super::super::shader::USER_ZERO;
+    use super::{TEST_USER_ZERO, user_zero_for};
+    assert_eq!(USER_ZERO, 0x110);
+    assert!(user_zero_for(true, HwStage::Vs));
+    assert!(user_zero_for(true, HwStage::Ps));
+    assert!(user_zero_for(true, HwStage::Gs));
+    assert!(user_zero_for(true, HwStage::Ms));
+    assert!(!user_zero_for(true, HwStage::Cs));
+    assert!(!user_zero_for(false, HwStage::Ps));
+
+    // Pixel shader reading a constant user-data SGPR (`s0`) and exporting it to mrt0.
+    // `exp mrt0, v0, v0, v0, v0 done` + `s_endpgm`.
+    let ps_words = [
+        0x7E00_0200u32, // v_mov_b32 v0, s0
+        0xF800_080F,
+        0x0000_0000,    // exp mrt0, v0, v0, v0, v0 done
+        S_ENDPGM,
+    ];
+    let ps_code: Vec<u8> = ps_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let ps_native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![root(RootType::Constants, 0, 0)],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            cb_shader_mask: 0x0000_000F,
+            patches: vec![],
+        },
+        code: ps_code,
+    };
+    let ps_ir = ir::build(&ps_native.code, false, 8).unwrap();
+    let ps_st = structure::structure(&ps_ir).unwrap();
+    let ps_res = resource::track(&ps_ir, &ps_native.layout, ps_native.stage, Some(&ps_st)).unwrap();
+    let ps_io = io::raise(&ps_ir, &ps_native).unwrap();
+    let mrt0 = || SigElement {
+        name: "SV_Target".into(),
+        index: 0,
+        kind: 16,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 0xF,
+        half: false,
+    };
+
+    struct ResetUserZero(Option<bool>);
+    impl Drop for ResetUserZero {
+        fn drop(&mut self) {
+            TEST_USER_ZERO.set(self.0);
+        }
+    }
+
+    // With NVIDIA user_zero active on PS: `USER_ZERO` appears in emitted user_data.
+    let ps_nv = {
+        let _guard = ResetUserZero(TEST_USER_ZERO.replace(Some(true)));
+        lower(&Parts {
+            native: &ps_native,
+            p: &ps_ir,
+            st: &ps_st,
+            io: &ps_io,
+            res: &ps_res,
+            inputs: vec![],
+            outputs: vec![mrt0()],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .expect("PS lowers with USER_ZERO")
+    };
+    assert!(
+        ps_nv
+            .user_data
+            .iter()
+            .any(|p| p.root == RootType::Other(USER_ZERO)),
+        "NVIDIA PS must request USER_ZERO slot (0x110): {:?}",
+        ps_nv.user_data
+    );
+
+    // With non-NVIDIA on PS: no `USER_ZERO` slot requested.
+    let ps_amd = {
+        let _guard = ResetUserZero(TEST_USER_ZERO.replace(Some(false)));
+        lower(&Parts {
+            native: &ps_native,
+            p: &ps_ir,
+            st: &ps_st,
+            io: &ps_io,
+            res: &ps_res,
+            inputs: vec![],
+            outputs: vec![mrt0()],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .expect("PS lowers without USER_ZERO")
+    };
+    assert!(
+        !ps_amd
+            .user_data
+            .iter()
+            .any(|p| p.root == RootType::Other(USER_ZERO)),
+        "AMD PS must not request USER_ZERO slot: {:?}",
+        ps_amd.user_data
+    );
+
+    // Compute shader on NVIDIA: never requests `USER_ZERO`.
+    let cs_words = [
+        0xBE85_0380u32, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000,    // s_load_dwordx4 s[8:11], s[4:5], 0
+        0x7E02_0200,    // v_mov_b32 v1, s0
+        0xE070_0000,
+        0x8002_0100,    // buffer_store_dword v1, off, s[8:11], 0
+        S_ENDPGM,
+    ];
+    let cs_nv = {
+        let _guard = ResetUserZero(TEST_USER_ZERO.replace(Some(true)));
+        lower_with(
+            &cs_words,
+            vec![root(RootType::Constants, 0, 0), root(RootType::Table, 4, 1)],
+            vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+        )
+        .expect("CS lowers")
+    };
+    assert!(
+        !cs_nv
+            .user_data
+            .iter()
+            .any(|p| p.root == RootType::Other(USER_ZERO)),
+        "NVIDIA CS must not request USER_ZERO slot: {:?}",
+        cs_nv.user_data
+    );
+}
+
+/// V3.2b: `v_fract_f32` clamps values `>= 1.0` to `0x3f7f_ffff` via `OGE` + `Select`
+/// (preserving NaNs instead of swallowing them through `FMin`).
+#[test]
+fn fract_clamps_below_one_without_minnum_nan_swallow() {
+    let words = [
+        0xBE85_0380u32, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000,    // s_load_dwordx4 s[8:11], s[4:5], 0
+        0x7E02_0200,    // v_mov_b32 v1, s0
+        0x7E02_4101,    // v_fract_f32 v1, v1
+        0xE070_0000,
+        0x8002_0100,    // buffer_store_dword v1, off, s[8:11], 0
+        S_ENDPGM,
+    ];
+    INSPECT_OFFSETS.set(Some(|m| {
+        assert!(
+            m.cmp_preds().contains(&pred::OGE),
+            "v_fract_f32 must clamp via OGE(r, 1.0), not FMNMX"
+        );
+        assert!(
+            !m.has_function("dx.op.binary.f32"),
+            "v_fract_f32 must not use FMin (which swallows NaN)"
+        );
+    }));
+    lower_with(
+        &words,
+        vec![root(RootType::Constants, 0, 0), root(RootType::Table, 4, 1)],
+        vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+    )
+    .expect("v_fract_f32 lowers");
+    assert!(INSPECT_OFFSETS.get().is_none());
+}
+
+/// V3.3a: `meshexact` in `Live` mode lowers dynamic `setMeshOutputCounts` at the
+/// dominator of `GS_ALLOC_REQ` and falls back to static max counts in `Off` mode.
+#[test]
+fn mesh_exact_lowers_dynamic_counts_at_dominator_and_respects_off_mode() {
+    use super::super::container::SigElement;
+    use super::super::meshexact::{MeshExact, with_mode};
+    use crate::native::MeshIo;
+
+    // B0: s_mov_b32 s0, 3; s_mov_b32 s1, 1; s_cmp_eq_u32 s3, 0; s_cbranch_scc0 +3 -> B2
+    // B1: s_lshl_b32 s2, s1, 12; s_or_b32 m0, s0, s2; s_sendmsg sendmsg(GS_ALLOC_REQ)
+    // B2: exp pos0, v0, v0, v0, v0; exp prim, v1, off, off, off done; s_endpgm
+    let words: &[u32] = &[
+        0xBE80_0383, // s_mov_b32 s0, 3
+        0xBE81_0381, // s_mov_b32 s1, 1
+        0xBF06_8003, // s_cmp_eq_u32 s3, 0
+        0xBF84_0003, // s_cbranch_scc0 +3 -> B2
+        0x8F02_8C01, // s_lshl_b32 s2, s1, 12
+        0x887C_0200, // s_or_b32 m0, s0, s2
+        0xBF90_0009, // s_sendmsg sendmsg(GS_ALLOC_REQ)
+        0xF800_00CF,
+        0x0000_0000, // exp pos0, v0, v0, v0, v0
+        0xF800_0941,
+        0x0000_0001, // exp prim, v1, off, off, off done
+        S_ENDPGM,
+    ];
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage: HwStage::Ms,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![RootParam {
+            sgprs: 4,
+            ..root(RootType::Constants, 0, 0)
+        }],
+        used: vec![],
+        io: StageIo::Ms(MeshIo {
+            outputs: vec![],
+            clip_cntl: 0,
+            threads: 32,
+            max_vertices: 64,
+            max_primitives: 32,
+            topology: 2,
+            lds_bytes: 0,
+        }),
+        code,
+    };
+    let p = ir::build(&native.code, false, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let raised_io = io::raise(&p, &native).unwrap();
+    let pos0 = || SigElement {
+        name: "SV_Position".into(),
+        index: 0,
+        kind: 3,
+        comp: 9,
+        interp: 0,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 0xF,
+        half: false,
+    };
+
+    // Live mode: `setMeshOutputCounts` receives dynamically-clamped runtime counts
+    // and emits `IULT` exact-count guards on vertex/primitive writes instead of static (64, 32).
+    with_mode(MeshExact::Live, || {
+        INSPECT_OFFSETS.set(Some(|m| {
+            let calls: Vec<_> = m.call_args("dx.op.setMeshOutputCounts").collect();
+            assert_eq!(calls.len(), 1, "exactly one setMeshOutputCounts call");
+            assert_ne!(m.int_value(calls[0][1]), Some(64), "vertex count is dynamic, not static max");
+            assert_ne!(m.int_value(calls[0][2]), Some(32), "primitive count is dynamic, not static max");
+            assert!(
+                m.cmp_preds().contains(&pred::IULT),
+                "live mesh mode must guard exports with IULT against dynamic counts"
+            );
+        }));
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &raised_io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![pos0()],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .expect("mesh exact live lowers");
+        assert!(INSPECT_OFFSETS.get().is_none());
+    });
+
+    // Off mode: `setMeshOutputCounts` receives static (64, 32).
+    with_mode(MeshExact::Off, || {
+        INSPECT_OFFSETS.set(Some(|m| {
+            let calls: Vec<_> = m.call_args("dx.op.setMeshOutputCounts").collect();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(m.int_value(calls[0][1]), Some(64), "static max_vertices");
+            assert_eq!(m.int_value(calls[0][2]), Some(32), "static max_primitives");
+        }));
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &raised_io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![pos0()],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .expect("mesh exact off lowers");
+        assert!(INSPECT_OFFSETS.get().is_none());
+    });
 }

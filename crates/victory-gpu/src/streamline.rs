@@ -57,9 +57,12 @@ const INTERPOSER: &str = "sl.interposer.dll";
 /// The project id NGX is given (engine "custom", no NVIDIA application id).
 const PROJECT_ID: &CStr = c"6f0d7b2e-3a41-4c1e-9b57-2d8e4f1a9c30";
 const ENGINE_VERSION: &CStr = c"VIctory 0.1";
-/// The viewport of the upscaling; frame generation wants 0.
-const VIEWPORT_DLSS: u32 = 1;
+/// The viewport of each feature; frame generation wants 0.
 const VIEWPORT_FG: u32 = 0;
+const VIEWPORT_DLSS: u32 = 1;
+const VIEWPORT_DLSS_RR: u32 = 2;
+const DLSS_RR_PLUGIN: &str = "sl.dlss_d.dll";
+const NVNGX_DLSSD: &str = "nvngx_dlssd.dll";
 
 /// Where `sl.interposer.dll` is looked for without `VICTORY_STREAMLINE_DIR`:
 /// first next to the running executable (`streamline\`, `streamline\bin\x64\`,
@@ -85,6 +88,9 @@ fn default_dir() -> PathBuf {
 #[derive(Clone, Debug)]
 pub struct Asked {
     pub dlss: bool,
+    /// `VICTORY_DLSS_RR=1`: DLSS Ray Reconstruction (`sl.dlss_d.dll`) when G-buffer
+    /// guides are present, with transparent Super Resolution fallback on cutscenes/menus.
+    pub dlss_rr: bool,
     pub framegen: bool,
     pub mode: Mode,
     pub preset: u32,
@@ -120,6 +126,8 @@ impl Asked {
     pub fn from_env() -> Result<Self, String> {
         let var = |name: &str| std::env::var(name).ok();
         let on = |name: &str| var(name).is_some_and(|v| v.trim() == "1");
+        let dlss_rr = crate::rr::asked();
+        let dlss = on("VICTORY_DLSS") || dlss_rr;
         let framegen = on("VICTORY_FRAMEGEN");
         let fsr_framegen = fsr::asked_from_env();
         let fsr_upscale = fsr_upscale::Asked::from_env();
@@ -128,7 +136,7 @@ impl Asked {
                 format!("VICTORY_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance")
             })?,
             // Frame generation alone keeps the scene at the output's size.
-            None if (framegen || fsr_framegen) && !on("VICTORY_DLSS") && fsr_upscale == fsr_upscale::Asked::Off => Mode::Dlaa,
+            None if (framegen || fsr_framegen) && !dlss && fsr_upscale == fsr_upscale::Asked::Off => Mode::Dlaa,
             None => Mode::Quality,
         };
         let preset = match var("VICTORY_DLSS_PRESET") {
@@ -137,7 +145,8 @@ impl Asked {
             None => 0,
         };
         Ok(Asked {
-            dlss: on("VICTORY_DLSS"),
+            dlss,
+            dlss_rr,
             framegen,
             mode,
             preset,
@@ -158,7 +167,7 @@ impl Asked {
     }
 
     pub fn any(&self) -> bool {
-        self.dlss || self.framegen || self.fsr_upscale != fsr_upscale::Asked::Off || self.fsr_framegen
+        self.dlss || self.dlss_rr || self.framegen || self.fsr_upscale != fsr_upscale::Asked::Off || self.fsr_framegen
     }
 }
 
@@ -167,6 +176,7 @@ impl Asked {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Available {
     pub dlss: bool,
+    pub dlss_rr: bool,
     pub framegen: bool,
     /// AMD's DLLs for FSR 3/4 frame generation are in (it runs if DLSS Frame
     /// Generation does not).
@@ -287,6 +297,7 @@ struct Sl {
     init: abi::SlInit,
     is_feature_supported: abi::SlIsFeatureSupported,
     evaluate_feature: abi::SlEvaluateFeature,
+    allocate_resources: Option<abi::SlAllocateResources>,
     free_resources: abi::SlFreeResources,
     set_tag_for_frame: abi::SlSetTagForFrame,
     get_feature_requirements: abi::SlGetFeatureRequirements,
@@ -306,6 +317,7 @@ static SL: OnceLock<Sl> = OnceLock::new();
 struct Plan {
     asked: Asked,
     dlss: bool,
+    dlss_rr: bool,
     framegen: bool,
 }
 
@@ -316,15 +328,57 @@ static PLAN: OnceLock<Plan> = OnceLock::new();
 struct Functions {
     dlss_optimal: Option<abi::SlDlssGetOptimalSettings>,
     dlss_set_options: Option<abi::SlDlssSetOptions>,
+    dlssd_optimal: Option<abi::SlDlssdGetOptimalSettings>,
+    dlssd_set_options: Option<abi::SlDlssdSetOptions>,
+    dlssd_get_state: Option<abi::SlDlssdGetState>,
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
+    reflex_sleep: Option<abi::SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
 }
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
 static DLSS_READY: AtomicBool = AtomicBool::new(false);
+static DLSS_RR_READY: AtomicBool = AtomicBool::new(false);
 static FG_READY: AtomicBool = AtomicBool::new(false);
+/// Last upscaler render & output sizes packed as `[rw<<32|rh, ow<<32|oh]` for the F9 overlay.
+static DISPATCH_SIZES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn note_dispatch_sizes(render: [u32; 2], output: [u32; 2]) {
+    DISPATCH_SIZES[0].store((u64::from(render[0]) << 32) | u64::from(render[1]), Relaxed);
+    DISPATCH_SIZES[1].store((u64::from(output[0]) << 32) | u64::from(output[1]), Relaxed);
+}
+
+/// Last upscaler `[render_w, render_h, output_w, output_h]` for the F9 overlay.
+pub(crate) fn dispatch_sizes() -> Option<[u32; 4]> {
+    let r = DISPATCH_SIZES[0].load(Relaxed);
+    let o = DISPATCH_SIZES[1].load(Relaxed);
+    if r == 0 || o == 0 {
+        return None;
+    }
+    Some([(r >> 32) as u32, r as u32, (o >> 32) as u32, o as u32])
+}
+
+/// Whether Streamline DLSS Ray Reconstruction (`sl.dlss_d.dll`) is ready on the device.
+pub(crate) fn rr_available() -> bool {
+    DLSS_RR_READY.load(Acquire)
+}
+
+/// Total upscalings evaluated so far (used by `rr/gbuffer` probe diagnostics).
+pub(crate) fn evaluated_count() -> u64 {
+    EVALUATED_ALL.load(Relaxed)
+}
+
+/// Frame generation state for the F9 performance overlay: `(dlssg_active, fsr_shown_each)`.
+pub(crate) fn fg_overlay_state() -> (bool, Option<u32>) {
+    let dlssg = FG_ACTIVE.load(Acquire)
+        && FG_READY.load(Acquire)
+        && SWAP_CHAIN_PROXIED.load(Acquire)
+        && FG_FRAMES_ASKED.load(Relaxed) > 0;
+    let fsr_each = (!dlssg).then(fsr::shown_per_frame).flatten();
+    (dlssg, fsr_each)
+}
 /// Reflex low latency was asked for (frame generation's setup): it stays on
 /// for the process.
 static REFLEX_ON: AtomicBool = AtomicBool::new(false);
@@ -333,6 +387,74 @@ static REFLEX_ON: AtomicBool = AtomicBool::new(false);
 #[allow(dead_code)] // Phase 2 wiring
 pub(crate) fn reflex_on() -> bool {
     REFLEX_ON.load(Acquire)
+}
+
+/// Whether Streamline DLSS Frame Generation is active on a proxied swap chain.
+pub(crate) fn fg_ready() -> bool {
+    FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire)
+}
+
+/// Whether Streamline Reflex (`slReflexSetOptions` + `slReflexSleep` + PCL) is loaded.
+pub(crate) fn reflex_available() -> bool {
+    SL.get().is_some()
+        && FUNCTIONS.get().is_some_and(|f| {
+            f.reflex_set_options.is_some()
+                && f.reflex_sleep.is_some()
+                && f.pcl_set_marker.is_some()
+        })
+}
+
+/// Sets Streamline Reflex mode (`0` off, `1` low latency, `2` low latency + boost).
+pub(crate) fn reflex_set_mode(mode: u32) -> bool {
+    let Some(set) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else {
+        return false;
+    };
+    let options = abi::ReflexOptions {
+        base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
+        mode,
+        frame_limit_us: 0,
+        use_markers_to_optimize: true,
+        virtual_key: 0,
+        id_thread: 0,
+    };
+    // SAFETY: filled options alive through the call.
+    let code = unsafe { set(&options) };
+    if code == 0 {
+        REFLEX_ON.store(mode != abi::REFLEX_OFF, Release);
+        true
+    } else {
+        once!(warn, code, result = abi::result_name(code), "Streamline: slReflexSetOptions failed");
+        false
+    }
+}
+
+/// Calls `slReflexSleep` for `frame` when Streamline Reflex is loaded.
+pub(crate) fn reflex_sleep(frame: u64) -> bool {
+    let (Some(sl), Some(sleep)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.reflex_sleep)) else {
+        return false;
+    };
+    let Some(token) = frame_token(sl, (frame as u32).max(1)) else {
+        return false;
+    };
+    // SAFETY: valid Streamline frame token.
+    let code = unsafe { sleep(token) };
+    if code != 0 {
+        once!(warn, code, result = abi::result_name(code), "Streamline: slReflexSleep failed");
+    }
+    code == 0
+}
+
+/// Calls `slPCLSetMarker` for `kind` (`0..=5`) and `frame`.
+pub(crate) fn reflex_marker(kind: u32, frame: u64) -> bool {
+    let (Some(sl), Some(marker)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.pcl_set_marker))
+    else {
+        return false;
+    };
+    let Some(token) = frame_token(sl, (frame as u32).max(1)) else {
+        return false;
+    };
+    // SAFETY: valid Streamline frame token and PCL marker kind.
+    unsafe { marker(kind, token) == 0 }
 }
 
 /// Streamline's proxies kept for frame generation: the device that made the
@@ -357,10 +479,19 @@ static PRESENT_HOOKED: AtomicBool = AtomicBool::new(false);
 /// between frames, one caller at a time.
 #[derive(Default)]
 struct Calls {
-    /// Optimal render sizes by output size and mode.
+    /// Optimal render sizes by output size and mode (SR).
     optimal: Vec<([u32; 2], u32, Option<[u32; 2]>)>,
-    /// The mode, sizes and preset the last options named.
+    /// Optimal render sizes by output size and mode (RR).
+    optimal_rr: Vec<([u32; 2], u32, Option<[u32; 2]>)>,
+    /// The mode and sizes the last SR options named.
     last: Option<(u32, [u32; 2], [u32; 2])>,
+    /// The mode, sizes, and normal/roughness packing the last RR options named.
+    last_rr: Option<(u32, [u32; 2], [u32; 2], bool)>,
+    /// Whether Streamline currently holds allocated resources for SR / RR.
+    sr_allocated: bool,
+    rr_allocated: bool,
+    /// Whether SR prewarming alongside active RR has already been attempted.
+    rr_prewarmed_sr: bool,
     /// Frame generation: on, and the frame whose simulation began.
     framegen_on: bool,
     simulating: Option<u32>,
@@ -368,7 +499,12 @@ struct Calls {
 
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
     optimal: Vec::new(),
+    optimal_rr: Vec::new(),
     last: None,
+    last_rr: None,
+    sr_allocated: false,
+    rr_allocated: false,
+    rr_prewarmed_sr: false,
     framegen_on: false,
     simulating: None,
 });
@@ -736,6 +872,32 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
     if asked.dlss {
         features.push(abi::FEATURE_DLSS);
     }
+    let rr_plugin_ok = if asked.dlss_rr {
+        let plugin = asked.dir.join(DLSS_RR_PLUGIN);
+        if !plugin.is_file() {
+            tracing::warn!(
+                path = %plugin.display(),
+                "DLSS Ray Reconstruction: missing {DLSS_RR_PLUGIN} in Streamline folder; staying on Super Resolution"
+            );
+            false
+        } else if let Err(why) = verify_signature(&plugin) {
+            tracing::warn!("DLSS Ray Reconstruction: {why}; staying on Super Resolution");
+            false
+        } else {
+            let ngx = asked.dir.join(NVNGX_DLSSD);
+            if ngx.is_file()
+                && let Err(why) = verify_signature(&ngx)
+            {
+                tracing::warn!("DLSS Ray Reconstruction: {why}; staying on Super Resolution");
+                false
+            } else {
+                features.push(abi::FEATURE_DLSS_RR);
+                true
+            }
+        }
+    } else {
+        false
+    };
     if framegen_asked {
         features.extend([abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL]);
     }
@@ -783,6 +945,7 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         if code == 0 { Ok(()) } else { Err(format!("{} ({code})", abi::result_name(code))) }
     };
     let dlss = asked.dlss && report("DLSS Super Resolution", abi::FEATURE_DLSS, supported(abi::FEATURE_DLSS), sl);
+    let dlss_rr = rr_plugin_ok && report("DLSS Ray Reconstruction", abi::FEATURE_DLSS_RR, supported(abi::FEATURE_DLSS_RR), sl);
     let framegen = framegen_asked
         && report("DLSS Frame Generation", abi::FEATURE_DLSS_G, supported(abi::FEATURE_DLSS_G), sl)
         && report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl);
@@ -791,13 +954,14 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         sdk = "2.14.16",
         adapter = adapter.as_ref().map_or("?", |a| a.0.as_str()),
         dlss,
+        dlss_rr,
         framegen,
         mode = asked.mode.name(),
         preset = asked.preset,
         "Streamline loaded (manual hooking, no downloads)"
     );
-    let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen });
-    Ok(Available { dlss, framegen, fsr_framegen: false, fsr_upscale: false })
+    let _ = PLAN.set(Plan { asked: asked.clone(), dlss, dlss_rr, framegen });
+    Ok(Available { dlss, dlss_rr, framegen, fsr_framegen: false, fsr_upscale: false })
 }
 
 /// Logs whether a feature is supported, with its requirements; whether it is.
@@ -951,10 +1115,15 @@ fn load(path: &Path) -> Result<Sl, String> {
             unsafe { std::mem::transmute::<*const c_void, $t>(find($name)?) }
         };
     }
+    let allocate_resources = find(c"slAllocateResources").ok().map(|p| {
+        // SAFETY: the export of that name has the header's signature.
+        unsafe { std::mem::transmute::<*const c_void, abi::SlAllocateResources>(p) }
+    });
     Ok(Sl {
         init: get!(c"slInit", abi::SlInit),
         is_feature_supported: get!(c"slIsFeatureSupported", abi::SlIsFeatureSupported),
         evaluate_feature: get!(c"slEvaluateFeature", abi::SlEvaluateFeature),
+        allocate_resources,
         free_resources: get!(c"slFreeResources", abi::SlFreeResources),
         set_tag_for_frame: get!(c"slSetTagForFrame", abi::SlSetTagForFrame),
         get_feature_requirements: get!(c"slGetFeatureRequirements", abi::SlGetFeatureRequirements),
@@ -1043,11 +1212,21 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         log_version(sl, abi::FEATURE_DLSS, "DLSS Super Resolution");
         DLSS_READY.store(ready, Release);
     }
+    if plan.dlss_rr {
+        functions.dlssd_optimal = f!(abi::FEATURE_DLSS_RR, c"slDLSSDGetOptimalSettings", abi::SlDlssdGetOptimalSettings);
+        functions.dlssd_set_options = f!(abi::FEATURE_DLSS_RR, c"slDLSSDSetOptions", abi::SlDlssdSetOptions);
+        functions.dlssd_get_state = f!(abi::FEATURE_DLSS_RR, c"slDLSSDGetState", abi::SlDlssdGetState);
+        let ready = functions.dlssd_optimal.is_some() && functions.dlssd_set_options.is_some();
+        log_version(sl, abi::FEATURE_DLSS_RR, "DLSS Ray Reconstruction");
+        DLSS_RR_READY.store(ready, Release);
+        crate::rr::refresh_enabled();
+    }
     let mut queue = None;
     if plan.framegen {
         functions.dlssg_set_options = f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions);
         functions.dlssg_get_state = f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState);
         functions.reflex_set_options = f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions);
+        functions.reflex_sleep = f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep);
         functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
         log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
         log_version(sl, abi::FEATURE_REFLEX, "Reflex");
@@ -1393,7 +1572,7 @@ fn snapshot_fg_inputs(
 
 fn fg_snapshot(device: &ID3D12Device, sources: [&ID3D12Resource; 2]) -> Option<Arc<FgSnapshot>> {
     static POOL: Mutex<Vec<Arc<FgSnapshot>>> = Mutex::new(Vec::new());
-    const MAX_SNAPSHOTS: usize = 8;
+    const MAX_SNAPSHOTS: usize = 12;
     // SAFETY: both resources are live.
     let descriptions = sources.map(|source| unsafe { source.GetDesc() });
     if descriptions.iter().any(|d| {
@@ -1577,10 +1756,74 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
-        Ok(recorded) => recorded,
-        Err(why) => return fail(&why),
+    note_dispatch_sizes(camera.render, camera.output);
+    crate::mip_bias::set_scale(Some(
+        camera.render[0] as f32 / camera.output[0].max(1) as f32,
+    ));
+    let hdr = camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0;
+    let sharpen_target = textures[OUTPUT]
+        .as_ref()
+        .and_then(|(out, _)| crate::sharpen::prepare_dlss_target(out, hdr));
+    let title_output = if let Some((ref src, ..)) = sharpen_target {
+        let prev = textures[OUTPUT].replace((src.clone(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32));
+        prev.map(|(t, _)| t)
+    } else {
+        None
     };
+    let rr_recorded = if crate::rr::ready() {
+        if let Some(guides) = crate::rr::capture_frame(
+            host,
+            camera.render,
+            camera.flags,
+            textures[COLOUR].as_ref().map(|(t, _)| t),
+        ) {
+            match record_rr(host.list.as_raw(), &textures, &guides, &camera, up.pre_exposure, id) {
+                Ok(recorded) => {
+                    crate::rr::eval_succeeded();
+                    crate::rr::took(true);
+                    Some(recorded)
+                }
+                Err((code, why)) => {
+                    crate::rr::eval_failed(code);
+                    once!(
+                        warn,
+                        code,
+                        %why,
+                        "DLSS Ray Reconstruction: evaluation failed; falling back to Super Resolution"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        release_rr_if_allocated();
+        crate::rr::release_guides();
+        None
+    };
+    let recorded = match rr_recorded {
+        Some(recorded) => recorded,
+        None => match record(
+            host.list.as_raw(),
+            &textures,
+            &camera,
+            up.pre_exposure,
+            id,
+            crate::rr::switching(false),
+        ) {
+            Ok(recorded) => {
+                if crate::rr::asked() {
+                    crate::rr::took(false);
+                }
+                recorded
+            }
+            Err(why) => return fail(&why),
+        },
+    };
+    if let (Some((src, strength, mode)), Some(dst)) = (sharpen_target, title_output) {
+        crate::sharpen::record_from(host, &src, &dst, hdr, strength, mode);
+    }
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
@@ -1653,6 +1896,10 @@ fn fsr_evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
+    note_dispatch_sizes(camera.render, camera.output);
+    crate::mip_bias::set_scale(Some(
+        camera.render[0] as f32 / camera.output[0].max(1) as f32,
+    ));
     if let Err(why) = fsr_upscale::record(&host.list, &textures, up.context, &camera, up.pre_exposure, up.frame_ms) {
         return fail(&why);
     }
@@ -1729,11 +1976,319 @@ struct Recorded {
     mvec_scale: [f32; 2],
 }
 
+/// Right-handed perspective projection matching `rr::View` (camera looks down
+/// `-back`, row-vector convention).
+fn view_to_clip_rh(
+    planes: [f32; 2],
+    fov: f32,
+    aspect: f32,
+    depth_inverted: bool,
+) -> Option<abi::Float4x4> {
+    let near = planes[0].min(planes[1]);
+    let far = planes[0].max(planes[1]);
+    if !(near > 0.0
+        && far > near
+        && far.is_finite()
+        && fov > 0.01
+        && fov < 3.1
+        && aspect > 0.1
+        && aspect < 10.0)
+    {
+        return None;
+    }
+    let sx = 1.0 / ((fov / 2.0).tan() * aspect);
+    let sy = 1.0 / (fov / 2.0).tan();
+    let (a, b) = if depth_inverted {
+        (near / (far - near), near * far / (far - near))
+    } else {
+        (far / (near - far), near * far / (near - far))
+    };
+    Some([
+        [sx, 0.0, 0.0, 0.0],
+        [0.0, sy, 0.0, 0.0],
+        [0.0, 0.0, a, -1.0],
+        [0.0, 0.0, b, 0.0],
+    ])
+}
+
+/// Sanitizes title pre-exposure so a NaN, infinity, zero, or negative value
+/// cannot blank DLSS output.
+fn sanitize_pre_exposure(pre_exposure: f32) -> f32 {
+    if pre_exposure.is_finite() && pre_exposure > 0.0 {
+        pre_exposure
+    } else {
+        1.0
+    }
+}
+
+/// Releases DLSS Ray Reconstruction resources if allocated while RR is no
+/// longer ready.
+fn release_rr_if_allocated() {
+    let Some(sl) = SL.get() else { return };
+    let mut calls = calls();
+    if !calls.rr_allocated {
+        return;
+    }
+    let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS_RR);
+    // SAFETY: our RR viewport; releasing resources after RR was turned off.
+    let _ = unsafe { (sl.free_resources)(abi::FEATURE_DLSS_RR, &viewport) };
+    calls.rr_allocated = false;
+    calls.last_rr = None;
+}
+
+/// DLSS Ray Reconstruction evaluation (`FEATURE_DLSS_RR`) recorded into `list`
+/// using converted G-buffer guides from `crate::rr`.
+fn record_rr(
+    list: *mut c_void,
+    textures: &Textures,
+    guides: &crate::rr::Guides,
+    camera: &plan::Camera,
+    pre_exposure: f32,
+    id: u64,
+) -> Result<Recorded, (i32, String)> {
+    let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
+        return Err((-1, "Streamline is not ready".into()));
+    };
+    let (Some(optimal_of), Some(set_options)) = (functions.dlssd_optimal, functions.dlssd_set_options) else {
+        return Err((-1, "no DLSS-RR functions".into()));
+    };
+    let began = plan.framegen.then(std::time::Instant::now);
+    let mut calls = calls();
+    if let Some(began) = began {
+        spent(T_UPSCALE_LOCK, began);
+    }
+    let output = camera.output;
+    let rr_preset = crate::rr::preset();
+    let optimal = |calls: &mut Calls, mode: u32| -> Option<[u32; 2]> {
+        if let Some(&(_, _, size)) = calls.optimal_rr.iter().find(|(o, m, _)| *o == output && *m == mode) {
+            return size;
+        }
+        let options = abi::DlssdOptions::new(mode, output, rr_preset, guides.packed);
+        let mut settings = abi::DlssdOptimalSettings::default();
+        // SAFETY: filled options and a structure to fill.
+        let code = unsafe { optimal_of(&options, &mut settings) };
+        let size = (code == 0 && settings.optimal_render_width > 0)
+            .then_some([settings.optimal_render_width, settings.optimal_render_height]);
+        calls.optimal_rr.push((output, mode, size));
+        size
+    };
+    let sizes: Vec<(u32, Option<[u32; 2]>)> =
+        plan::MODES.iter().map(|&m| (m, optimal(&mut calls, m))).collect();
+    let optimal_of_mode = |m: u32| sizes.iter().find(|s| s.0 == m).and_then(|s| s.1);
+    let mode = plan::pick_mode_by(camera.render, output, &optimal_of_mode)
+        .or_else(|| plan::pick_mode(camera.render, output, |_| None))
+        .ok_or_else(|| {
+            (-1, format!("no DLSS-RR mode takes a {:?} render for a {output:?} output", camera.render))
+        })?;
+    let sl_mode = if mode == abi::DLSS_ULTRA_QUALITY {
+        abi::DLSS_MAX_QUALITY
+    } else {
+        mode
+    };
+    let hdr = camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0;
+    let auto_exposure = textures[EXPOSURE].is_none();
+    let pre_exposure = sanitize_pre_exposure(pre_exposure);
+    let mut options = abi::DlssdOptions::new(sl_mode, output, rr_preset, guides.packed);
+    options.color_buffers_hdr = abi::boolean(hdr);
+    options.pre_exposure = pre_exposure;
+    if let Some(view) = guides.view {
+        options.world_to_camera_view = view.world_to_view;
+        options.camera_view_to_world = view.view_to_world;
+    }
+    let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS_RR);
+    // SAFETY: filled options for our RR viewport.
+    let code = unsafe { set_options(&viewport, &options) };
+    if code != 0 {
+        return Err((code, format!("slDLSSDSetOptions: {} ({code})", abi::result_name(code))));
+    }
+    let changed = calls.last_rr != Some((mode, camera.render, output, guides.packed));
+    calls.last_rr = Some((mode, camera.render, output, guides.packed));
+    let token = frame_token(sl, id as u32).ok_or((-1, "no frame token".into()))?;
+    let ordered = camera.planes_in_order();
+    let mut constants = ordered.constants(plan.asked.jitter, plan.asked.mvec);
+    constants.reset = abi::boolean(camera.reset || crate::rr::switching(true));
+    if let Some(view) = guides.view {
+        let aspect = camera.render[0].max(1) as f32 / camera.render[1].max(1) as f32;
+        if let Some(proj) =
+            view_to_clip_rh([ordered.near, ordered.far], ordered.fov_y, aspect, ordered.depth_inverted())
+        {
+            constants.camera_view_to_clip = proj;
+            constants.clip_to_camera_view = plan::invert(&proj).unwrap_or(plan::IDENTITY);
+        }
+        let v2w = view.view_to_world;
+        constants.camera_right = [v2w[0][0], v2w[0][1], v2w[0][2]];
+        constants.camera_up = [v2w[1][0], v2w[1][1], v2w[1][2]];
+        constants.camera_fwd = [-v2w[2][0], -v2w[2][1], -v2w[2][2]];
+        constants.camera_pos = [v2w[3][0], v2w[3][1], v2w[3][2]];
+    }
+    // SAFETY: constants for this frame and RR viewport.
+    let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+    if code != 0 {
+        return Err((code, format!("slSetConstants (RR): {} ({code})", abi::result_name(code))));
+    }
+    if constants.jitter_offset != [0.0, 0.0] {
+        JITTERED.fetch_add(1, Relaxed);
+    }
+    let mut resources: Vec<(abi::Resource, u32, [u32; 2])> = Vec::with_capacity(14);
+    for &(i, kind, size) in &[
+        (COLOUR, abi::BUFFER_SCALING_INPUT_COLOR, camera.render),
+        (DEPTH, abi::BUFFER_DEPTH, camera.render),
+        (MOTION, abi::BUFFER_MOTION_VECTORS, camera.motion_size()),
+        (EXPOSURE, abi::BUFFER_EXPOSURE, [1, 1]),
+        (OUTPUT, abi::BUFFER_SCALING_OUTPUT_COLOR, output),
+    ] {
+        if let Some((t, state)) = &textures[i] {
+            resources.push((abi::Resource::texture(t.as_raw(), *state), kind, size));
+        }
+    }
+    // Prefer title reactive mask when provided, else converted RR reactive bias mask.
+    if let Some((t, state)) = &textures[REACTIVE] {
+        resources.push((
+            abi::Resource::texture(t.as_raw(), *state),
+            abi::BUFFER_BIAS_CURRENT_COLOR_HINT,
+            camera.render,
+        ));
+    } else if let Some((t, state)) = &guides.reactive {
+        resources.push((
+            abi::Resource::texture(t.as_raw(), *state),
+            abi::BUFFER_BIAS_CURRENT_COLOR_HINT,
+            camera.render,
+        ));
+    }
+    resources.push((
+        abi::Resource::texture(guides.albedo.0.as_raw(), guides.albedo.1),
+        abi::BUFFER_ALBEDO,
+        camera.render,
+    ));
+    resources.push((
+        abi::Resource::texture(guides.specular.0.as_raw(), guides.specular.1),
+        abi::BUFFER_SPECULAR_ALBEDO,
+        camera.render,
+    ));
+    if guides.packed {
+        resources.push((
+            abi::Resource::texture(guides.normals.0.as_raw(), guides.normals.1),
+            abi::BUFFER_NORMAL_ROUGHNESS,
+            camera.render,
+        ));
+    } else {
+        resources.push((
+            abi::Resource::texture(guides.normals.0.as_raw(), guides.normals.1),
+            abi::BUFFER_NORMALS,
+            camera.render,
+        ));
+        if let Some((t, state)) = &guides.roughness {
+            resources.push((
+                abi::Resource::texture(t.as_raw(), *state),
+                abi::BUFFER_ROUGHNESS,
+                camera.render,
+            ));
+        }
+    }
+    if let Some((t, state)) = &guides.hit {
+        resources.push((
+            abi::Resource::texture(t.as_raw(), *state),
+            abi::BUFFER_SPECULAR_HIT_DISTANCE,
+            camera.render,
+        ));
+    }
+    if let Some((t, state)) = &guides.specular_mv {
+        resources.push((
+            abi::Resource::texture(t.as_raw(), *state),
+            abi::BUFFER_SPECULAR_MOTION_VECTORS,
+            camera.render,
+        ));
+    }
+    let mut tags: Vec<abi::ResourceTag> = resources
+        .iter_mut()
+        .map(|(r, kind, size)| {
+            abi::ResourceTag::new(r, *kind, abi::VALID_UNTIL_EVALUATE, abi::Extent::sized(*size))
+        })
+        .collect();
+    let mut inputs: Vec<*const abi::BaseStructure> = vec![std::ptr::from_ref(&viewport.base)];
+    inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
+    // SAFETY: an open command list; inputs live through the call.
+    let code = unsafe {
+        (sl.evaluate_feature)(abi::FEATURE_DLSS_RR, token, inputs.as_ptr(), inputs.len() as u32, list)
+    };
+    if code != 0 {
+        if code == abi::RESULT_OUT_OF_VRAM
+            && (OUT_OF_VRAM_RUN.fetch_add(1, Relaxed) + 1).is_multiple_of(OUT_OF_VRAM_RUN_STEP)
+        {
+            dlss_out_of_memory();
+        }
+        return Err((code, format!("slEvaluateFeature (RR): {} ({code})", abi::result_name(code))));
+    }
+    calls.rr_allocated = true;
+    OUT_OF_VRAM_RUN.store(0, Relaxed);
+    dlss_memory_fine();
+    // Honor `VICTORY_DLSS_KEEP_SR` (default ON for 0 ms cutscene fallback; when
+    // disabled, release SR VRAM while RR is running).
+    if !crate::rr::keep_sr_with_rr() && calls.sr_allocated {
+        let sr_vp = abi::ViewportHandle::new(VIEWPORT_DLSS);
+        // SAFETY: freeing idle SR viewport while RR runs.
+        let _ = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &sr_vp) };
+        calls.sr_allocated = false;
+        calls.last = None;
+    }
+    // Auto-prewarm SR once alongside the first RR frame on cards with >= 10 GiB
+    // VRAM budget and >= 2 GiB free (`VICTORY_RR_PREWARM_SR`, default ON).
+    if !calls.sr_allocated
+        && !calls.rr_prewarmed_sr
+        && crate::rr::prewarm_sr()
+        && let (Some(alloc), Some(set_sr)) = (sl.allocate_resources, functions.dlss_set_options)
+    {
+        calls.rr_prewarmed_sr = true;
+        let sr_vp = abi::ViewportHandle::new(VIEWPORT_DLSS);
+        let mut sr_opts = abi::DlssOptions::new(sl_mode, output, plan.asked.preset);
+        sr_opts.pre_exposure = pre_exposure;
+        sr_opts.color_buffers_hdr = abi::boolean(hdr);
+        sr_opts.use_auto_exposure = abi::boolean(auto_exposure);
+        // SAFETY: pre-allocating SR resources on its own viewport during an open command list.
+        let opt_code = unsafe { set_sr(&sr_vp, &sr_opts) };
+        if opt_code == 0 {
+            let alloc_code = unsafe { alloc(list, abi::FEATURE_DLSS, &sr_vp) };
+            if alloc_code == 0 {
+                calls.sr_allocated = true;
+                tracing::info!(
+                    render = ?camera.render,
+                    ?output,
+                    mode = plan::sl_mode_name(mode),
+                    "DLSS Ray Reconstruction: prewarmed Super Resolution fallback for instant cutscene transitions"
+                );
+            } else {
+                tracing::debug!(
+                    code = alloc_code,
+                    result = abi::result_name(alloc_code),
+                    "DLSS Ray Reconstruction: SR prewarm slAllocateResources skipped"
+                );
+            }
+        }
+    }
+    if let Some(began) = began {
+        spent(T_UPSCALE, began);
+    }
+    Ok(Recorded {
+        mode,
+        optimal: optimal_of_mode(mode),
+        changed,
+        jitter: constants.jitter_offset,
+        mvec_scale: constants.mvec_scale,
+    })
+}
+
 /// The DLSS evaluation of `textures` recorded into the open command list
 /// `list`: the mode whose render size holds the title's, the options, the
 /// frame's constants (frame `id` of the upscaling's viewport), the textures
 /// as local tags. The textures are left in the states given.
-fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64) -> Result<Recorded, String> {
+fn record(
+    list: *mut c_void,
+    textures: &Textures,
+    camera: &plan::Camera,
+    pre_exposure: f32,
+    id: u64,
+    force_reset: bool,
+) -> Result<Recorded, String> {
     let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
         return Err("Streamline is not ready".into());
     };
@@ -1781,8 +2336,14 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let mode = by_plugin
         .or_else(|| plan::pick_mode(camera.render, output, |_| None))
         .ok_or_else(|| format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render))?;
-    let mut options = abi::DlssOptions::new(mode, output, plan.asked.preset);
-    options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
+    // NGX/Streamline 310 rejects `DLSS_ULTRA_QUALITY` (0xBAD00010); map fallback to `DLSS_MAX_QUALITY`.
+    let sl_mode = if mode == abi::DLSS_ULTRA_QUALITY {
+        abi::DLSS_MAX_QUALITY
+    } else {
+        mode
+    };
+    let mut options = abi::DlssOptions::new(sl_mode, output, plan.asked.preset);
+    options.pre_exposure = sanitize_pre_exposure(pre_exposure);
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
     options.use_auto_exposure = abi::boolean(textures[EXPOSURE].is_none());
     let viewport = abi::ViewportHandle::new(VIEWPORT_DLSS);
@@ -1794,7 +2355,10 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    if force_reset {
+        constants.reset = abi::TRUE;
+    }
     // SAFETY: constants for this frame and viewport.
     let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
     if code != 0 {
@@ -1834,6 +2398,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
         }
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     }
+    calls.sr_allocated = true;
     OUT_OF_VRAM_RUN.store(0, Relaxed);
     dlss_memory_fine();
     if let Some(began) = began {
@@ -1845,6 +2410,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
 /// The title's FidelityFX upscaler `context` is destroyed: what DLSS or AMD's
 /// PC FSR upscaler made for it goes once submitted work has run.
 pub fn upscaler_destroyed(context: usize) {
+    crate::mip_bias::set_scale(None);
     if fsr_upscale::loaded() {
         crate::external::finish_submitted();
         fsr_upscale::destroyed(context);
@@ -1857,6 +2423,17 @@ pub fn upscaler_destroyed(context: usize) {
     // SAFETY: our viewport; nothing that names it is in flight.
     let code = unsafe { (sl.free_resources)(abi::FEATURE_DLSS, &viewport) };
     calls.last = None;
+    calls.sr_allocated = false;
+    calls.rr_prewarmed_sr = false;
+    if calls.rr_allocated || DLSS_RR_READY.load(Acquire) {
+        let rr_vp = abi::ViewportHandle::new(VIEWPORT_DLSS_RR);
+        // SAFETY: our RR viewport; nothing that names it is in flight.
+        let _ = unsafe { (sl.free_resources)(abi::FEATURE_DLSS_RR, &rr_vp) };
+        calls.last_rr = None;
+        calls.rr_allocated = false;
+    }
+    drop(calls);
+    crate::rr::release_guides();
     tracing::info!(code, result = abi::result_name(code), "DLSS: the title's upscaler was destroyed; DLSS let go of its resources");
 }
 
@@ -2094,6 +2671,79 @@ pub(crate) struct Presenting {
     snapshot: Option<Arc<FgSnapshot>>,
 }
 
+/// Accepts `SL_RESULT_OK` (0) and `eWarnOutOfVRAM` (39) for DLSS-G calls: under
+/// VRAM pressure Streamline returns warning 39 while still applying options and
+/// populating `DlssgState`.
+#[inline]
+fn dlssg_result_ok(code: i32) -> bool {
+    code == 0 || code == abi::RESULT_OUT_OF_VRAM
+}
+
+/// Whether Streamline reported DLSS-G VSync support (`is_vsync_support_available`):
+/// `0` unknown (not yet queried), `1` unsupported, `2` supported.
+static VSYNC_SUPPORTED: AtomicU32 = AtomicU32::new(0);
+
+/// Whether Streamline's `slDLSSGGetState` reported `is_vsync_support_available`.
+pub(crate) fn dlssg_vsync_supported() -> Option<bool> {
+    match VSYNC_SUPPORTED.load(Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Requests a clean 2-frame `DLSSG_OFF` (frame N) -> `DLSSG_ON` (frame N+1)
+/// rearm cycle without calling `slDLSSGSetOptions` twice in one frame (#227).
+static REARM_PENDING: AtomicBool = AtomicBool::new(false);
+/// Consecutive active FG frames where `num_frames_actually_presented == 1`.
+static STUCK_1X_RUN: AtomicU32 = AtomicU32::new(0);
+/// Number of consecutive active stuck-1x frames before scheduling a rearm.
+const STUCK_1X_THRESHOLD: u32 = 120;
+
+/// Notifies Streamline DLSS-G that the game window regained focus (`WM_ACTIVATE`
+/// active), scheduling a clean 2-frame off -> on rearm on the next present if
+/// DLSS-G is active.
+pub fn notify_focus_gained() {
+    if fg_ready() {
+        REARM_PENDING.store(true, Release);
+    }
+}
+
+/// Records `is_vsync_support_available` from `slDLSSGGetState` and logs changes.
+fn record_vsync_support(available: u8) {
+    let vsync_ok = available != 0;
+    let encoded = if vsync_ok { 2 } else { 1 };
+    if VSYNC_SUPPORTED.swap(encoded, Relaxed) != encoded {
+        tracing::info!(
+            dlssg_vsync_supported = vsync_ok,
+            vsync_requested = crate::host::vsync_requested(),
+            "Streamline: DLSS-G VSync support reported"
+        );
+    }
+}
+
+/// Tracks stuck-at-1x frames (`presented == 1` while FG is enabled with ok status).
+/// Returns `true` when the threshold is reached and a rearm should be scheduled.
+fn track_stuck_1x(presented: u32, status: u32) -> bool {
+    if presented == 1 && status == 0 {
+        let run = STUCK_1X_RUN.fetch_add(1, Relaxed) + 1;
+        if run == STUCK_1X_THRESHOLD {
+            STUCK_1X_RUN.store(0, Relaxed);
+            return true;
+        }
+    } else if presented > 1 {
+        STUCK_1X_RUN.store(0, Relaxed);
+    }
+    false
+}
+
+/// Schedules a clean 2-frame off -> on DLSS-G rearm cycle.
+pub(crate) fn dlssg_rearm() {
+    if fg_ready() {
+        REARM_PENDING.store(true, Release);
+    }
+}
+
 /// Before our swap chain's Present of title frame `frame`: with frame
 /// generation, the frame's latency markers, constants and tags, and whether
 /// frame generation runs on it (it does when an upscaling was submitted
@@ -2278,7 +2928,15 @@ pub(crate) fn present_begins_with(
         false
     };
     // Only while the title's own frames hold their rate ([`gate`]); asked on every title present.
-    let on = gate::allow("DLSS Frame Generation") && on;
+    let mut on = gate::allow("DLSS Frame Generation") && on;
+    // Two-frame rearm (#227): if focus regained or stuck-at-1x triggered rearm
+    // while FG is active, send `DLSSG_OFF` for this frame only; the next frame
+    // sees `on != calls.framegen_on` and cleanly sends `DLSSG_ON`.
+    let rearming = on && calls.framegen_on && REARM_PENDING.swap(false, AcqRel);
+    if rearming {
+        on = false;
+        tracing::info!(frame, "DLSS Frame Generation: 2-frame rearm (turning off for this frame)");
+    }
     // (Switched on again with more generated frames: [`FG_RAISE`].)
     let raise = on && calls.framegen_on && FG_RAISE.swap(false, Relaxed);
     // (And when the back buffer's size changed since frame generation was
@@ -2296,8 +2954,13 @@ pub(crate) fn present_begins_with(
             if let Some(get_state) = functions.dlssg_get_state {
                 let mut state = abi::DlssgState::default();
                 // SAFETY: a structure to fill, no options.
-                if unsafe { get_state(&viewport, &mut state, std::ptr::null()) } == 0 {
+                let scode = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+                if dlssg_result_ok(scode) {
                     most = state.num_frames_to_generate_max.max(1);
+                    record_vsync_support(state.is_vsync_support_available);
+                    if scode == abi::RESULT_OUT_OF_VRAM {
+                        dlss_out_of_memory();
+                    }
                 }
             }
             options.num_frames_to_generate = frames_to_generate(most);
@@ -2317,9 +2980,19 @@ pub(crate) fn present_begins_with(
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
         tracing::info!(frame, on, raise, code, result = abi::result_name(code), "DLSS Frame Generation switched");
-        if code == 0 {
+        if dlssg_result_ok(code) {
+            if code == abi::RESULT_OUT_OF_VRAM {
+                once!(
+                    info,
+                    "Streamline: slDLSSGSetOptions returned eWarnOutOfVRAM (39); keeping DLSS-G active and shedding VRAM"
+                );
+                dlss_out_of_memory();
+            }
             calls.framegen_on = on;
             FG_COLOR.store(color, Relaxed);
+            if !on {
+                STUCK_1X_RUN.store(0, Relaxed);
+            }
         }
     }
     if calls.framegen_on {
@@ -2502,9 +3175,33 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         // SAFETY: a structure to fill, no options (no estimate asked).
         let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
         spent(T_STATE, asked);
-        if code == 0 {
+        if dlssg_result_ok(code) {
+            if code == abi::RESULT_OUT_OF_VRAM {
+                once!(
+                    info,
+                    estimated_vram_mb = state.estimated_vram_usage_in_bytes >> 20,
+                    status = format_args!("{:#x}", state.status),
+                    presented = state.num_frames_actually_presented,
+                    "Streamline: slDLSSGGetState returned eWarnOutOfVRAM (39); keeping DLSS-G active with reported state"
+                );
+                dlss_out_of_memory();
+            }
+            record_vsync_support(state.is_vsync_support_available);
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
+            if state.num_frames_actually_presented > 1 {
+                crate::overlay::perf::presented_more(u64::from(
+                    state.num_frames_actually_presented - 1,
+                ));
+            }
+            if track_stuck_1x(state.num_frames_actually_presented, state.status) {
+                tracing::warn!(
+                    threshold = STUCK_1X_THRESHOLD,
+                    "DLSS Frame Generation: stuck at 1x for {} consecutive frames; scheduling 2-frame rearm",
+                    STUCK_1X_THRESHOLD
+                );
+                dlssg_rearm();
+            }
             // More generated frames possible than were asked for when it was
             // switched on, and more wanted: asked for at the next present.
             let generating = FG_FRAMES_ASKED.load(Relaxed);
@@ -2579,9 +3276,11 @@ fn shut_down() -> Option<String> {
     let (sl, host) = (SL.get()?, crate::host::host()?);
     resizing();
     host.drop_presenter();
-    for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
+    for ready in [&FG_READY, &DLSS_READY, &DLSS_RR_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
         ready.store(false, Release);
     }
+    crate::rr::refresh_enabled();
+    crate::rr::release_guides();
     *lock(&SUBMITTED) = None;
     lock(&HUD_SUBMITTED).clear();
     // SAFETY: initialised; nothing of it is in use or called from here on.
@@ -2687,7 +3386,7 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                     return lines;
                 }
             };
-            let recorded = record(list.list.as_raw(), &textures, &camera, 1.0, id);
+            let recorded = record(list.list.as_raw(), &textures, &camera, 1.0, id, false);
             list.close();
             host.execute_sync_internal(&list);
             // SAFETY: a plain query.
@@ -2820,6 +3519,16 @@ pub(crate) fn line(frames: f64) {
             forwarded as f64 / frames,
             EVALUATED_ALL.load(Relaxed)
         );
+    }
+    if plan.dlss_rr {
+        let (rr_used, rr_fell_back, rr_switches) = crate::rr::line_counts();
+        if rr_used + rr_fell_back > 0 {
+            tracing::info!(
+                "DLSS Ray Reconstruction: {rr_used} evaluated, {rr_fell_back} fell back to SR, {rr_switches} switches (keep_sr={}, ready={})",
+                crate::rr::keep_sr_with_rr(),
+                crate::rr::ready()
+            );
+        }
     }
     if plan.framegen {
         let (missed, all) = (TITLE_MARKERS_MISSED.swap(0, Relaxed), TITLE_MARKERS_ALL.swap(0, Relaxed));
@@ -2981,5 +3690,59 @@ mod tests {
         let different = fg_snapshot(&device, [&larger_depth, &motion]).unwrap();
         assert_ne!(different.textures[0].as_raw(), original_copy);
         assert!(earlier.upgrade().is_some());
+    }
+
+    #[test]
+    fn dlssg_result_accepts_ok_and_out_of_vram_warning() {
+        assert!(dlssg_result_ok(0));
+        assert!(dlssg_result_ok(abi::RESULT_OUT_OF_VRAM));
+        assert!(!dlssg_result_ok(1));
+        assert!(!dlssg_result_ok(-1));
+    }
+
+    #[test]
+    fn track_stuck_1x_triggers_rearm_after_threshold_and_resets_on_fg() {
+        STUCK_1X_RUN.store(0, Relaxed);
+        for _ in 0..(STUCK_1X_THRESHOLD - 1) {
+            assert!(!track_stuck_1x(1, 0));
+        }
+        // A normal 2x frame resets the streak.
+        assert!(!track_stuck_1x(2, 0));
+        assert_eq!(STUCK_1X_RUN.load(Relaxed), 0);
+        // Reaching the exact threshold triggers once and resets.
+        for _ in 0..(STUCK_1X_THRESHOLD - 1) {
+            assert!(!track_stuck_1x(1, 0));
+        }
+        assert!(track_stuck_1x(1, 0));
+        assert_eq!(STUCK_1X_RUN.load(Relaxed), 0);
+        // Non-zero status does not advance stuck-1x counter.
+        assert!(!track_stuck_1x(1, 2));
+        assert_eq!(STUCK_1X_RUN.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn vsync_support_flag_tracks_streamline_state() {
+        VSYNC_SUPPORTED.store(0, Relaxed);
+        assert_eq!(dlssg_vsync_supported(), None);
+        record_vsync_support(0);
+        assert_eq!(dlssg_vsync_supported(), Some(false));
+        record_vsync_support(1);
+        assert_eq!(dlssg_vsync_supported(), Some(true));
+        VSYNC_SUPPORTED.store(0, Relaxed);
+    }
+
+    #[test]
+    fn rr_view_to_clip_rh_and_pre_exposure_helpers() {
+        let proj = view_to_clip_rh([10000.0, 0.15], 1.0, 16.0 / 9.0, true).unwrap();
+        assert_eq!(proj[2][3], -1.0);
+        assert!(proj[0][0] > 0.0 && proj[1][1] > 0.0);
+        assert!(plan::invert(&proj).is_some());
+        assert!(view_to_clip_rh([0.0, 100.0], 1.0, 1.5, true).is_none());
+        assert_eq!(sanitize_pre_exposure(0.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(-2.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::NAN), 1.0);
+        assert_eq!(sanitize_pre_exposure(2.5), 2.5);
+        note_dispatch_sizes([1707, 960], [2560, 1440]);
+        assert_eq!(dispatch_sizes(), Some([1707, 960, 2560, 1440]));
     }
 }

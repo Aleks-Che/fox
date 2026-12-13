@@ -183,8 +183,24 @@ struct Api {
     get_profile_info: GetProfileInfoFn,
 }
 
+/// Distinguishes a host without an active NVIDIA driver (`NotNvidia` -> `--check`
+/// exit code `3`) from an unexpected NVAPI / DRS failure (`Failed` -> exit code `1`).
+enum OpenError {
+    NotNvidia(String),
+    Failed(anyhow::Error),
+}
+
+impl OpenError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::NotNvidia(msg) => anyhow::anyhow!("{msg}"),
+            Self::Failed(err) => err,
+        }
+    }
+}
+
 impl Api {
-    fn load() -> Result<Self> {
+    fn load() -> std::result::Result<Self, OpenError> {
         // SAFETY: `LoadLibraryExW` with a NUL-terminated wide name and the System32-only
         // search flag; `GetProcAddress` with a NUL-terminated ASCII name. Every function
         // pointer is null-checked before it is transmuted to the exact signature the
@@ -197,17 +213,23 @@ impl Api {
                 LOAD_LIBRARY_SEARCH_SYSTEM32,
             );
             if module.is_null() {
-                bail!("nvapi64.dll is not on this PC: no NVIDIA driver, nothing to do");
+                return Err(OpenError::NotNvidia(
+                    "nvapi64.dll is not on this PC: no NVIDIA driver, nothing to do".to_owned(),
+                ));
             }
             let query = GetProcAddress(module, c"nvapi_QueryInterface".as_ptr());
             if query.is_null() {
-                bail!("nvapi64.dll has no nvapi_QueryInterface");
+                return Err(OpenError::Failed(anyhow::anyhow!(
+                    "nvapi64.dll has no nvapi_QueryInterface"
+                )));
             }
             let query: QueryInterfaceFn = std::mem::transmute(query);
-            let get = |id: u32, what: &str| -> Result<*mut c_void> {
+            let get = |id: u32, what: &str| -> std::result::Result<*mut c_void, OpenError> {
                 let f = query(id);
                 if f.is_null() {
-                    bail!("this NVIDIA driver does not give {what}")
+                    Err(OpenError::Failed(anyhow::anyhow!(
+                        "this NVIDIA driver does not give {what}"
+                    )))
                 } else {
                     Ok(f)
                 }
@@ -216,7 +238,9 @@ impl Api {
                 std::mem::transmute(get(0x0150_E828, "NvAPI_Initialize")?);
             let status = initialize();
             if status != OK {
-                bail!("NvAPI_Initialize failed ({status}): no NVIDIA card in use?");
+                return Err(OpenError::NotNvidia(format!(
+                    "NvAPI_Initialize failed ({status}): no NVIDIA card in use?"
+                )));
             }
             Ok(Self {
                 create_session: std::mem::transmute::<*mut c_void, CreateSessionFn>(get(
@@ -278,22 +302,30 @@ struct Drs {
 }
 
 impl Drs {
-    fn open() -> Result<Self> {
+    fn open_checked() -> std::result::Result<Self, OpenError> {
         let api = Api::load()?;
         let mut session: Session = std::ptr::null_mut();
         // SAFETY: `session` is a valid out-parameter; on success it holds a live DRS
         // session, which `Drop` destroys.
         let status = unsafe { (api.create_session)(&mut session) };
         if status != OK {
-            bail!("NvAPI_DRS_CreateSession failed ({status})");
+            return Err(OpenError::Failed(anyhow::anyhow!(
+                "NvAPI_DRS_CreateSession failed ({status})"
+            )));
         }
         let drs = Self { api, session };
         // SAFETY: `drs.session` is the live session `CreateSession` returned.
         let status = unsafe { (drs.api.load_settings)(drs.session) };
         if status != OK {
-            bail!("NvAPI_DRS_LoadSettings failed ({status})");
+            return Err(OpenError::Failed(anyhow::anyhow!(
+                "NvAPI_DRS_LoadSettings failed ({status})"
+            )));
         }
         Ok(drs)
+    }
+
+    fn open() -> Result<Self> {
+        Self::open_checked().map_err(OpenError::into_anyhow)
     }
 
     fn find_profile(&self, name: &str) -> Result<Option<Handle>> {
@@ -446,14 +478,108 @@ pub fn status(exes: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// The current NVIDIA shader heap for our own executable, read without admin:
+/// Converts a raw NVDRS `SHADER_HEAP_SETTING` DWORD (bytes) to MiB.
+const fn bytes_to_mb(bytes: u32) -> u32 {
+    bytes >> 20
+}
+
+/// Minimum recommended NVIDIA shader heap size in MiB.
+const MIN_RECOMMENDED_MB: u32 = 1024;
+
+/// Structured outcome of `victory nv-profile --check` (matching VODKA exit codes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckOutcome {
+    /// NVIDIA shader heap already `>= 1024 MiB`.
+    Ok,
+    /// NVIDIA GPU present, shader heap unset or `< 1024 MiB` (needs Admin UAC).
+    NeedsSetup,
+    /// Non-NVIDIA GPU or `nvapi64.dll` absent (nothing to do).
+    NotNvidia,
+    /// Unexpected NVAPI / DRS error.
+    Error,
+}
+
+impl CheckOutcome {
+    const fn exit_code(self) -> i32 {
+        match self {
+            Self::Ok => 0,
+            Self::Error => 1,
+            Self::NeedsSetup => 2,
+            Self::NotNvidia => 3,
+        }
+    }
+}
+
+/// Classifies per-executable shader heap readings (in raw bytes) into a
+/// [`CheckOutcome`]: every executable must have a heap `>= 1024 MiB`.
+fn classify_heaps(heaps_bytes: &[Option<u32>]) -> CheckOutcome {
+    if !heaps_bytes.is_empty()
+        && heaps_bytes
+            .iter()
+            .all(|v| v.is_some_and(|bytes| bytes_to_mb(bytes) >= MIN_RECOMMENDED_MB))
+    {
+        CheckOutcome::Ok
+    } else {
+        CheckOutcome::NeedsSetup
+    }
+}
+
+/// `victory nv-profile --check`: read-only check without Administrator rights.
+///
+/// Structured exit codes:
+/// - `0`: NVIDIA shader heap already `>= 1024 MiB`
+/// - `2`: NVIDIA GPU present, shader heap unset or `< 1024 MiB` (needs Admin UAC)
+/// - `3`: non-NVIDIA GPU / `nvapi64.dll` absent (nothing to do)
+/// - `1`: error
+pub fn check(exes: &[String]) -> i32 {
+    let drs = match Drs::open_checked() {
+        Ok(drs) => drs,
+        Err(OpenError::NotNvidia(why)) => {
+            println!("NVIDIA driver profile: nothing to set here ({why})");
+            return CheckOutcome::NotNvidia.exit_code();
+        }
+        Err(OpenError::Failed(err)) => {
+            eprintln!("NVIDIA driver profile check failed: {err:#}");
+            return CheckOutcome::Error.exit_code();
+        }
+    };
+    let mut heaps = Vec::with_capacity(exes.len());
+    for exe in exes {
+        match drs.profile_of(exe) {
+            Ok(Some((handle, name))) => match drs.heap(handle) {
+                Ok(bytes) => {
+                    println!(
+                        "{exe}: profile \"{name}\", shader heap {}",
+                        describe(bytes)
+                    );
+                    heaps.push(bytes);
+                }
+                Err(err) => {
+                    eprintln!("NVIDIA driver profile check failed for {exe}: {err:#}");
+                    return CheckOutcome::Error.exit_code();
+                }
+            },
+            Ok(None) => {
+                println!("{exe}: in no profile, shader heap not set (the driver's 512 MiB)");
+                heaps.push(None);
+            }
+            Err(err) => {
+                eprintln!("NVIDIA driver profile check failed for {exe}: {err:#}");
+                return CheckOutcome::Error.exit_code();
+            }
+        }
+    }
+    classify_heaps(&heaps).exit_code()
+}
+
+/// The current NVIDIA shader heap for our own executable in MiB, read without admin:
 /// `None` = could not read the driver settings, `Some(None)` = in no profile
-/// (the driver's default 512 MiB), `Some(Some(mb))` = the profiled value.
+/// (the driver's default 512 MiB), `Some(Some(mb))` = the profiled value in MiB.
 /// For the startup advisor's Device-Lost warning.
 pub fn current_heap_mb() -> Option<Option<u32>> {
     let drs = Drs::open().ok()?;
     match drs.profile_of(&own_name()).ok()? {
-        Some((handle, _)) => drs.heap(handle).ok(),
+        Some((handle, _)) => drs.heap(handle).ok().map(|v| v.map(bytes_to_mb)),
         None => Some(None),
     }
 }
@@ -574,27 +700,81 @@ mod tests {
         assert_eq!(version::<Application>(1), 12296 | (1 << 16));
         assert_eq!(version::<Setting>(1), 12320 | (1 << 16));
     }
+
+    #[test]
+    fn bytes_to_mb_converts_raw_nvdrs_bytes_to_mib() {
+        assert_eq!(bytes_to_mb(0), 0);
+        assert_eq!(bytes_to_mb(512 << 20), 512);
+        assert_eq!(bytes_to_mb(1024 << 20), 1024);
+        assert_eq!(bytes_to_mb(2048 << 20), 2048);
+    }
+
+    #[test]
+    fn check_outcomes_map_to_expected_exit_codes() {
+        assert_eq!(CheckOutcome::Ok.exit_code(), 0);
+        assert_eq!(CheckOutcome::Error.exit_code(), 1);
+        assert_eq!(CheckOutcome::NeedsSetup.exit_code(), 2);
+        assert_eq!(CheckOutcome::NotNvidia.exit_code(), 3);
+
+        assert_eq!(classify_heaps(&[Some(1024 << 20)]), CheckOutcome::Ok);
+        assert_eq!(
+            classify_heaps(&[Some(1024 << 20), Some(2048 << 20)]),
+            CheckOutcome::Ok
+        );
+        assert_eq!(classify_heaps(&[Some(512 << 20)]), CheckOutcome::NeedsSetup);
+        assert_eq!(classify_heaps(&[None]), CheckOutcome::NeedsSetup);
+        assert_eq!(
+            classify_heaps(&[Some(2048 << 20), Some(512 << 20)]),
+            CheckOutcome::NeedsSetup
+        );
+        assert_eq!(classify_heaps(&[]), CheckOutcome::NeedsSetup);
+    }
 }
 
-/// The `victory nv-profile` command line: show / `--mb` / `--remove` and their conflicts.
+/// The `victory nv-profile` command line: show / `--check` / `--mb` / `--remove` and their conflicts.
 #[cfg(all(test, windows))]
 mod cli_tests {
     use clap::Parser;
 
     use crate::{Cli, Command};
 
-    fn parse(args: &[&str]) -> Result<(Option<u32>, bool, Vec<String>), clap::Error> {
+    fn parse(args: &[&str]) -> Result<(Option<u32>, bool, bool, Vec<String>), clap::Error> {
         let mut full = vec!["victory", "nv-profile"];
         full.extend_from_slice(args);
         match Cli::try_parse_from(full)?.command {
-            Command::NvProfile { mb, remove, exes } => Ok((mb, remove, exes)),
+            Command::NvProfile {
+                mb,
+                remove,
+                check,
+                exes,
+            } => Ok((mb, remove, check, exes)),
             _ => panic!("expected the nv-profile subcommand"),
         }
     }
 
     #[test]
     fn show_needs_no_arguments() {
-        assert_eq!(parse(&[]).unwrap(), (None, false, Vec::new()));
+        assert_eq!(parse(&[]).unwrap(), (None, false, false, Vec::new()));
+    }
+
+    #[test]
+    fn check_parses_alone_and_with_extra_exes() {
+        assert_eq!(
+            parse(&["--check"]).unwrap(),
+            (None, false, true, Vec::new())
+        );
+        assert_eq!(
+            parse(&["--check", "--exe", "custom.exe"]).unwrap(),
+            (None, false, true, vec!["custom.exe".to_owned()])
+        );
+    }
+
+    #[test]
+    fn check_rejects_mb_and_remove() {
+        for args in [&["--check", "--mb", "1024"][..], &["--check", "--remove"][..]] {
+            let err = parse(args).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
     }
 
     #[test]
@@ -605,7 +785,10 @@ mod cli_tests {
 
     #[test]
     fn remove_parses_alone() {
-        assert_eq!(parse(&["--remove"]).unwrap(), (None, true, Vec::new()));
+        assert_eq!(
+            parse(&["--remove"]).unwrap(),
+            (None, true, false, Vec::new())
+        );
     }
 
     #[test]
@@ -625,10 +808,11 @@ mod cli_tests {
 
     #[test]
     fn extra_executables_are_collected() {
-        let (mb, remove, exes) =
+        let (mb, remove, check, exes) =
             parse(&["--mb", "1024", "--exe", "a.exe", "--exe", "b.exe"]).unwrap();
         assert_eq!(mb, Some(1024));
         assert!(!remove);
+        assert!(!check);
         assert_eq!(exes, ["a.exe", "b.exe"]);
     }
 

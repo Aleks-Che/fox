@@ -184,10 +184,44 @@ pub(super) fn env_flag(name: &str) -> bool {
     parse_flag(std::env::var(name).ok().as_deref())
 }
 
-/// Whether raw Sony HID pads are enabled (`VICTORY_HID_PADS`, on unless `0`).
+/// How raw Sony HID pads coexist with XInput (`VICTORY_HID_PADS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HidPadsMode {
+    /// `0` / `off` / `false`: XInput only.
+    Off,
+    /// Default (`auto` / `1` / unset): native Sony HID stands aside while any
+    /// XInput slot is occupied (prevents double-input with DS4Windows / Steam Input).
+    Auto,
+    /// `both` / `all` / `force`: allow XInput and raw Sony HID simultaneously.
+    Both,
+}
+
+pub(super) fn parse_hid_pads_mode(raw: Option<&str>) -> HidPadsMode {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => HidPadsMode::Off,
+        Some("both" | "all" | "force") => HidPadsMode::Both,
+        _ => HidPadsMode::Auto,
+    }
+}
+
+pub(super) fn hid_pads_mode() -> HidPadsMode {
+    static MODE: std::sync::OnceLock<HidPadsMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_hid_pads_mode(std::env::var("VICTORY_HID_PADS").ok().as_deref()))
+}
+
+/// Whether raw Sony HID pads are enabled (`VICTORY_HID_PADS != 0`).
 pub(super) fn hid_pads_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HID_PADS").is_none_or(|v| v != "0"))
+    hid_pads_mode() != HidPadsMode::Off
+}
+
+/// Whether raw Sony HID should supply pads given whether any XInput slot is
+/// currently occupied (`HidPadsMode::Auto` yields to XInput remappers).
+pub(super) fn use_native_hid(any_xinput_connected: bool) -> bool {
+    match hid_pads_mode() {
+        HidPadsMode::Off => false,
+        HidPadsMode::Auto => !any_xinput_connected,
+        HidPadsMode::Both => true,
+    }
 }
 
 /// Whether `VICTORY_PAD_EFFECTS_LOG=1` is set (diagnostic logging for R2 notch).
@@ -978,15 +1012,14 @@ pub(super) fn rumble_report_with_lightbar(
     output_report(pad, bluetooth, length, low, high, triggers, lightbar, None, 0)
 }
 
-/// Shutdown/disconnect release report: stops both motors, explicitly releases
-/// both DualSense adaptive triggers (`0x05`), optionally resets the light bar
-/// to [`LIGHTBAR_DEFAULT`], and optionally clears player indicator LEDs.
-pub(super) fn release_report(
+/// Shutdown/disconnect release report with explicit Bluetooth sequence counter.
+pub(super) fn release_report_with_seq(
     pad: Sony,
     bluetooth: bool,
     length: usize,
     reset_lightbar: bool,
     reset_player_leds: bool,
+    seq: u8,
 ) -> Vec<u8> {
     output_report(
         pad,
@@ -1000,8 +1033,22 @@ pub(super) fn release_report(
         },
         reset_lightbar.then_some(LIGHTBAR_DEFAULT),
         reset_player_leds.then_some(PLAYER_LED_IMMEDIATE),
-        0,
+        seq,
     )
+}
+
+/// Shutdown/disconnect release report: stops both motors, explicitly releases
+/// both DualSense adaptive triggers (`0x05`), optionally resets the light bar
+/// to [`LIGHTBAR_DEFAULT`], and optionally clears player indicator LEDs.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn release_report(
+    pad: Sony,
+    bluetooth: bool,
+    length: usize,
+    reset_lightbar: bool,
+    reset_player_leds: bool,
+) -> Vec<u8> {
+    release_report_with_seq(pad, bluetooth, length, reset_lightbar, reset_player_leds, 0)
 }
 
 /// Byte offsets of `(sticks, triggers, buttons)` inside a Sony HID input report.
@@ -1586,5 +1633,16 @@ mod tests {
         // Late `set_levels` during release must stay dropped.
         set_levels(1.0, 1.0);
         assert_eq!(triggers(), Triggers::default());
+    }
+
+    #[test]
+    fn hid_pads_mode_parses_off_auto_and_both() {
+        assert_eq!(parse_hid_pads_mode(None), HidPadsMode::Auto);
+        assert_eq!(parse_hid_pads_mode(Some("1")), HidPadsMode::Auto);
+        assert_eq!(parse_hid_pads_mode(Some("auto")), HidPadsMode::Auto);
+        assert_eq!(parse_hid_pads_mode(Some("0")), HidPadsMode::Off);
+        assert_eq!(parse_hid_pads_mode(Some("off")), HidPadsMode::Off);
+        assert_eq!(parse_hid_pads_mode(Some("both")), HidPadsMode::Both);
+        assert_eq!(parse_hid_pads_mode(Some("FORCE")), HidPadsMode::Both);
     }
 }

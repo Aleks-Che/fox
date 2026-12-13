@@ -63,6 +63,10 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// One-time data initialization must finish before its first dispatch.
     required_initialization: bool,
+    /// GPU culling / HiZ / visibility chain (`VICTORY_CULL_FIRST`): waited for
+    /// synchronously before its first dispatch so draws are never dropped with
+    /// stale cull counts.
+    cull_chain: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
     /// Whether this is a quad-mask variant of another pipeline (the title's
@@ -499,16 +503,22 @@ impl Pending {
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         let required_initialization = required_initialization(&shaders);
-        let scene_input = required_initialization || scene_input(&shaders);
+        let cull_chain = super::cullfirst::on() && super::cullfirst::in_shaders(&shaders);
+        let scene_input = required_initialization || cull_chain || scene_input(&shaders);
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let key = key.finalize().to_hex()[..32].to_owned();
-        let left_out = left_out(&shaders).or_else(|| super::library::bad(&key).then_some("named in warm-bad.txt, left out"));
+        let left_out = if cull_chain {
+            super::library::bad(&key).then_some("named in warm-bad.txt, left out")
+        } else {
+            left_out(&shaders).or_else(|| super::library::bad(&key).then_some("named in warm-bad.txt, left out"))
+        };
         Pending {
             screen,
             scene_input,
             required_initialization,
+            cull_chain,
             left_out,
             shaders,
             graphics,
@@ -599,6 +609,15 @@ impl Pending {
                 // has deferred this same object. Release the queue entry as well.
                 let _ = self.queue_state.compare_exchange(MAKING, NOT_QUEUED, Ordering::Relaxed, Ordering::Relaxed);
             } else if self.made.get().is_none() {
+                struct MakingGuard;
+                impl Drop for MakingGuard {
+                    fn drop(&mut self) {
+                        MAKING_NOW.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+                MAKING_NOW.fetch_add(1, Ordering::Relaxed);
+                let _making_guard = MakingGuard;
+                let _stall = crate::stall::doing(crate::stall::Doing::PipelineMake, 0);
                 let mut driver_oom = false;
                 // A failed translation must complete this queue entry and wake its waiters.
                 let (built, deferred) = match catch_unwind(AssertUnwindSafe(|| build(&mut driver_oom))) {
@@ -812,7 +831,16 @@ fn screens_first() -> bool {
 }
 
 /// Pipelines queued and not made yet.
+/// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
+/// Pipelines actively being translated or compiled right now (workers + inline).
+static MAKING_NOW: AtomicU64 = AtomicU64::new(0);
+
+/// Pipelines actively compiling right now (for [`super::host_counts`]).
+#[allow(dead_code)] // Consumed by Wave B1 F9 overlay & pipeline banner.
+pub(crate) fn making_now() -> u64 {
+    MAKING_NOW.load(Ordering::Relaxed)
+}
 
 /// Draws and dispatches asked of a pipeline left out on purpose ([`left_out`]),
 /// since the last [`take_left_out`].
@@ -851,8 +879,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     let age_at_request = p.made.get().is_none().then(|| p.created_at.elapsed().as_millis() as u64);
     if age_at_request.is_some() {
+        let pso_t0 = Instant::now();
+        let _stall = crate::stall::doing(crate::stall::Doing::PipelineWait, 0);
         start(p, REQUESTED);
-        if p.required_initialization {
+        if p.required_initialization || p.cull_chain {
             // Wait for a worker already compiling this pipeline, or compile it here.
             p.make();
         } else if p.graphics.is_none() && compute_waits() {
@@ -866,6 +896,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         } else {
             wait(p, crate::frame::current());
         }
+        crate::host::note_hitch_us(
+            crate::host::HITCH_PSO_WAIT,
+            pso_t0.elapsed().as_micros() as u64,
+        );
     }
     if p.made.get().is_none() && !p.retry_waits() && !p.reported_pending.swap(true, Ordering::Relaxed) {
         tracing::info!(
@@ -1472,6 +1506,7 @@ fn workers() -> bool {
                             queue.slow_now -= 1;
                             AVAILABLE.notify_all();
                         }
+                        FINISHED.fetch_add(1, Ordering::Relaxed);
                         if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
                             drained();
                         } else {
@@ -1485,8 +1520,140 @@ fn workers() -> bool {
                 running = true;
             }
         }
+        if running {
+            progress();
+        }
         running
     })
+}
+
+/// Pipelines finished by the worker pool since process start (used by the
+/// top-of-screen compilation banner to track batch progress).
+static FINISHED: AtomicU64 = AtomicU64::new(0);
+
+/// When the top-of-screen pipeline compilation banner is shown
+/// (`VICTORY_PIPELINE_BANNER=on|startup|off` and `VICTORY_HIDE_PIPELINE_BANNER=1`).
+///
+/// Ported from VODKA (`crates/larp-gpu/src/pipeline/make.rs`, GPL-3.0-or-later).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BannerMode {
+    On,
+    Startup,
+    Off,
+}
+
+impl BannerMode {
+    fn parse(banner: Option<&str>, hide: Option<&str>) -> Self {
+        let hidden = hide.is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true" | "yes"
+            )
+        });
+        if hidden {
+            return Self::Off;
+        }
+        match banner
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "off" | "0" | "false" | "no" => Self::Off,
+            "startup" => Self::Startup,
+            _ => Self::On,
+        }
+    }
+
+    fn from_env() -> Self {
+        Self::parse(
+            std::env::var("VICTORY_PIPELINE_BANNER").ok().as_deref(),
+            std::env::var("VICTORY_HIDE_PIPELINE_BANNER").ok().as_deref(),
+        )
+    }
+}
+
+/// Starts the background thread that publishes the 40-column top-of-screen
+/// "Compiling pipelines" progress banner (`Place::Top`) during startup hold
+/// or any batch of `SHOWN_FROM` (10) or more pipelines.
+fn progress() {
+    /// A batch smaller than this after the hold is not shown: a handful
+    /// made in play would flash the bar.
+    const SHOWN_FROM: u64 = 10;
+    let mode = BannerMode::from_env();
+    if mode == BannerMode::Off {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("victory-pipelines-progress".into())
+        .spawn(move || {
+            let mut batch_from = FINISHED.load(Ordering::Relaxed);
+            let mut shown: Option<(u64, u64)> = None;
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
+                let waiting = WAITING.load(Ordering::Relaxed);
+                let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
+                let of = made + waiting;
+                let hold = holding();
+                if waiting == 0 && !hold {
+                    batch_from = FINISHED.load(Ordering::Relaxed);
+                    if shown.take().is_some() {
+                        crate::overlay::hide_top();
+                    }
+                    continue;
+                }
+                let visible = hold || (mode == BannerMode::On && of >= SHOWN_FROM);
+                if visible && shown != Some((made, of)) {
+                    shown = Some((made, of));
+                    crate::overlay::show_at_top(progress_panel(made, of));
+                } else if !visible && shown.take().is_some() {
+                    crate::overlay::hide_top();
+                }
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "pipelines: no thread for compilation banner");
+    }
+}
+
+/// The 40-column top compilation progress panel: count + accent progress bar.
+fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
+    use crate::overlay::{Band, Panel, Row, Span, Tone};
+    const COLUMNS: u16 = 40;
+    let count = format!("{made} / {of}");
+    let filled = if of == 0 {
+        u16::MAX
+    } else {
+        ((u128::from(made) * u128::from(u16::MAX) / u128::from(of)).min(u128::from(u16::MAX))) as u16
+    };
+    Panel {
+        columns: COLUMNS,
+        rows: vec![
+            Row {
+                band: Band::Plain,
+                spans: vec![
+                    Span {
+                        column: 0,
+                        text: "Compiling pipelines".into(),
+                        tone: Tone::Text,
+                    },
+                    Span {
+                        column: COLUMNS.saturating_sub(count.len() as u16),
+                        text: count,
+                        tone: Tone::Value,
+                    },
+                ],
+            },
+            Row {
+                band: Band::Meter {
+                    parts: vec![(filled, crate::overlay::accent_rgb())],
+                    mark: None,
+                    thick: 4,
+                },
+                spans: Vec::new(),
+            },
+        ],
+    }
 }
 
 /// The most pipelines waiting at once since the workers last ran out.
@@ -1522,6 +1689,10 @@ mod tests {
         assert!(p.required_initialization && p.scene_input && p.screen);
         assert!(!pending("pixel", name).required_initialization);
         assert!(!pending("compute", b"CS_PedStandardSkinning_0").required_initialization);
+
+        let cull = pending("compute", b"CS_Tree_BatchCull_0123abcd_Wrapped");
+        assert!(cull.cull_chain && cull.scene_input && cull.screen);
+        assert!(!pending("vertex", b"CS_Tree_BatchCull_0123abcd_Wrapped").cull_chain);
     }
 
     #[test]
@@ -2192,5 +2363,32 @@ mod tests {
         assert!(!quad_prewarm_admits(true, true, true), "low commit pauses prewarm retention");
         assert!(!quad_prewarm_admits(false, false, true), "prewarm is opt-in");
         assert!(!quad_prewarm_admits(true, false, false), "not a quad mask participant");
+    }
+
+    #[test]
+    fn pipeline_banner_modes_and_progress_panel() {
+        assert_eq!(BannerMode::parse(None, None), BannerMode::On);
+        assert_eq!(BannerMode::parse(Some("on"), None), BannerMode::On);
+        assert_eq!(BannerMode::parse(Some("startup"), None), BannerMode::Startup);
+        assert_eq!(BannerMode::parse(Some("off"), None), BannerMode::Off);
+        assert_eq!(BannerMode::parse(Some("0"), None), BannerMode::Off);
+        assert_eq!(BannerMode::parse(Some("on"), Some("1")), BannerMode::Off);
+        assert_eq!(BannerMode::parse(Some("startup"), Some("true")), BannerMode::Off);
+
+        let panel = progress_panel(25, 100);
+        assert_eq!(panel.columns, 40);
+        assert_eq!(panel.rows.len(), 2);
+        assert_eq!(panel.rows[0].spans[0].text, "Compiling pipelines");
+        assert_eq!(panel.rows[0].spans[1].text, "25 / 100");
+        assert_eq!(panel.rows[0].spans[1].column, 32);
+        match &panel.rows[1].band {
+            crate::overlay::Band::Meter { parts, mark, thick } => {
+                assert_eq!(parts.len(), 1);
+                assert_eq!(parts[0].0, (u32::from(u16::MAX) / 4) as u16);
+                assert_eq!(*mark, None);
+                assert_eq!(*thick, 4);
+            }
+            other => panic!("expected Band::Meter, got {other:?}"),
+        }
     }
 }

@@ -142,6 +142,12 @@ pub fn run(
     // Opt-in DPI awareness before any window/monitor queries.
     victory_hle::modules::lifecycle::dpi_aware();
     let cfg = victory_core::Config::load()?;
+    // Ensure `victory_gpu::stall` knows the resolved data directory so
+    // `stalls.log` is written even when `VICTORY_DATA_DIR` was not set in env.
+    if std::env::var_os("VICTORY_DATA_DIR").is_none_or(|v| v.is_empty()) {
+        // SAFETY: no worker or title threads have been spawned yet.
+        unsafe { std::env::set_var("VICTORY_DATA_DIR", &cfg.data_dir) };
+    }
     // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;
     // only if it offers one of them does the title render through its
@@ -199,6 +205,36 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
+    // Opt-in built-in ultrawide / any-resolution support (`VICTORY_ULTRAWIDE=1`,
+    // VI-Ultrawide v0.1.9): bypasses `native_1440p::prepare_output` and disables
+    // `hud_layout` viewport shifting so they do not fight over UI layout, while
+    // still allowing `native_1440p::prepare_upscaler` unless `disable_upscaling = full`.
+    let uw_opts = if std::env::var("VICTORY_ULTRAWIDE").is_ok_and(|v| v.trim() == "1") {
+        let dir = std::env::current_exe().ok().and_then(|p| {
+            let parent = p.parent()?;
+            if parent.join("uw-options.ini").is_file() {
+                Some(parent.to_path_buf())
+            } else {
+                Some(parent.join("ultrawide"))
+            }
+        });
+        let opts = match dir {
+            Some(d) => victory_ultrawide::load_options(d),
+            None => victory_ultrawide::Options {
+                hosted: true,
+                ..Default::default()
+            },
+        };
+        Some(opts)
+    } else {
+        None
+    };
+    let upscaler = upscaler.filter(|_| {
+        uw_opts
+            .as_ref()
+            .is_none_or(|o| o.disable_upscaling != victory_ultrawide::DisableUpscaling::Full)
+    });
+
     // Native 1440p-tall / 16:10 / 3440x1440 ultrawide outputs instead of the
     // Series X's 4K one (`run/display.rs` + `native_1440p`): the patched image
     // goes to a folder of its own, beside the stock one.
@@ -208,10 +244,11 @@ pub fn run(
         .ok()
         .and_then(|v| display::named_output(&v))
         .filter(|_| !ultrawide);
-    let native_output = render_1080p
-        || ultrawide
-        || named.is_some()
-        || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    let native_output = uw_opts.is_none()
+        && (render_1080p
+            || ultrawide
+            || named.is_some()
+            || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"));
     let images = if native_output {
         anyhow::ensure!(
             matches!(console, Console::SeriesX),
@@ -293,33 +330,52 @@ pub fn run(
     } else {
         cfg.cache_subdir("images")?
     };
-    if !native_output
-        && let Some(size) = std::env::var("VICTORY_OUTPUT")
-            .ok()
-            .and_then(|spec| victory_loader::resolution::parse_output(&spec))
-    {
-        victory_gpu::hud_layout::set_native_output(size);
-    }
-    victory_gpu::hud_layout::init_from_env();
-    if victory_gpu::hud_layout::virtual_hud() {
-        eprintln!(
-            "hud            VICTORY_EXPERIMENTAL_VIRTUAL_HUD=1 is not wired in this build; \
-             unset it to use VICTORY_HUD_PLACEMENT/VICTORY_HUD_SCALE"
-        );
-    } else if victory_gpu::hud_layout::native_output().is_some()
-        && (victory_gpu::hud_layout::selected_edges()
-            || (victory_gpu::hud_layout::selected_scale() - 1.0).abs() > f32::EPSILON)
-    {
-        let placement = if victory_gpu::hud_layout::selected_edges() {
-            "edges"
-        } else {
-            "centered"
-        };
-        let scale_pct = (victory_gpu::hud_layout::selected_scale() * 100.0).round() as u32;
-        println!("hud            minimap placement {placement}, scale {scale_pct}%");
+    if uw_opts.is_some() {
+        victory_gpu::hud_layout::ask_placement(0.0);
+        victory_gpu::hud_layout::ask_scale(1.0);
+    } else {
+        if !native_output
+            && let Some(size) = std::env::var("VICTORY_OUTPUT")
+                .ok()
+                .and_then(|spec| victory_loader::resolution::parse_output(&spec))
+        {
+            victory_gpu::hud_layout::set_native_output(size);
+        }
+        victory_gpu::hud_layout::init_from_env();
+        if victory_gpu::hud_layout::virtual_hud() {
+            eprintln!(
+                "hud            VICTORY_EXPERIMENTAL_VIRTUAL_HUD=1 is not wired in this build; \
+                 unset it to use VICTORY_HUD_PLACEMENT/VICTORY_HUD_SCALE"
+            );
+        } else if victory_gpu::hud_layout::native_output().is_some()
+            && (victory_gpu::hud_layout::selected_edges()
+                || (victory_gpu::hud_layout::selected_scale() - 1.0).abs() > f32::EPSILON)
+        {
+            let placement = if victory_gpu::hud_layout::selected_edges() {
+                "edges"
+            } else {
+                "centered"
+            };
+            let scale_pct = (victory_gpu::hud_layout::selected_scale() * 100.0).round() as u32;
+            println!("hud            minimap placement {placement}, scale {scale_pct}%");
+        }
     }
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // Persistent BCPack decoded-result store (stays disabled unless `VICTORY_DSTORAGE_CACHE_GB > 0`).
+    victory_hle::modules::dstorage::use_cache(cfg.cache_dir.join("dstorage"));
     let image = victory_loader::load(&prepared, &images)?;
+    if let Some(opts) = uw_opts.as_ref() {
+        match victory_ultrawide::apply_in_memory(image.base(), opts) {
+            Ok(()) => {
+                if let Some((w, h)) = opts.res {
+                    println!("ultrawide      applied in memory ({w}x{h})");
+                } else {
+                    println!("ultrawide      applied in memory");
+                }
+            }
+            Err(e) => eprintln!("ultrawide      not applied: {e}"),
+        }
+    }
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
@@ -441,6 +497,14 @@ pub fn run(
     // thread runs; otherwise the mouse stays on the emulated right stick.
     #[cfg(windows)]
     if execute {
+        // F9 performance overlay toggle callback (`victory-gpu::overlay::perf`).
+        victory_hle::modules::gameinput::set_perf_overlay_toggle(
+            victory_gpu::overlay::perf::toggle,
+        );
+        // Stall watchdog stack dumper (fires before the title's 30 s kill;
+        // always available outside `diagnostics` builds too).
+        victory_gpu::stall::stacks_with(victory_loader::dump_stacks);
+
         // SAFETY: the image stays mapped and no title thread runs yet.
         unsafe { victory_hle::mousehook::install(image.base()) };
         // SAFETY: as above; opt-in (`VICTORY_FIRST_PERSON=1`, F7 toggles).
@@ -449,36 +513,75 @@ pub fn run(
         unsafe { victory_hle::vehicle::install(&hash, image.base()) };
         // SAFETY: as above; every map hook checks its prologue inside the image.
         unsafe { victory_hle::mapmouse::install(image.base()) };
+        // SAFETY: as above; opt-in (`VICTORY_MENU_MOUSE=1`), checks all 9 FWUI prologues.
+        unsafe {
+            let _ = victory_hle::modules::gameinput::menumouse::install(&hash, image.base());
+        }
+        // Read-only minigame/radio right-stick context + opt-in native RAGE actions.
+        victory_hle::native_actions::install_for(&hash, image.base());
         // Opt-in button prompts (`VICTORY_PROMPTS=auto|keys|playstation`);
         // unset / 0 / xbox leaves the icon movie untouched and installs no hook.
         prompts::install_from_env(&image, &hash);
         // Opt-in DualSense adaptive triggers, dynamic light bar, WASAPI haptics,
         // R2 vehicle notch, and PS5 single-strength rumble curve (build 1.0.2.1).
         install_dualsense(&hash, image.base(), image.info().size_of_image as usize);
+        // Opt-in dynamic weather & seasonal schedule fixes (`VICTORY_WEATHER_FIX=1`).
+        crate::weather::install(&hash, image.base());
+        // Live `SettingsManager` driver (draw scale, title motion blur, live FPS cap).
+        // SAFETY: the image stays mapped and no title thread runs yet.
+        unsafe {
+            let _ = victory_hle::settings::install(&hash, image.base());
+        }
+        // Live crowd & traffic population density hooks (`VICTORY_CROWD_DENSITY`,
+        // `VICTORY_TRAFFIC_DENSITY`).
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: the image stays mapped and no title thread runs yet.
+        unsafe {
+            victory_hle::population::install(&hash, image.base());
+        }
+        // Rain collision height-range snapshot fix (fixes 1-frame ground-fog jumps).
+        // SAFETY: the image stays mapped and no title thread runs yet.
+        unsafe {
+            let _ = victory_hle::rainrange::install(&hash, image.base());
+        }
+        // Remove the ~330 deg/s inter-frame camera turn clamp unless `VICTORY_TURN_LIMIT=1`.
+        apply_turn_limit(&hash, image.base());
+        // Optional aim/speed vignette removal (`VICTORY_AIM_VIGNETTE=0`).
+        apply_aim_vignette(&hash, image.base());
+        // Series S native TAAU fallback when host upscaler is off and user did not force `VICTORY_UPSCALER`.
+        install_series_s_taau_fallback(&hash, image.base(), console, upscaler.is_some());
         // The launcher's live settings (`live.toml` beside us, `VICTORY_LIVE=0` off).
         victory_hle::live::start();
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
-    // overrides it; `off` leaves the title alone).
+    // overrides it; `off` leaves the title alone). When `VICTORY_FRAME_RATE`
+    // drives the cap live via `SettingsManager`, skip the static patches so
+    // live `20/30/40/60` updates continue to take effect.
     #[cfg(windows)]
     if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {
-        use victory_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
-        let asked = std::env::var("VICTORY_TITLE_FPS").ok();
-        match title_rate(ms, asked.as_deref()) {
-            Some(rate) => {
-                let size = image.info().size_of_image as usize;
-                // SAFETY: the image stays mapped and nothing of it has run yet.
-                let done = unsafe { apply(image.base(), size, rate, &SITES) };
-                let patched = done.iter().filter(|d| **d == Patched::Done).count();
-                println!(
-                    "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
-                    SITES.len(),
-                    title_interval_us(rate, false)
-                );
+        if victory_hle::settings::live_frame_rate_requested() {
+            println!(
+                "frame rate: live SettingsManager cap active (VICTORY_FRAME_RATE); static title patches skipped"
+            );
+        } else {
+            use victory_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
+            let asked = std::env::var("VICTORY_TITLE_FPS").ok();
+            match title_rate(ms, asked.as_deref()) {
+                Some(rate) => {
+                    let size = image.info().size_of_image as usize;
+                    // SAFETY: the image stays mapped and nothing of it has run yet.
+                    let done = unsafe { apply(image.base(), size, rate, &SITES) };
+                    let patched = done.iter().filter(|d| **d == Patched::Done).count();
+                    println!(
+                        "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
+                        SITES.len(),
+                        title_interval_us(rate, false)
+                    );
+                }
+                None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
             }
-            None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }
     }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
@@ -493,6 +596,9 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // Pre-window RAII display-sleep inhibit (`VICTORY_KEEP_AWAKE=0` opts out):
+    // covers initial shader/pipeline startup before `CreateWindowExW` runs.
+    let _sleep_guard = SleepInhibitGuard::acquire();
     // Release DualSense adaptive triggers, rumble motors, and USB PadHaptics
     // if `run` returns normally, errors out, or unwinds after startup.
     let _pad_release = PadReleaseGuard;
@@ -516,6 +622,13 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Start ultrawide's borderless watcher only when requested and `VICTORY_DISPLAY` is unset.
+    if let Some(opts) = uw_opts.as_ref()
+        && opts.borderless != victory_ultrawide::Borderless::Off
+        && std::env::var_os("VICTORY_DISPLAY").is_none_or(|v| v.is_empty())
+    {
+        victory_ultrawide::start_borderless_watcher(opts.borderless, opts.res);
+    }
     // Start only after setup succeeds, immediately before title code can run.
     // The guard joins its worker before the mapped image is released.
     let _title_watchdog = quiet_title_watchdog(
@@ -523,6 +636,8 @@ pub fn run(
         &hash,
         std::env::var("VICTORY_TITLE_WATCHDOG").ok().as_deref(),
     );
+    // Enable console MXCSR FTZ+DAZ and primary L3 CCD pinning before entering title execution.
+    victory_hle::title_thread();
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
@@ -557,6 +672,233 @@ fn install_dualsense(hash: &str, base: usize, size: usize) {
             let _ = victory_loader::vehicle_notch::install(base, size, log, active);
             let _ = victory_loader::ps5_rumble::install(base, size, active);
         }
+    }
+}
+
+/// Whether display/system sleep inhibition is active (`VICTORY_KEEP_AWAKE=0` opts out).
+#[cfg(any(windows, test))]
+fn keep_awake_enabled(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+/// Pre-window RAII display-sleep inhibit guard (`V4.4c`, ported from VODKA
+/// `apps/larp/src/run.rs`, GPL-3.0-or-later): keeps Windows from blanking the
+/// display or suspending during initial shader compilation before
+/// `CreateWindowExW` runs, resetting `ES_CONTINUOUS` on drop.
+#[cfg(windows)]
+struct SleepInhibitGuard {
+    armed: bool,
+}
+
+#[cfg(windows)]
+impl SleepInhibitGuard {
+    const ES_CONTINUOUS: u32 = 0x8000_0000;
+    const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+
+    fn acquire() -> Self {
+        let env = std::env::var("VICTORY_KEEP_AWAKE").ok();
+        if !keep_awake_enabled(env.as_deref()) {
+            return Self { armed: false };
+        }
+        unsafe extern "system" {
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        }
+        // SAFETY: Win32 kernel32 power-state request on the calling thread.
+        unsafe {
+            SetThreadExecutionState(
+                Self::ES_CONTINUOUS | Self::ES_SYSTEM_REQUIRED | Self::ES_DISPLAY_REQUIRED,
+            );
+        }
+        Self { armed: true }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SleepInhibitGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        unsafe extern "system" {
+            fn SetThreadExecutionState(es_flags: u32) -> u32;
+        }
+        // SAFETY: clears this thread's execution-state request on exit.
+        unsafe {
+            SetThreadExecutionState(Self::ES_CONTINUOUS);
+        }
+    }
+}
+
+/// Whether `VICTORY_TURN_LIMIT=1` asks to leave the console camera turn-rate clamp in place.
+#[cfg(any(windows, test))]
+fn turn_limit_kept(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Removes the console's ~330 deg/s inter-frame camera turn clamp (`0x87_52D4`,
+/// `ja +0x326` -> 6x NOP) unless `VICTORY_TURN_LIMIT=1`, so fast mouse turns
+/// emit accurate motion vectors for TAA/DLSS/FSR/FG (`V5.1c`, ported from
+/// VODKA / SAS CNF LARP LAUNCHER 1.4.2 / LarpCity #3362, GPL-3.0-or-later).
+#[cfg(windows)]
+fn apply_turn_limit(hash: &str, base: usize) {
+    let env = std::env::var("VICTORY_TURN_LIMIT").ok();
+    if turn_limit_kept(env.as_deref()) {
+        tracing::info!(
+            "hook: camera turn-rate clamp left in place (VICTORY_TURN_LIMIT=1)"
+        );
+        return;
+    }
+    let Some(l) = victory_game::identify(hash).and_then(|b| b.turn_limit) else {
+        tracing::debug!("hook: none for this build (turn limit)");
+        return;
+    };
+    // SAFETY: build hash verified, image mapped at `base`, bytes pre-checked
+    // by `victory_loader::patch`, and no title thread runs yet.
+    match unsafe { victory_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!(
+            "hook: motion vectors follow the camera through fast turns (title+{:#x})",
+            l.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: turn limit at title+{:#x} not patched: {e}",
+            l.rva
+        ),
+    }
+}
+
+/// Whether `VICTORY_AIM_VIGNETTE` asks to strip the aiming/high-speed vignette
+/// (`0`, `off`, `false`, `no`). Default (unset / `1` / `on`) keeps it.
+#[cfg(any(windows, test))]
+fn aim_vignette_disabled(value: Option<&str>) -> bool {
+    let Some(trimmed) = value.map(str::trim) else {
+        return false;
+    };
+    trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+}
+
+/// Strips `SPOTMETER_aiming` and `SPOTMETER_fast` dark vignette blocks when
+/// `VICTORY_AIM_VIGNETTE=0` (`V3.4`, ported from VODKA / Darner `vi_patch`,
+/// GPL-3.0-or-later): verifies both 9/12-byte guard signatures before patching
+/// each `jne rel8` (`0x75`) to `jmp rel8` (`0xEB`), rolling back the first
+/// site if the second fails.
+#[cfg(windows)]
+fn apply_aim_vignette(hash: &str, base: usize) {
+    let env = std::env::var("VICTORY_AIM_VIGNETTE").ok();
+    if !aim_vignette_disabled(env.as_deref()) {
+        return;
+    }
+    let Some(p) = victory_game::hooks::hooks(hash).and_then(|h| h.spotmeter) else {
+        tracing::warn!(
+            "hook: none for this build (aim_vignette): VICTORY_AIM_VIGNETTE=0 does nothing"
+        );
+        return;
+    };
+    for (rva, bytes) in p.guards {
+        // SAFETY: exact build hash matched, mapped at `base`, no title threads running.
+        let found = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) };
+        if found != bytes {
+            tracing::warn!(
+                "hook: aim_vignette not applied: title+{rva:#x} is {found:02x?}, expected {bytes:02x?}"
+            );
+            return;
+        }
+    }
+    let [aim, fast] = p.jumps();
+    let [(_, a), (_, f)] = p.guards;
+    let jne = |g: &[u8]| [g[g.len() - 2], g[g.len() - 1]];
+    let jmp = |g: &[u8]| [0xEB, g[g.len() - 1]];
+    // SAFETY: both guard signatures verified above before any title thread runs;
+    // second patch failure restores the first byte-for-byte.
+    let done = unsafe {
+        victory_loader::patch(base + aim, &jne(a), &jmp(a)).and_then(|()| {
+            victory_loader::patch(base + fast, &jne(f), &jmp(f)).inspect_err(|_| {
+                let _ = victory_loader::patch(base + aim, &jmp(a), &jne(a));
+            })
+        })
+    };
+    match done {
+        Ok(()) => tracing::info!(
+            "hook: aim and speed vignette stripped (VICTORY_AIM_VIGNETTE=0): jne -> jmp at title+{aim:#x} and title+{fast:#x}"
+        ),
+        Err(e) => tracing::warn!("hook: aim_vignette not applied: {e}"),
+    }
+}
+
+/// Whether the Series S native TAAU fallback (`frame_upscaler_pick_mode` 7 -> 6)
+/// should be installed: only on Series S, when host DLSS/FSR upscaling is off
+/// and the user has not explicitly forced `VICTORY_UPSCALER`.
+#[cfg(any(windows, test))]
+fn series_s_taau_fallback_needed(
+    console: Console,
+    host_upscaler_active: bool,
+    user_upscaler_env: Option<&str>,
+) -> bool {
+    matches!(console, Console::SeriesS)
+        && !host_upscaler_active
+        && user_upscaler_env.is_none_or(|v| v.trim().is_empty())
+}
+
+#[cfg(windows)]
+static SERIES_S_PICK_MODE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+extern "system" fn series_s_taau_fallback() -> u32 {
+    // SAFETY: populated by `victory_loader::detour` before any title thread starts.
+    let original: extern "system" fn() -> u32 = unsafe {
+        std::mem::transmute(SERIES_S_PICK_MODE.load(std::sync::atomic::Ordering::Acquire))
+    };
+    let picked = original();
+    if picked == 7 { 6 } else { picked }
+}
+
+/// Detours `frame_upscaler_pick_mode` on Series S when host upscaling is off
+/// and `VICTORY_UPSCALER` was not explicitly forced, falling back from mode `7`
+/// (Xbox FSR4 ACO, which hardcodes 1080p tables and divides by zero at other
+/// output sizes) to mode `6` (title native TAAU) (`V2.4`, ported from VODKA
+/// `apps/larp/src/hooks.rs`, GPL-3.0-or-later).
+#[cfg(windows)]
+fn install_series_s_taau_fallback(
+    hash: &str,
+    base: usize,
+    console: Console,
+    host_upscaler_active: bool,
+) {
+    let user_upscaler = std::env::var("VICTORY_UPSCALER").ok();
+    if !series_s_taau_fallback_needed(console, host_upscaler_active, user_upscaler.as_deref()) {
+        return;
+    }
+    let Some(mode) = victory_game::hooks::hooks(hash).and_then(|h| h.upscaler_pick_mode) else {
+        tracing::debug!("upscaler: no upscaler_pick_mode hook for this build");
+        return;
+    };
+    let f = &mode.pick;
+    // SAFETY: exact build hash matched, mapped at `base`, prologue + RIP-relative
+    // offset verified by `victory_loader::detour`, and no title thread runs yet.
+    match unsafe {
+        victory_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            series_s_taau_fallback as *const () as usize,
+            &SERIES_S_PICK_MODE,
+        )
+    } {
+        Ok(()) => {
+            tracing::info!(
+                "hook: frame_upscaler_pick_mode at title+{:#x} (Series S FSR4 -> native TAAU fallback)",
+                f.rva
+            );
+            println!("upscaling      Series S FSR4 -> native TAAU fallback hooked");
+        }
+        Err(e) => tracing::warn!(
+            "upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}",
+            f.rva
+        ),
     }
 }
 
@@ -1055,6 +1397,75 @@ mod cpu_check_tests {
     #[test]
     fn skip_env_var_bypasses_missing_avx2() {
         assert!(check_cpu_features_with(false, Some("1")).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod runtime_hook_switch_tests {
+    use crate::Console;
+
+    use super::{
+        aim_vignette_disabled, keep_awake_enabled, series_s_taau_fallback_needed, turn_limit_kept,
+    };
+
+    #[test]
+    fn keep_awake_is_on_by_default_and_opts_out_with_zero() {
+        assert!(keep_awake_enabled(None));
+        assert!(keep_awake_enabled(Some("")));
+        assert!(keep_awake_enabled(Some("1")));
+        assert!(!keep_awake_enabled(Some("0")));
+        assert!(!keep_awake_enabled(Some(" 0 ")));
+    }
+
+    #[test]
+    fn turn_limit_removal_is_on_by_default_and_opts_out_with_one() {
+        assert!(!turn_limit_kept(None));
+        assert!(!turn_limit_kept(Some("0")));
+        assert!(turn_limit_kept(Some("1")));
+        assert!(turn_limit_kept(Some(" 1 ")));
+    }
+
+    #[test]
+    fn aim_vignette_strip_triggers_only_on_explicit_disable() {
+        assert!(!aim_vignette_disabled(None));
+        assert!(!aim_vignette_disabled(Some("")));
+        assert!(!aim_vignette_disabled(Some("1")));
+        assert!(!aim_vignette_disabled(Some("on")));
+        assert!(aim_vignette_disabled(Some("0")));
+        assert!(aim_vignette_disabled(Some(" 0 ")));
+        assert!(aim_vignette_disabled(Some("off")));
+        assert!(aim_vignette_disabled(Some("FALSE")));
+        assert!(aim_vignette_disabled(Some("no")));
+    }
+
+    #[test]
+    fn series_s_taau_fallback_only_runs_on_series_s_without_upscaler_or_override() {
+        assert!(series_s_taau_fallback_needed(Console::SeriesS, false, None));
+        assert!(series_s_taau_fallback_needed(
+            Console::SeriesS,
+            false,
+            Some("  ")
+        ));
+        assert!(!series_s_taau_fallback_needed(
+            Console::SeriesS,
+            true,
+            None
+        ));
+        assert!(!series_s_taau_fallback_needed(
+            Console::SeriesS,
+            false,
+            Some("7")
+        ));
+        assert!(!series_s_taau_fallback_needed(
+            Console::SeriesS,
+            false,
+            Some("6")
+        ));
+        assert!(!series_s_taau_fallback_needed(
+            Console::SeriesX,
+            false,
+            None
+        ));
     }
 }
 

@@ -823,10 +823,16 @@ struct Held {
     dragged: bool,
 }
 
+/// Client-pixel motion squared required on the open map before mouse takes over
+/// the map cursor (ignores stationary/synthetic `WM_MOUSEMOVE` when a gamepad
+/// user opens the map; ported from VODKA / LarpCity, GPL-3.0-or-later).
+const MAP_CURSOR_ACTIVATE_SQ: i32 = 4;
+
 #[derive(Debug)]
 struct Ui {
     /// The map was open at the last look.
     on_map: bool,
+    last_xy: Option<(i32, i32)>,
     lmb: Option<Held>,
     mmb: Option<Held>,
     /// Buttons held when the map opened: theirs until let go.
@@ -840,12 +846,31 @@ impl Ui {
     const fn new() -> Self {
         Self {
             on_map: false,
+            last_xy: None,
             lmb: None,
             mmb: None,
             swallow_lmb: false,
             swallow_mmb: false,
             swallow_rmb: false,
             pulses: Vec::new(),
+        }
+    }
+
+    fn note_move_xy(&mut self, x: i32, y: i32) -> bool {
+        match self.last_xy {
+            None => {
+                self.last_xy = Some((x, y));
+                false
+            }
+            Some((lx, ly)) => {
+                let (dx, dy) = (x - lx, y - ly);
+                if dx * dx + dy * dy >= MAP_CURSOR_ACTIVATE_SQ {
+                    self.last_xy = Some((x, y));
+                    true
+                } else {
+                    false
+                }
+            }
         }
     }
 
@@ -1054,6 +1079,21 @@ pub(crate) fn route(message: u32) -> MapRoute {
     map_route(*MODE == MapMouse::Wheel, message)
 }
 
+/// Real host gamepad input arrived: yield the map cursor back to the controller
+/// immediately so a resting Windows cursor never blocks gamepad map navigation.
+pub fn on_pad_activity() {
+    let was_cursor = CURSOR_ACTIVE.swap(false, Ordering::Relaxed);
+    let had_wheel = WHEEL_DELTA.swap(0, Ordering::Relaxed) != 0;
+    if !was_cursor && !had_wheel {
+        return;
+    }
+    let mut ui = lock(&UI);
+    let on_map = ui.on_map;
+    *ui = Ui::new();
+    ui.on_map = on_map;
+    *lock(&DRAG_STEP) = None;
+}
+
 /// The window's mouse messages (its thread). The title still gets them.
 pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
     if !active() {
@@ -1067,6 +1107,11 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
     let now = now_us();
     match message {
         wm::WM_MOUSEMOVE => {
+            let already_active = CURSOR_ACTIVE.load(Ordering::Relaxed);
+            let moved_enough = ui.note_move_xy(x, y);
+            if !already_active && !moved_enough && ui.lmb.is_none() && ui.mmb.is_none() {
+                return;
+            }
             let Some(norm) = client_norm(hwnd, x, y) else {
                 return;
             };
@@ -1081,6 +1126,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
         }
         wm::WM_LBUTTONDOWN | wm::WM_MBUTTONDOWN => {
             let norm = client_norm(hwnd, x, y).unwrap_or_else(cursor_norm);
+            ui.last_xy = Some((x, y));
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
             CURSOR_ACTIVE.store(true, Ordering::Relaxed);
@@ -1554,5 +1600,20 @@ mod tests {
         // Non-finite or zero deltas are ignored.
         accumulate_touchpad_drag(&mut slot, f32::NAN, 0.1);
         assert_eq!(slot.unwrap().cur_norm, [0.95, 0.15]);
+    }
+
+    #[test]
+    fn stationary_mouse_does_not_steal_map_cursor_and_pad_yields_it_back() {
+        let mut ui = Ui::new();
+        assert!(!ui.note_move_xy(500, 300));
+        assert!(!ui.note_move_xy(500, 300));
+        assert!(!ui.note_move_xy(501, 300));
+        assert!(ui.note_move_xy(503, 300));
+
+        CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        WHEEL_DELTA.store(120, Ordering::Relaxed);
+        on_pad_activity();
+        assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
+        assert_eq!(WHEEL_DELTA.load(Ordering::Relaxed), 0);
     }
 }

@@ -174,7 +174,7 @@ mod tests {
                 host.queue.ExecuteCommandLists(&[Some(ahead), Some(behind)]);
                 host.queue.Signal(&host.fence, *submitted).unwrap();
                 host.fence.SetEventOnCompletion(*submitted, host.event).unwrap();
-                WaitForSingleObject(host.event, INFINITE);
+                super::cardwait::wait(host.event, "stamps test", || {});
             }
         }
         let done = crate::timeline::ticks();

@@ -1945,6 +1945,9 @@ impl State {
         self.depth_handle = depth;
         self.targets_set = true;
         self.targets.clear();
+        let collect_rr = crate::rr::gbuffer_active();
+        let mut gb_slots = [(0usize, 0u32); 8];
+        let mut gb_len = 0usize;
         let mut views: [(Option<&ID3D12Resource>, Option<D3D12_RENDER_TARGET_VIEW_DESC>); 8] =
             [(None, None); 8];
         let mut keys = [TargetKey::default(); 8];
@@ -1958,6 +1961,10 @@ impl State {
                 continue;
             };
             let Some(texture) = crate::resource::host_resource(record.resource) else {
+                if collect_rr && gb_len < 8 {
+                    gb_slots[gb_len] = (0, 0);
+                    gb_len += 1;
+                }
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -1974,6 +1981,11 @@ impl State {
                 }
                 continue;
             };
+            if collect_rr && gb_len < 8 {
+                let fmt = record.desc().map_or(0, |d| d.Format.0 as u32);
+                gb_slots[gb_len] = (record.resource as usize, fmt);
+                gb_len += 1;
+            }
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
@@ -1983,10 +1995,13 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        let mut gb_depth_fmt = 0u32;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            let dd = record.depth_desc();
+            gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
+            self.depth_state = depth_state(texture, dd.as_ref());
             if crate::resource::depth_and_unordered(record.resource) {
                 crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
             }
@@ -1994,6 +2009,9 @@ impl State {
             crate::capture::note_target(record.resource);
             Some((texture, record))
         });
+        if collect_rr {
+            crate::rr::gbuffer::bound(&gb_slots[..gb_len], self.depth, gb_depth_fmt);
+        }
         let now = (
             keys,
             view_len as u8,
@@ -2187,10 +2205,12 @@ impl State {
         if kind == victory_shader::emit::USER_PIXEL_MASK {
             return 0xf;
         }
-        // All of every group, unless the dispatch says otherwise.
+        // All of every group, unless the dispatch says otherwise (and USER_ZERO
+        // supplies a constant 0 root word for mesh/shader fallback paths).
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X
             || kind == victory_shader::emit::USER_GROUPS_X
             || kind == victory_shader::emit::USER_GROUPS_Y
+            || kind == victory_shader::emit::USER_ZERO
         {
             return 0;
         }
@@ -4581,6 +4601,9 @@ impl State {
             }
         }
         note_defrag(p, Some(u64::from(x) * u64::from(y) * u64::from(z)));
+        if crate::rr::enabled() {
+            self.observe_rr_dispatch(p);
+        }
         #[cfg(feature = "diagnostics")]
         let stamp = crate::host::rtstamps::before(&list.list);
         let t_api = prof_start();
@@ -5336,6 +5359,85 @@ impl State {
             &self.compute
         } else {
             &self.graphics
+        }
+    }
+
+    fn probe_view_words(
+        &self,
+        compute: bool,
+        slot: u8,
+        table_offset_dwords: u32,
+        byte_offset: u64,
+        count: usize,
+    ) -> Vec<u32> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return Vec::new();
+        };
+        let Some(view) = crate::descriptor::view(table + u64::from(table_offset_dwords) * 4) else {
+            return Vec::new();
+        };
+        let want = (count * 4) as u64;
+        let addr = match view {
+            crate::descriptor::View::Constant(addr, size) => {
+                if byte_offset + want > u64::from(size) {
+                    return Vec::new();
+                }
+                addr
+            }
+            crate::descriptor::View::Placed(_, resource, desc) => {
+                const BUFFER: u32 = 1;
+                let size = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
+                if resource[0] != BUFFER || byte_offset + want > size {
+                    return Vec::new();
+                }
+                u64::from(desc[10]) | (u64::from(desc[11]) << 32)
+            }
+            _ => match crate::descriptor::host::buffer_range(&view) {
+                Some((addr, size)) if byte_offset + want <= size => addr,
+                _ => return Vec::new(),
+            },
+        };
+        let mut bytes = vec![0u8; count * 4];
+        if !addr
+            .checked_add(byte_offset)
+            .is_some_and(|at| crate::host::read_into(at as *const u8, &mut bytes))
+        {
+            return Vec::new();
+        }
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    fn resolve_table_resource(&self, compute: bool, slot: u8, offset_dwords: u32) -> Option<usize> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset_dwords) * 4)?;
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        match view {
+            crate::descriptor::View::Shader(r, _) | crate::descriptor::View::Unordered(r, ..) => {
+                Some(r)
+            }
+            _ => None,
+        }
+    }
+
+    fn observe_rr_dispatch(&self, p: &HostPipeline) {
+        if !crate::rr::ready() {
+            return;
+        }
+        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
+            let words = self.probe_view_words(true, 1, 152, 0, 120);
+            if !words.is_empty() {
+                crate::rr::note_view(&words);
+            }
+        }
+        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
+            && let Some(resource) = self.resolve_table_resource(true, 1, 56)
+        {
+            crate::rr::note_hit_distance(resource);
         }
     }
 
@@ -6855,6 +6957,9 @@ impl State {
                     let bound = self.bind(list, p, true);
                     if bound {
                         note_defrag(p, None);
+                        if crate::rr::enabled() {
+                            self.observe_rr_dispatch(p);
+                        }
                     }
                     bound
                 }

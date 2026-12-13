@@ -15,6 +15,7 @@ victory-hle.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
 victory-formats.workspace = true
 victory-game.workspace = true
+victory-ultrawide.workspace = true
 # Direct only so the `tracy` feature below can reach it (the run path goes
 # through victory-hle).
 victory-gpu.workspace = true
@@ -22,6 +23,7 @@ anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
 clap.workspace = true
+tracing.workspace = true
 walkdir.workspace = true
 mimalloc.workspace = true
 

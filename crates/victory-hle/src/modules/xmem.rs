@@ -284,6 +284,9 @@ const ADDRESS_32BIT: u64 = 4;
 const ALIGN_2M: u64 = 0x40;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
+/// With `MEM_RELEASE`: joins adjacent placeholders (Windows 10 1803+; not in
+/// windows-sys' memory module).
+const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 /// The last address bit the GPU's by-address directory reaches
 /// (`victory_shader::emit::MEMORY_PAGES` = 2^21 pages of 64 KiB = 128 GiB).
 /// Title memory above it is read as 0 by shaders that reach it by address.
@@ -760,9 +763,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
-    // For hosts that cannot be asked whether memory is a placeholder (Wine).
+    // For hosts that cannot be asked whether memory is a placeholder (Wine),
+    // and for our placeholder boundary tracker (`Placeholders`).
     if !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER != 0 {
         victory_gpu::title_placeholder_reserved(at as usize, size);
+        physical().placeholders.one(at as usize, size);
     }
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {
@@ -1108,13 +1113,83 @@ struct Slice {
     index: usize,
 }
 
+/// Placeholders known to cover exactly `[start, start + len)`, by start.
+///
+/// Tracks what our reservations, unmaps, splits, and coalesces leave behind so
+/// multi-page mappings can coalesce adjacent placeholders with
+/// `MEM_COALESCE_PLACEHOLDERS` (`#2392`) without redundant splits. Beliefs are
+/// never blindly trusted: a failed replace falls back to split/join/page-by-page.
+/// Adapted from VODKA v0.6.3 (GPL-3.0-or-later).
+#[derive(Default)]
+struct Placeholders(BTreeMap<usize, usize>);
+
+impl Placeholders {
+    fn exact(&self, base: usize, len: usize) -> bool {
+        self.0.get(&base) == Some(&len)
+    }
+
+    fn starts(&self, at: usize) -> bool {
+        self.0.contains_key(&at)
+    }
+
+    fn ends(&self, at: usize) -> bool {
+        self.0
+            .range(..at)
+            .next_back()
+            .is_some_and(|(&start, &len)| start + len == at)
+    }
+
+    fn forget(&mut self, base: usize, len: usize) {
+        let end = base.saturating_add(len);
+        if let Some((&at, &size)) = self.0.range(..base).next_back()
+            && at.saturating_add(size) > base
+        {
+            self.0.remove(&at);
+        }
+        let inside: Vec<usize> = self.0.range(base..end).map(|(&at, _)| at).collect();
+        for at in inside {
+            self.0.remove(&at);
+        }
+    }
+
+    fn one(&mut self, base: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        self.forget(base, len);
+        self.0.insert(base, len);
+    }
+
+    fn split(&mut self, base: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let end = base.saturating_add(len);
+        let holder = self
+            .0
+            .range(..=base)
+            .next_back()
+            .map(|(&at, &size)| (at, at.saturating_add(size)))
+            .filter(|&(_, past)| past >= end);
+        self.one(base, len);
+        if let Some((at, past)) = holder {
+            if at < base {
+                self.0.insert(at, base - at);
+            }
+            if past > end {
+                self.0.insert(end, past - end);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Physical {
     /// Mapped views by address: their length and what they show.
     views: BTreeMap<usize, (usize, Slice)>,
-    /// Placeholders that are some view's own, left by its unmapping: address
-    /// and length. The title may have joined one with others since.
-    holes: HashMap<usize, usize>,
+    /// Placeholders known to cover exact address ranges (for lean splits and
+    /// `MEM_COALESCE_PLACEHOLDERS` multi-page coalescing).
+    placeholders: Placeholders,
 }
 
 impl Physical {
@@ -2179,11 +2254,11 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     shown_mut().forget(op.at, size, &slice);
                 }
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
-                physical.holes.remove(&op.at);
+                physical.placeholders.forget(op.at, PAGE);
                 if unlazy(op.at) {
                     count(Soft::Gone, 1);
                     if op.slice.is_none() {
-                        physical.holes.insert(op.at, PAGE);
+                        physical.placeholders.one(op.at, PAGE);
                     }
                     op.own = lean();
                 } else {
@@ -2199,13 +2274,18 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         if op.had {
             continue;
         }
-        op.own = physical.holes.remove(&op.at) == Some(PAGE) && lean();
-        if op.slice.is_some() && !op.own {
-            // Cut out of a larger placeholder here, not side by side: a
-            // thread that maps a piece while others cut the same one can
-            // fail.
-            split(op.at, PAGE);
-            op.own = true;
+        op.own = physical.placeholders.exact(op.at, PAGE) && lean();
+        if op.slice.is_some() {
+            if !op.own {
+                // Cut out of a larger placeholder here, not side by side: a
+                // thread that maps a piece while others cut the same one can
+                // fail.
+                if split(op.at, PAGE) {
+                    physical.placeholders.split(op.at, PAGE);
+                }
+                op.own = true;
+            }
+            physical.placeholders.forget(op.at, PAGE);
         }
     }
     let done = pool::all(ops);
@@ -2220,7 +2300,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 physical.views.insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
-                physical.holes.insert(op.at, PAGE);
+                physical.placeholders.one(op.at, PAGE);
             }
             _ => ok &= done,
         }
@@ -2349,11 +2429,114 @@ mod pool {
     }
 }
 
-/// Maps `slice` and the slices after it over `[base, base + len)`, which
-/// must lie in one placeholder.
+/// Joins the placeholders `[base, base + len)` lies over into a single
+/// placeholder of exactly that range using `MEM_COALESCE_PLACEHOLDERS`
+/// (Windows 10 1803+, `#2392`).
+fn join(physical: &mut Physical, base: usize, len: usize) -> bool {
+    if physical.placeholders.exact(base, len) {
+        return true;
+    }
+    let known = [
+        physical.placeholders.starts(base),
+        physical.placeholders.ends(base + len),
+    ];
+    join_split(physical, base, len, known)
+        || (known != [false; 2] && join_split(physical, base, len, [false; 2]))
+}
+
+/// [`join`] splitting the first and last page out of enclosing placeholders,
+/// except at endpoints already known to be placeholder boundaries (`spared`).
+fn join_split(physical: &mut Physical, base: usize, len: usize, spared: [bool; 2]) -> bool {
+    for (edge, spared) in [base, base + len - PAGE].into_iter().zip(spared) {
+        if spared {
+            continue;
+        }
+        if split(edge, PAGE) {
+            physical.placeholders.split(edge, PAGE);
+        }
+    }
+    // SAFETY: joins adjacent placeholders over `[base, base + len)`; fails
+    // harmlessly and changes nothing if the range is not adjacent placeholders.
+    let joined = counted(Call::Split, || unsafe {
+        VirtualFree(
+            base as *mut c_void,
+            len,
+            MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
+        ) != 0
+    });
+    if joined {
+        physical.placeholders.one(base, len);
+    }
+    joined
+}
+
+/// Maps `slice` and the slices after it over `[base, base + len)`, coalescing
+/// split placeholders via `MEM_COALESCE_PLACEHOLDERS` and falling back to
+/// page-by-page mapping if coalescing fails (`#2392`).
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
-    let own = physical.holes.remove(&base) == Some(len) && lean();
-    if !show(base, len, &slice, own) {
+    let map_view = || {
+        // SAFETY: maps the section over an exact placeholder; acts only on one.
+        counted(Call::Map, || unsafe {
+            MapViewOfFile3(
+                slice.section.handle,
+                GetCurrentProcess(),
+                base as *const c_void,
+                (slice.index * PAGE) as u64,
+                len,
+                MEM_REPLACE_PLACEHOLDER,
+                PAGE_READWRITE,
+                std::ptr::null_mut(),
+                0,
+            )
+        })
+    };
+
+    let mut view = MEMORY_MAPPED_VIEW_ADDRESS {
+        Value: std::ptr::null_mut(),
+    };
+    if lean() && physical.placeholders.exact(base, len) {
+        view = map_view();
+        if view.Value as usize != base {
+            physical.placeholders.forget(base, len);
+        }
+    }
+    if view.Value as usize != base {
+        if split(base, len) {
+            physical.placeholders.split(base, len);
+        }
+        view = map_view();
+    }
+    // A multi-page range may span multiple previously split placeholders
+    // (unmapped individually); coalesce them into one placeholder and retry.
+    if view.Value as usize != base && len > PAGE && join(physical, base, len) {
+        view = map_view();
+    }
+    // If coalescing still did not succeed (e.g. partial range), fall back to
+    // page-by-page mapping so each page replaces its own placeholder cleanly.
+    if view.Value as usize != base && len > PAGE {
+        return (0..len / PAGE).all(|k| {
+            let page_slice = Slice {
+                index: slice.index + k,
+                section: slice.section.clone(),
+            };
+            map(physical, base + k * PAGE, PAGE, page_slice)
+        });
+    }
+    if view.Value as usize != base {
+        tracing::warn!(
+            address = format_args!("{base:#x}"),
+            len,
+            error = %std::io::Error::last_os_error(),
+            "mapping physical pages failed (not a placeholder?)"
+        );
+        return false;
+    }
+    physical.placeholders.forget(base, len);
+    if !slice.section.commit_shown(slice.index, base, len) {
+        // SAFETY: the view just mapped, back to a placeholder.
+        if unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) } != 0 {
+            physical.placeholders.one(base, len);
+        }
         return false;
     }
     // Noted before the GPU side is told: bytes DirectStorage put in earlier,
@@ -2363,22 +2546,28 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     // New contents, read-write: the GPU side's copies no longer guard it.
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
-    victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    victory_gpu::title_memory_view(
+        base,
+        len,
+        slice.section.handle as usize,
+        (slice.index * PAGE) as u64,
+    );
     physical.views.insert(base, (len, slice));
     true
 }
 
-/// Cuts `[base, base + len)` out of the placeholder it is in (which fails
-/// harmlessly when the range is the whole placeholder).
-fn split(base: usize, len: usize) {
+/// Cuts `[base, base + len)` out of the placeholder it is in (returning whether
+/// a split occurred; fails harmlessly when the range is already one placeholder
+/// or spans several).
+fn split(base: usize, len: usize) -> bool {
     // SAFETY: acts only on a placeholder.
     counted(Call::Split, || unsafe {
         VirtualFree(
             base as *mut c_void,
             len,
             MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER,
-        )
-    });
+        ) != 0
+    })
 }
 
 /// The system calls of [`map`]; `own`: the placeholder at `base` is `len`
@@ -2516,9 +2705,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         victory_gpu::title_memory_unmapping(at, size);
         if unlazy(at) {
             count(Soft::Gone, 1);
-            if at >= base && at + size <= end {
-                physical.holes.insert(at, size);
-            }
+            physical.placeholders.one(at, size);
             if at < base {
                 map_lazy(physical, at, base - at, slice.clone(), None);
             }
@@ -2538,8 +2725,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
-        if gone != 0 && at >= base && at + size <= end {
-            physical.holes.insert(at, size);
+        if gone != 0 {
+            physical.placeholders.one(at, size);
         }
         if at < base {
             map(physical, at, base - at, slice.clone());
@@ -2659,13 +2846,19 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     if slice.section.window(slice.index, len / PAGE).is_none() {
         return map(physical, base, len, slice);
     }
-    let own = physical.holes.remove(&base) == Some(len);
+    let own = physical.placeholders.exact(base, len);
     if !own {
-        split(base, len);
+        if split(base, len) {
+            physical.placeholders.split(base, len);
+        }
+        if !one_placeholder_there(base, len) && len > PAGE {
+            join(physical, base, len);
+        }
         if !one_placeholder_there(base, len) {
             return map(physical, base, len, slice);
         }
     }
+    physical.placeholders.forget(base, len);
     lazy_at(base, len, true);
     match LAZY.write().unwrap_or_else(|e| e.into_inner()).insert(base, (len, slice.clone())) {
         Some((before, _)) => lazy_at(base, before, false),
@@ -2920,7 +3113,6 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
-    const MEM_COALESCE_PLACEHOLDERS: u32 = 1;
     materialize_for(address as usize, size, Touch::TitleCall);
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
@@ -2929,12 +3121,25 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     }
     // SAFETY: the title's own arguments.
     let ok = unsafe { VirtualFree(address, size, kind) };
-    if ok != 0
-        && kind & MEM_COALESCE_PLACEHOLDERS != 0
-        && let Some((page_at, page_size)) = page_aligned_range(address as usize, size)
-    {
-        protection_freed(page_at, page_size);
-        victory_gpu::title_memory_gpu_writable(page_at, page_size);
+    if ok != 0 {
+        let base = address as usize;
+        if kind & MEM_COALESCE_PLACEHOLDERS != 0 {
+            if size > 0 {
+                physical().placeholders.one(base, size);
+            }
+            if let Some((page_at, page_size)) = page_aligned_range(base, size) {
+                protection_freed(page_at, page_size);
+                victory_gpu::title_memory_gpu_writable(page_at, page_size);
+            }
+        } else if kind & MEM_PRESERVE_PLACEHOLDER != 0 {
+            if size > 0 {
+                physical().placeholders.split(base, size);
+            }
+        } else if size > 0 {
+            physical().placeholders.forget(base, size);
+        } else {
+            physical().placeholders.0.remove(&base);
+        }
     }
     ok
 }
@@ -3781,5 +3986,54 @@ mod tests {
             vec![(base as u64, base as u64 + 0x100, c::UNKNOWN)]
         );
         assert_eq!(memory_protection_at(base as u64), None);
+    }
+
+    /// Regression test for `#2392`: mapping a multi-page run over an address
+    /// range whose placeholders were previously split by individual single-page
+    /// map/unmap calls must coalesce via `MEM_COALESCE_PLACEHOLDERS` and succeed.
+    #[test]
+    fn multi_page_map_coalesces_previously_split_placeholders() {
+        let pages = allocate(4);
+        let base = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            6 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!base.is_null());
+        let at = |k: usize| base.wrapping_byte_add(k * PAGE);
+
+        // Split pages 1..5 into four separate 64 KiB placeholders by mapping
+        // and unmapping each one individually.
+        for (i, &page) in pages.iter().enumerate() {
+            let addr = at(1 + i);
+            assert_eq!(XMemMapPhysicalPages(addr, 1, &page), addr);
+            // SAFETY: mapped read-write.
+            unsafe { addr.cast::<u8>().write((0x30 + i) as u8) };
+        }
+        for i in 0..4 {
+            let addr = at(1 + i);
+            assert_eq!(XMemMapPhysicalPages(addr, 1, std::ptr::null()), addr);
+            assert_eq!(query(addr).host.State, MEM_RESERVE);
+        }
+
+        // Now map all 4 consecutive pages in one multi-page call across the
+        // 4 separate placeholders (with adjacent unsplit placeholders on both sides).
+        let span = at(1);
+        assert_eq!(
+            XMemMapPhysicalPages(span, 4, pages.as_ptr()),
+            span,
+            "multi-page MapViewOfFile3 over split placeholders must coalesce and succeed"
+        );
+        for i in 0..4 {
+            let addr = at(1 + i);
+            assert_eq!(query(addr).host.State, MEM_COMMIT);
+            // SAFETY: mapped read-write.
+            assert_eq!(unsafe { addr.cast::<u8>().read() }, (0x30 + i) as u8);
+        }
+
+        assert_eq!(XMemMapPhysicalPages(span, 4, std::ptr::null()), span);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 }

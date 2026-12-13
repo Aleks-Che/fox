@@ -29,13 +29,52 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::descriptor::RtvRecord;
 use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
+
+/// Calls COM `IUnknown::AddRef` (vtable slot 1) on a non-null object pointer.
+///
+/// Ported from VODKA (`larp-gpu/src/list/thin.rs`, GPL-3.0-or-later).
+///
+/// # Safety
+/// `ptr` must be null or point to a live COM `Object` whose vtable slot 1 is `AddRef`.
+#[inline]
+unsafe fn com_add_ref(ptr: This) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: every console/host COM object starts with a vtable pointer whose
+    // slot 1 is `extern "system" fn(This) -> u32` (`AddRef`).
+    let vtable = unsafe { (*ptr).table() };
+    let add_ref: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*vtable.add(1)) };
+    add_ref(ptr);
+}
+
+/// Calls COM `IUnknown::Release` (vtable slot 2) on a non-null object pointer.
+///
+/// # Safety
+/// `ptr` must match a prior [`com_add_ref`] call on a live COM `Object`.
+#[inline]
+unsafe fn com_release(ptr: This) {
+    if ptr.is_null() {
+        return;
+    }
+    let vtable = unsafe { (*ptr).table() };
+    let release: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*vtable.add(2)) };
+    release(ptr);
+}
+
+fn release_refs(refs: Vec<usize>) {
+    for ptr in refs {
+        // SAFETY: every entry came from `Front::retain`, which called `com_add_ref`.
+        unsafe { com_release(ptr as This) };
+    }
+}
 
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 1024;
@@ -85,6 +124,13 @@ pub(crate) fn wanted() -> bool {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    /// COM objects (`Pipeline`, `Resource`, `Heap`, `Signature`, ...) referenced
+    /// by `words` that have been `AddRef`d on the title thread and will move
+    /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`] or [`Self::run_here`].
+    refs: Vec<usize>,
+    /// Last object retained for this recording (avoids redundant atomics on
+    /// repeated binds of the same PSO/heap).
+    last_ref: usize,
     /// Start index in `words` of the last plain op written, for `VICTORY_THIN_COALESCE`.
     last: Option<usize>,
     closed: bool,
@@ -100,6 +146,24 @@ impl Drop for Front {
 }
 
 impl Front {
+    /// Pins a COM object pointer (`Pipeline`, `Resource`, `Heap`, `Signature`, ...)
+    /// until this recording finishes translating or drops, preventing UAF on
+    /// `victory-list-*` translator threads if the title frees the object early.
+    #[inline]
+    fn retain(&mut self, ptr: This) {
+        if self.closed || self.recording.is_none() || ptr.is_null() {
+            return;
+        }
+        let addr = ptr as usize;
+        if addr == self.last_ref {
+            return;
+        }
+        // SAFETY: title is actively passing this COM pointer into a list call.
+        unsafe { com_add_ref(ptr) };
+        self.refs.push(addr);
+        self.last_ref = addr;
+    }
+
     /// Lets go of the recording there is: one never submitted is not run any
     /// further.
     fn leave(&mut self) {
@@ -111,6 +175,11 @@ impl Front {
         self.words.clear();
         self.last = None;
         self.here = false;
+        self.last_ref = 0;
+        let refs = std::mem::take(&mut self.refs);
+        if !refs.is_empty() {
+            release_refs(refs);
+        }
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -129,6 +198,7 @@ impl Front {
         self.submitted = false;
         self.here = false;
         self.bound(bakes(pipeline));
+        self.retain(pipeline);
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -161,6 +231,10 @@ impl Front {
         let Some(recording) = &self.recording else { return };
         self.last = None;
         let words = std::mem::take(&mut self.words);
+        let refs = std::mem::take(&mut self.refs);
+        if !refs.is_empty() {
+            held(&recording.inner).refs.extend(refs);
+        }
         let draw = words.first().is_some_and(|&w| {
             let op = w & 0xffff;
             op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64 || op == Plain::EXECUTE_INDIRECT as u64
@@ -217,15 +291,29 @@ impl Front {
     fn hand_over(&mut self) {
         let Some(recording) = &self.recording else { return };
         self.last = None;
-        if self.words.is_empty() {
+        if self.words.is_empty() && self.refs.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        let refs = std::mem::take(&mut self.refs);
+        if self.words.is_empty() {
+            let mut inner = held(&recording.inner);
+            if inner.closed {
+                drop(inner);
+                release_refs(refs);
+            } else {
+                inner.refs.extend(refs);
+            }
+            return;
+        }
+        let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
+            if !refs.is_empty() {
+                inner.refs.extend(refs);
+            }
             inner.handed += 1;
             !std::mem::replace(&mut inner.scheduled, true)
         };
@@ -256,8 +344,83 @@ impl Front {
     }
 }
 
-/// Streams' memory to use again.
-static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
+/// Streams' memory to use again (capped at 1,024 buffers and [`POOL_BYTES`]).
+static WORDS: Mutex<Pool> = Mutex::new(Pool::new());
+
+/// The most bytes of streams [`WORDS`] keeps: prevents unbounded RSS growth if
+/// streams temporarily grow to `16 * CHUNK` words.
+const POOL_BYTES: usize = 8 << 20;
+
+/// Streams kept to use again, at most 1,024 and [`POOL_BYTES`].
+struct Pool {
+    streams: Vec<Vec<u64>>,
+    bytes: usize,
+}
+
+impl Pool {
+    const fn new() -> Self {
+        Pool { streams: Vec::new(), bytes: 0 }
+    }
+
+    fn take(&mut self) -> Option<Vec<u64>> {
+        let s = self.streams.pop()?;
+        self.bytes -= s.capacity() * 8;
+        Some(s)
+    }
+
+    /// Keeps `s` if it fits; else it is freed.
+    fn keep(&mut self, mut s: Vec<u64>) {
+        let bytes = s.capacity() * 8;
+        if self.streams.len() < 1024 && s.capacity() <= 16 * CHUNK && self.bytes + bytes <= POOL_BYTES {
+            s.clear();
+            self.bytes += bytes;
+            self.streams.push(s);
+        }
+    }
+}
+
+/// Thread-local word-buffer cache so recording & translator threads recycle
+/// chunks without hitting the global [`WORDS`] mutex on every hand-over.
+const TLS_WORDS_MAX: usize = 8;
+const TLS_WORDS_BATCH: usize = 4;
+
+thread_local! {
+    static TLS_WORDS: std::cell::RefCell<Vec<Vec<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_word_buf() -> Vec<u64> {
+    if let Ok(Some(buf)) = TLS_WORDS.try_with(|c| c.borrow_mut().pop()) {
+        return buf;
+    }
+    let mut pulled = [const { None }; TLS_WORDS_BATCH];
+    let mut n = 0;
+    {
+        let mut pool = held(&WORDS);
+        while n < TLS_WORDS_BATCH {
+            if let Some(s) = pool.take() {
+                pulled[n] = Some(s);
+                n += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if n == 0 {
+        return Vec::with_capacity(CHUNK + 256);
+    }
+    let first = pulled[0].take().unwrap();
+    if n > 1 {
+        let _ = TLS_WORDS.try_with(|c| {
+            let mut local = c.borrow_mut();
+            for slot in &mut pulled[1..n] {
+                if let Some(s) = slot.take() {
+                    local.push(s);
+                }
+            }
+        });
+    }
+    first
+}
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
@@ -362,6 +525,11 @@ pub(crate) struct Recording {
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
+    /// Number of threads currently waiting on [`Self::moved`]; avoids calling
+    /// `Condvar::notify_all()` on every chunk when no thread is waiting.
+    waiters: AtomicU32,
+    /// Mirror of `inner.back` for lock-free reads once created.
+    back_ptr: AtomicUsize,
     moved: Condvar,
     abandoned: AtomicBool,
     /// Cumulative translation microseconds spent on this recording across chunks.
@@ -379,6 +547,9 @@ struct Inner {
     chunks: VecDeque<Vec<u64>>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
+    /// COM objects (`This`) pinned via `AddRef` for the duration of this
+    /// recording; released after `CLOSE` finishes translating or on `Drop`.
+    refs: Vec<usize>,
     /// It is among [`READY`] or being translated.
     scheduled: bool,
     /// The list of ours (0: none yet).
@@ -389,8 +560,6 @@ struct Inner {
     /// the list of ours once its stream is translated ([`Recording::flush_to`]).
     handed: u64,
     translated: u64,
-    /// Threads waiting in [`Recording::caught_up`].
-    waiters: u32,
 }
 
 impl Recording {
@@ -399,6 +568,8 @@ impl Recording {
             kind,
             inner: Mutex::default(),
             done: AtomicBool::new(false),
+            waiters: AtomicU32::new(0),
+            back_ptr: AtomicUsize::new(0),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
             elapsed_us: AtomicU64::new(0),
@@ -414,22 +585,46 @@ impl Recording {
 
     /// Waits until it is translated.
     pub(crate) fn wait(&self) {
+        if self.done() {
+            return;
+        }
+        let t0 = std::time::Instant::now();
         let mut inner = held(&self.inner);
+        self.waiters.fetch_add(1, AcqRel);
         while !self.done() {
             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
+        self.waiters.fetch_sub(1, Release);
+        crate::host::note_hitch_us(
+            crate::host::HITCH_THIN_WAIT,
+            t0.elapsed().as_micros() as u64,
+        );
     }
 
     /// Waits until stream `upto` has been translated.
     fn flush_to(&self, upto: u64) {
         let mut inner = held(&self.inner);
+        if inner.translated >= upto {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        self.waiters.fetch_add(1, AcqRel);
         while inner.translated < upto {
             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
+        self.waiters.fetch_sub(1, Release);
+        crate::host::note_hitch_us(
+            crate::host::HITCH_THIN_WAIT,
+            t0.elapsed().as_micros() as u64,
+        );
     }
 
     /// The list of ours it went to (null: it was never begun).
     pub(crate) fn back(&self) -> This {
+        let p = self.back_ptr.load(Acquire);
+        if p != 0 {
+            return p as This;
+        }
         held(&self.inner).back as This
     }
 
@@ -443,7 +638,9 @@ impl Recording {
                     return;
                 };
                 if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
+                    let b = back_list(self.kind) as usize;
+                    inner.back = b;
+                    self.back_ptr.store(b, Release);
                 }
                 (chunk, inner.back as This)
             };
@@ -456,11 +653,14 @@ impl Recording {
     fn caught_up(&self) {
         let mut inner = held(&self.inner);
         let target = inner.handed;
-        inner.waiters += 1;
+        if inner.translated >= target {
+            return;
+        }
+        self.waiters.fetch_add(1, AcqRel);
         while inner.translated < target {
             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
         }
-        inner.waiters -= 1;
+        self.waiters.fetch_sub(1, Release);
     }
 
     /// Translates `words` inline on the calling thread ([`Front::here`]).
@@ -468,7 +668,9 @@ impl Recording {
         let back = {
             let mut inner = held(&self.inner);
             if inner.back == 0 {
-                inner.back = back_list(self.kind) as usize;
+                let b = back_list(self.kind) as usize;
+                inner.back = b;
+                self.back_ptr.store(b, Release);
             }
             inner.back as This
         };
@@ -516,15 +718,21 @@ impl Recording {
         inner.kept.push(chunk);
         if handed {
             inner.translated += 1;
-            self.moved.notify_all();
         }
+        let wake = self.waiters.load(Acquire) != 0;
         if closed {
             inner.closed = true;
             let kept = std::mem::take(&mut inner.kept);
+            let refs = std::mem::take(&mut inner.refs);
             self.done.store(true, Release);
-            self.moved.notify_all();
             drop(inner);
+            if wake {
+                self.moved.notify_all();
+            }
             give_back(kept);
+            if !refs.is_empty() {
+                release_refs(refs);
+            }
             let us = self.elapsed_us.load(Relaxed);
             let calls = self.calls.load(Relaxed);
             let packed = (us << 24) | calls.min(0xFF_FFFF);
@@ -544,6 +752,11 @@ impl Recording {
             }
             STATS[2].fetch_add(1, Relaxed);
             crate::queue::line_moved();
+        } else {
+            drop(inner);
+            if handed && wake {
+                self.moved.notify_all();
+            }
         }
     }
 }
@@ -558,17 +771,43 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
-            held(&BACKS).push(inner.back);
+            const BACKS_MOST: usize = 256;
+            let keep = {
+                let mut backs = held(&BACKS);
+                (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
+            };
+            if !keep {
+                // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
+                unsafe { drop(Box::from_raw(inner.back as *mut List)) };
+            }
+        }
+        let refs = std::mem::take(&mut inner.refs);
+        if !refs.is_empty() {
+            release_refs(refs);
         }
     }
 }
 
 fn give_back(streams: Vec<Vec<u64>>) {
-    let mut words = held(&WORDS);
-    for mut s in streams {
-        if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
-            s.clear();
-            words.push(s);
+    if streams.is_empty() {
+        return;
+    }
+    let mut spill = Vec::new();
+    let kept_local = TLS_WORDS.try_with(|c| {
+        let mut local = c.borrow_mut();
+        for mut s in streams {
+            if s.capacity() <= 16 * CHUNK && local.len() < TLS_WORDS_MAX {
+                s.clear();
+                local.push(s);
+            } else {
+                spill.push(s);
+            }
+        }
+    });
+    if kept_local.is_err() || !spill.is_empty() {
+        let mut words = held(&WORDS);
+        for s in spill {
+            words.keep(s);
         }
     }
 }
@@ -596,10 +835,23 @@ fn start() {
         .and_then(|v| v.trim().parse().ok())
         .unwrap_or(default_threads)
         .clamp(1, 32);
+    let boost_prio = !matches!(
+        std::env::var("VICTORY_THIN_PRIORITY").ok().as_deref().map(str::trim),
+        Some("0" | "normal" | "off" | "NORMAL" | "OFF")
+    );
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
+            if boost_prio {
+                // SAFETY: plain call on our own translator thread.
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
+            }
             loop {
                 let recording = {
                     let mut ready = held(&READY);
@@ -619,7 +871,11 @@ fn start() {
             tracing::warn!(error = %e, "a thread less to translate lists");
         }
     }
-    tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+    tracing::info!(
+        threads,
+        priority = if boost_prio { "above_normal" } else { "normal" },
+        "list calls are written down and translated by threads of ours (VICTORY_THIN=1)"
+    );
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left
@@ -703,6 +959,9 @@ fn front<'a>(this: This) -> &'a mut Front {
 trait Word: Copy {
     fn word(self) -> u64;
     fn unword(w: u64) -> Self;
+    /// Retain any COM object pointer carried by this argument.
+    #[inline]
+    fn retain(self, _front: &mut Front) {}
 }
 macro_rules! words {
     ($($t:ty),*) => { $(impl Word for $t {
@@ -712,7 +971,21 @@ macro_rules! words {
         fn unword(w: u64) -> Self { w as $t }
     })* };
 }
-words!(u8, u32, i32, u64, This);
+words!(u8, u32, i32, u64);
+impl Word for This {
+    #[inline]
+    fn word(self) -> u64 {
+        self as u64
+    }
+    #[inline]
+    fn unword(w: u64) -> Self {
+        w as This
+    }
+    #[inline]
+    fn retain(self, front: &mut Front) {
+        front.retain(self);
+    }
+}
 impl Word for f32 {
     #[inline]
     fn word(self) -> u64 {
@@ -752,7 +1025,9 @@ macro_rules! plain {
         #[repr(u64)]
         enum Plain { $($op),* , END }
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
-            front(this).put(Plain::$op as u64, &[$(Word::word($a)),*]);
+            let f = front(this);
+            $(Word::retain($a, f);)*
+            f.put(Plain::$op as u64, &[$(Word::word($a)),*]);
         })*
         /// Whether `op` was one of them; done on `list`.
         #[inline]
@@ -925,7 +1200,16 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 }
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     if !barriers.is_null() {
-        front(this).put_with(BARRIER, &[u64::from(count)], &[bytes_of(barriers, count as usize)]);
+        let f = front(this);
+        // SAFETY: the title passes `count` barriers.
+        let slice = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        for b in slice {
+            f.retain(b.first);
+            if b.kind == 1 {
+                f.retain(b.second as This);
+            }
+        }
+        f.put_with(BARRIER, &[u64::from(count)], &[bytes_of(barriers, count as usize)]);
     }
     0
 }
@@ -939,7 +1223,11 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                 return;
             }
             super::PackedGroups::Narrow(items) => {
-                front(this).put_with(
+                let f = front(this);
+                for item in &items {
+                    f.retain(item.resource);
+                }
+                f.put_with(
                     BARRIER_GROUPS,
                     &[u64::from(items.len() as u32) | (1u64 << 63)],
                     &[bytes_of(items.as_ptr(), items.len())],
@@ -965,7 +1253,14 @@ extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
 }
 extern "system" fn heaps(this: This, count: u32, items: *const This) {
     let count = if items.is_null() { 0 } else { count };
-    front(this).put_with(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
+    let f = front(this);
+    if count > 0 {
+        // SAFETY: the title passes `count` descriptor heap pointers.
+        for &heap in unsafe { std::slice::from_raw_parts(items, count as usize) } {
+            f.retain(heap);
+        }
+    }
+    f.put_with(HEAPS, &[u64::from(count)], &[bytes_of(items, count as usize)]);
 }
 fn constants(this: This, op: u64, slot: u32, count: u32, values: *const u32, offset: u32) {
     let count = if values.is_null() { 0 } else { count };
@@ -1063,16 +1358,19 @@ extern "system" fn copy_texture_region(
     // the list reads must be this copy, so the stream is translated to it
     // before the call returns. Left to the threads, the frame the list reads
     // was the one before (the opening video stopped and went on).
-    // SAFETY: the title passes the location; plain read.
-    let video = unsafe { (*dst).resource };
-    let video = crate::resource::is_video_frame(video as crate::object::This);
-    front(this).put_with(
+    // SAFETY: checked non-null; the title passes copy locations.
+    let (dst_res, src_res) = unsafe { ((*dst).resource, (*src).resource) };
+    let video = crate::resource::is_video_frame(dst_res);
+    let f = front(this);
+    f.retain(dst_res);
+    f.retain(src_res);
+    f.put_with(
         COPY_TEXTURE,
         &[u64::from(x) | u64::from(y) << 32, u64::from(z) | u64::from(boxed) << 32],
         &[bytes_of(dst, 1), bytes_of(src, 1), bytes_of(source_box, usize::from(boxed))],
     );
     if video {
-        front(this).flush();
+        f.flush();
     }
 }
 #[allow(clippy::too_many_arguments)] // the method's own arguments
@@ -1393,5 +1691,80 @@ mod tests {
         assert_eq!((calls, closed), (1, false));
         assert_eq!((ran.load(Relaxed), dropped.load(Relaxed)), (0, 3));
         f.recording = None;
+    }
+
+    #[test]
+    fn front_retains_and_releases_com_refs_with_dedup() {
+        use std::sync::atomic::AtomicU32;
+        #[repr(C)]
+        struct DummyCom {
+            object: Object,
+            adds: AtomicU32,
+            rels: AtomicU32,
+        }
+        extern "system" fn dummy_add(this: This) -> u32 {
+            // SAFETY: test dummy object.
+            unsafe { &*this.cast::<DummyCom>() }.adds.fetch_add(1, Relaxed) + 1
+        }
+        extern "system" fn dummy_rel(this: This) -> u32 {
+            // SAFETY: test dummy object.
+            unsafe { &*this.cast::<DummyCom>() }.rels.fetch_add(1, Relaxed) + 1
+        }
+        static DUMMY_TABLE: Table<3> = Table([
+            std::ptr::null(),
+            dummy_add as *const (),
+            dummy_rel as *const (),
+        ]);
+        let a = DummyCom {
+            object: Object::new(&DUMMY_TABLE),
+            adds: AtomicU32::new(0),
+            rels: AtomicU32::new(0),
+        };
+        let b = DummyCom {
+            object: Object::new(&DUMMY_TABLE),
+            adds: AtomicU32::new(0),
+            rels: AtomicU32::new(0),
+        };
+        let pa: This = std::ptr::from_ref(&a).cast();
+        let pb: This = std::ptr::from_ref(&b).cast();
+
+        let mut f = Front::default();
+        f.recording = Some(Arc::new(Recording::new(0)));
+        // Consecutive duplicate `pa` is deduplicated by `last_ref`.
+        f.retain(pa);
+        f.retain(pa);
+        f.retain(pb);
+        f.retain(std::ptr::null());
+        assert_eq!(a.adds.load(Relaxed), 1);
+        assert_eq!(b.adds.load(Relaxed), 1);
+        // Dropping `Front` without hand-over releases retained refs.
+        f.leave();
+        assert_eq!(a.rels.load(Relaxed), 1);
+        assert_eq!(b.rels.load(Relaxed), 1);
+
+        // Handed-over refs move into `Recording::inner.refs` and release when
+        // `Recording` drops (or closes).
+        let rec = Arc::new(Recording::new(0));
+        f.recording = Some(rec.clone());
+        f.retain(pa);
+        f.put(Plain::TOPOLOGY as u64, &[4]);
+        let refs = std::mem::take(&mut f.refs);
+        held(&rec.inner).refs.extend(refs);
+        f.words.clear();
+        f.recording = None;
+        assert_eq!(a.adds.load(Relaxed), 2);
+        assert_eq!(a.rels.load(Relaxed), 1);
+        drop(rec);
+        assert_eq!(a.rels.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn word_pool_enforces_byte_cap() {
+        let mut pool = Pool::new();
+        for _ in 0..2000 {
+            pool.keep(Vec::with_capacity(CHUNK + 256));
+        }
+        assert!(pool.bytes <= POOL_BYTES);
+        assert!(pool.streams.len() <= 1024);
     }
 }

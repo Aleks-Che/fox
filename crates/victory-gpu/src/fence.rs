@@ -3,10 +3,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
-use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
+use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 pub(crate) const FENCE_IIDS: [Iid; 5] = [
@@ -28,6 +28,108 @@ pub(crate) const FENCE_IIDS: [Iid; 5] = [
     PAGEABLE_IIDS[2],
 ];
 
+/// Per-thread 64-byte-aligned slot recording the `Fence` address currently in
+/// an unlocked Win32 `SetEvent` section (`0` when idle). Each thread writes
+/// only its own slot, avoiding cross-core cache-line contention on the fast
+/// path while letting rare rewinds (`set(new < prev)`) drain in-flight signals
+/// targeting the same fence.
+///
+/// Ported from VODKA (`larp-gpu/src/fence.rs`, GPL-3.0-or-later).
+#[repr(align(64))]
+struct ThreadSlot {
+    active_fence: AtomicUsize,
+}
+
+/// Global registry of live thread slots. Strict leaf lock (`waiters -> SIGNAL_SLOTS`).
+static SIGNAL_SLOTS: Mutex<Vec<Arc<ThreadSlot>>> = Mutex::new(Vec::new());
+
+struct ThreadSlotHandle(Arc<ThreadSlot>);
+
+impl ThreadSlotHandle {
+    fn new() -> Self {
+        let slot = Arc::new(ThreadSlot {
+            active_fence: AtomicUsize::new(0),
+        });
+        SIGNAL_SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::clone(&slot));
+        Self(slot)
+    }
+}
+
+impl Drop for ThreadSlotHandle {
+    fn drop(&mut self) {
+        self.0.active_fence.store(0, Ordering::Release);
+        let mut slots = SIGNAL_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots.retain(|s| !Arc::ptr_eq(s, &self.0));
+    }
+}
+
+thread_local! {
+    static SIGNAL_SLOT: ThreadSlotHandle = ThreadSlotHandle::new();
+}
+
+/// Runs `f` while this thread's private `ThreadSlot` pins `fence`.
+/// Returns `None` if thread-local storage is already tearing down, in which
+/// case callers fall back to signaling under `Fence::waiters`.
+#[inline]
+fn with_signal_guard<R>(fence: &Fence, f: impl FnOnce() -> R) -> Option<R> {
+    struct Reset<'a> {
+        slot: &'a ThreadSlot,
+        prev: usize,
+    }
+    impl Drop for Reset<'_> {
+        #[inline]
+        fn drop(&mut self) {
+            self.slot.active_fence.store(self.prev, Ordering::Release);
+        }
+    }
+
+    let fence_addr = std::ptr::from_ref(fence) as usize;
+    SIGNAL_SLOT
+        .try_with(|handle| {
+            let slot: &ThreadSlot = &handle.0;
+            let prev = slot.active_fence.swap(fence_addr, Ordering::SeqCst);
+            let _reset = Reset { slot, prev };
+            f()
+        })
+        .ok()
+}
+
+/// Panic-safe guard advancing `Fence::rewind_seq` from odd back to even before
+/// `Fence::waiters` is unlocked.
+struct RewindClearGuard<'a>(&'a AtomicU64);
+
+impl Drop for RewindClearGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Waits for every thread currently executing an unlocked `SetEvent` section
+/// for `fence` to finish before a rewind lowers `Fence::value`.
+#[cold]
+#[inline(never)]
+fn drain_active_signals(fence: &Fence) {
+    let fence_addr = std::ptr::from_ref(fence) as usize;
+    let slots: Vec<Arc<ThreadSlot>> = {
+        let guard = SIGNAL_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    };
+    for slot in &slots {
+        let mut spins = 0u32;
+        while slot.active_fence.load(Ordering::SeqCst) == fence_addr {
+            if spins < 64 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
 #[repr(C)]
 struct Fence {
     object: Object,
@@ -35,9 +137,60 @@ struct Fence {
     /// address.
     value: AtomicU64,
     flags: u32,
+    /// Even during normal monotonic operation; odd while a rare D3D12 fence
+    /// rewind (`set(new < prev)`) is draining in-flight signals under
+    /// `waiters`. Monotonic `set()` calls never write to this field.
+    rewind_seq: AtomicU64,
     /// Events to set once the value reaches theirs (handles as integers), plus
     /// registration time for frame-rate wait telemetry.
+    /// Strict leaf lock with respect to Win32 `SetEvent` (which runs unlocked
+    /// unless TLS is already tearing down).
     waiters: Mutex<Vec<(u64, usize, std::time::Instant)>>,
+    /// Signalled whenever [`set`] publishes a new fence value so null-event
+    /// blocking callers of `SetEventOnCompletion` wake without lost signals.
+    changed: Condvar,
+}
+
+/// Owned COM reference to a [`Fence`], preventing use-after-free when a queue,
+/// async submit lane, or late flight holds a `Wait` or `Signal` after the title
+/// releases its own reference (#3033).
+///
+/// Ported from VODKA (`larp-gpu/src/fence.rs`, GPL-3.0-or-later).
+#[cfg(windows)]
+pub(crate) struct FenceRef(usize);
+
+#[cfg(windows)]
+impl FenceRef {
+    pub(crate) fn new(this: This) -> Self {
+        debug_assert!(!this.is_null());
+        object::add_ref(this);
+        Self(this as usize)
+    }
+
+    #[inline]
+    pub(crate) fn as_this(&self) -> This {
+        self.0 as This
+    }
+
+    #[inline]
+    pub(crate) fn addr(&self) -> usize {
+        self.0
+    }
+}
+
+#[cfg(windows)]
+impl Clone for FenceRef {
+    fn clone(&self) -> Self {
+        object::add_ref(self.as_this());
+        Self(self.0)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FenceRef {
+    fn drop(&mut self) {
+        release(self.as_this());
+    }
 }
 
 /// Since the last frame-rate line: fence events registered while not yet
@@ -79,7 +232,9 @@ pub(crate) extern "system" fn create(
         object: Object::new(&FUNCTIONS),
         value: AtomicU64::new(initial),
         flags,
+        rewind_seq: AtomicU64::new(0),
         waiters: Mutex::new(Vec::new()),
+        changed: Condvar::new(),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -115,63 +270,106 @@ extern "system" fn completed_called(this: This) -> u64 {
     crate::timeline::polled(this as usize, value);
     value
 }
+
+impl Fence {
+    /// Blocks until `self.value` reaches at least `value` (`SetEventOnCompletion`
+    /// with a null event handle), checking for device removal on 25 ms slices so
+    /// a lost device never deadlocks the caller.
+    fn wait_null_event_with(&self, value: u64, settle: impl FnOnce()) -> HRESULT {
+        let seq0 = self.rewind_seq.load(Ordering::Acquire);
+        if (seq0 & 1) == 0 && self.value.load(Ordering::Acquire) >= value
+            && self.rewind_seq.load(Ordering::Acquire) == seq0
+            && self.value.load(Ordering::Acquire) >= value
+        {
+            return S_OK;
+        }
+        if (seq0 & 1) != 0 || self.rewind_seq.load(Ordering::Acquire) != seq0 {
+            let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            if self.value.load(Ordering::Acquire) >= value {
+                return S_OK;
+            }
+            drop(waiters);
+        }
+        settle();
+        let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.value.load(Ordering::Acquire) >= value {
+                return S_OK;
+            }
+            #[cfg(windows)]
+            if let Some(hr) = crate::host::device_removed_reason() {
+                tracing::warn!(
+                    value,
+                    hr = format_args!("{hr:#x}"),
+                    "blocking fence wait aborted: host device removed"
+                );
+                return hr;
+            }
+            let (guard, timeout) = self
+                .changed
+                .wait_timeout(waiters, std::time::Duration::from_millis(25))
+                .unwrap_or_else(|e| e.into_inner());
+            waiters = guard;
+            if timeout.timed_out() {
+                drop(waiters);
+                #[cfg(windows)]
+                crate::queue::release_held(false);
+                waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+}
+
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let fence = fence(this);
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::timeline::told("an event asked for", this as usize, value);
+    if event.is_null() {
+        return fence.wait_null_event_with(value, || {
+            // With submissions sent to the card and not waited for
+            // (`crate::host::late`) the signal may be behind them: settle
+            // them without holding `fence.waiters` before blocking.
+            #[cfg(windows)]
+            if crate::host::late() {
+                crate::queue::before_sync();
+                crate::host::settle_for_fence();
+            }
+        });
+    }
+    // Lock-free fast path when no rewind is in progress and `fence.value` has
+    // already reached `value`.
+    let seq0 = fence.rewind_seq.load(Ordering::Acquire);
+    if (seq0 & 1) == 0 && fence.value.load(Ordering::Acquire) >= value {
+        let signaled = with_signal_guard(fence, || {
+            let seq1 = fence.rewind_seq.load(Ordering::SeqCst);
+            if (seq1 & 1) == 0 && fence.value.load(Ordering::Acquire) >= value {
+                set_event(event as usize);
+                true
+            } else {
+                false
+            }
+        });
+        if signaled == Some(true) {
+            return S_OK;
+        }
+    }
+    let mut waiters = Some(fence.waiters.lock().unwrap_or_else(|e| e.into_inner()));
     if fence.value.load(Ordering::Acquire) >= value {
-        if !event.is_null() {
+        let signaled_unlocked = with_signal_guard(fence, || {
+            drop(waiters.take());
+            set_event(event as usize);
+        })
+        .is_some();
+        if !signaled_unlocked {
+            // Thread-local storage is tearing down; `waiters` is still held.
             set_event(event as usize);
         }
         return S_OK;
     }
-    #[cfg(all(windows, feature = "diagnostics"))]
-    crate::timeline::told("an event asked for", this as usize, value);
-    if event.is_null() {
-        // With submissions sent to the card and not waited for
-        // (`crate::host::late`) the signal may be behind them: they are
-        // settled, which sets it.
-        #[cfg(windows)]
-        if crate::host::late() {
-            drop(waiters);
-            crate::queue::before_sync();
-            crate::host::settle_for_fence();
-            if fence.value.load(Ordering::Acquire) >= value {
-                return S_OK;
-            }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-            loop {
-                let current = fence.value.load(Ordering::Acquire);
-                if current >= value {
-                    return S_OK;
-                }
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let ms = (deadline - now).as_millis().min(10) as u32;
-                // SAFETY: wait on the atomic u64 until woken by WakeByAddressAll or timeout.
-                unsafe {
-                    windows_sys::Win32::System::Threading::WaitOnAddress(
-                        (&raw const fence.value).cast(),
-                        (&raw const current).cast(),
-                        size_of::<u64>(),
-                        ms.max(1),
-                    );
-                }
-                crate::queue::release_held(false);
-            }
-            if fence.value.load(Ordering::Acquire) >= value {
-                return S_OK;
-            }
-            tracing::warn!(value, "blocking fence wait timed out");
-            return E_NOTIMPL;
-        }
-        // shortcut: a null event means "block until reached"; nothing can
-        // reach it while no GPU work runs, so fail instead of hanging.
-        tracing::warn!(value, "blocking fence wait not implemented");
-        return E_NOTIMPL;
-    }
-    waiters.push((value, event as usize, std::time::Instant::now()));
+    waiters
+        .as_mut()
+        .unwrap()
+        .push((value, event as usize, std::time::Instant::now()));
     S_OK
 }
 /// Moves the fence to `value` and sets the events that waited for it.
@@ -179,20 +377,65 @@ pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("a fence set", this as usize, value);
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    fence.value.store(value, Ordering::Release);
-    waiters.retain(|&(wanted, event, since)| {
-        let reached = wanted <= value;
-        if reached {
-            let us = since.elapsed().as_micros() as u64;
-            WAIT_STATS[0].fetch_add(1, Ordering::Relaxed);
-            WAIT_STATS[1].fetch_add(us, Ordering::Relaxed);
-            WAIT_STATS[2].fetch_max(us, Ordering::Relaxed);
-            set_event(event);
+    let mut inline = [(0usize, std::time::Instant::now()); 8];
+    let mut inline_len = 0usize;
+    let mut overflow: Vec<(usize, std::time::Instant)> = Vec::new();
+    {
+        let mut waiters = Some(fence.waiters.lock().unwrap_or_else(|e| e.into_inner()));
+        let prev = fence.value.load(Ordering::Relaxed);
+        let clear_rewind = if value < prev {
+            // Rewind (`new < prev`): bump `rewind_seq` to odd and drain every
+            // in-flight unlocked `SetEvent` targeting this fence before
+            // lowering `value`.
+            fence.rewind_seq.fetch_add(1, Ordering::SeqCst);
+            let guard = RewindClearGuard(&fence.rewind_seq);
+            drain_active_signals(fence);
+            Some(guard)
+        } else {
+            None
+        };
+        fence.value.store(value, Ordering::Release);
+        {
+            let list = waiters.as_mut().unwrap();
+            if !list.is_empty() {
+                list.retain(|&(wanted, event, since)| {
+                    let reached = wanted <= value;
+                    if reached {
+                        if inline_len < inline.len() {
+                            inline[inline_len] = (event, since);
+                            inline_len += 1;
+                        } else {
+                            overflow.push((event, since));
+                        }
+                    }
+                    !reached
+                });
+            }
         }
-        !reached
-    });
-    drop(waiters);
+        drop(clear_rewind);
+        if inline_len > 0 {
+            let fire = || {
+                for &(event, since) in inline[..inline_len].iter().chain(overflow.iter()) {
+                    let us = since.elapsed().as_micros() as u64;
+                    WAIT_STATS[0].fetch_add(1, Ordering::Relaxed);
+                    WAIT_STATS[1].fetch_add(us, Ordering::Relaxed);
+                    WAIT_STATS[2].fetch_max(us, Ordering::Relaxed);
+                    set_event(event);
+                }
+            };
+            let signaled_unlocked = with_signal_guard(fence, || {
+                drop(waiters.take());
+                fire();
+            })
+            .is_some();
+            if !signaled_unlocked {
+                fire();
+            }
+        }
+        drop(waiters);
+    }
+    // Wake blocking null-event waiters and guest threads polling via WaitOnAddress.
+    fence.changed.notify_all();
     #[cfg(windows)]
     // SAFETY: wake any guest thread polling/blocking via WaitOnAddress on the fence's GPU VA.
     unsafe {
@@ -259,12 +502,67 @@ mod tests {
         assert_eq!(wait(f, 5, event), S_OK, "already reached");
         // SAFETY: as above.
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
-        assert_eq!(wait(f, 9, std::ptr::null_mut()), E_NOTIMPL);
+        // Null event returns immediately when already reached.
+        assert_eq!(wait(f, 5, std::ptr::null_mut()), S_OK);
         // The title reads the value at the fence's address.
         let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f);
         // SAFETY: the fence's value.
         assert_eq!(unsafe { *(at as *const u64) }, 5);
         // SAFETY: ours.
+        unsafe { CloseHandle(event) };
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn null_event_blocks_until_fence_reaches_value() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let pinned = FenceRef::new(f);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_w = Arc::clone(&done);
+        let f_w = pinned.clone();
+        let waiter = std::thread::spawn(move || {
+            let hr = set_event_on_completion(f_w.as_this(), 9, std::ptr::null_mut());
+            done_w.store(true, Ordering::Release);
+            hr
+        });
+        set(f, 4);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!done.load(Ordering::Acquire));
+        set(f, 9);
+        assert_eq!(waiter.join().unwrap(), S_OK);
+        assert!(done.load(Ordering::Acquire));
+        // `FenceRef` keeps the fence alive even after the title releases its ref.
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 1);
+        assert_eq!(completed(pinned.as_this()), 9);
+        drop(pinned);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rewind_never_wakes_waiter_registered_after_rewind() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        // SAFETY: manual-reset Win32 event.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+
+        set(f, 9);
+        set(f, 3);
+        assert_eq!(set_event_on_completion(f, 8, event), S_OK);
+        // SAFETY: valid event.
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
+        set(f, 8);
+        // SAFETY: valid event.
+        assert_eq!(unsafe { WaitForSingleObject(event, 1000) }, WAIT_OBJECT_0);
+        // SAFETY: valid event.
         unsafe { CloseHandle(event) };
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }

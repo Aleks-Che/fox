@@ -498,6 +498,16 @@ unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
+/// Evicts a dropped [`HostHeap`]'s raw address from `MEMORY.heaps` so allocator
+/// reuse cannot alias stale `(base, made)` dynamic UAV slots onto a new heap at
+/// the same address (#1836).
+pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
+    let key = std::ptr::from_ref(host) as usize;
+    if let Some(m) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.heaps.remove(&key);
+    }
+}
+
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,

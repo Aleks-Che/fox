@@ -320,6 +320,12 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
+/// Active borderless/fullscreen display mode applied by `VICTORY_DISPLAY`:
+/// `0` = none/windowed, `1` = borderless, `2` = fullscreen.
+static DISPLAY_MODE: AtomicUsize = AtomicUsize::new(0);
+/// Window handle `apply_display` configured for borderless/fullscreen.
+static DISPLAY_HWND: AtomicUsize = AtomicUsize::new(0);
+
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
     if hwnd.is_null() {
@@ -327,6 +333,9 @@ fn hook(hwnd: HWND) {
     }
     keep_awake();
     crate::modules::theme::apply(hwnd);
+    if crate::modules::gameinput::mouse_look_active() {
+        crate::mousehook::ensure_raw_input_thread();
+    }
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
     unsafe {
@@ -384,6 +393,9 @@ unsafe fn apply_display(hwnd: HWND, fill: bool, front: bool) {
     use windows_sys::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
+    // Per-monitor DPI v2 awareness for this call so monitor and client rects
+    // are measured in physical screen pixels on DPI-scaled Windows 10/11 desktops.
+    let _dpi = victory_gpu::PerMonitorDpiAwareness::enter();
     // SAFETY: (the caller's) a window handle, checked first; out structures of
     // the sizes the calls take.
     unsafe {
@@ -411,27 +423,49 @@ unsafe fn apply_display(hwnd: HWND, fill: bool, front: bool) {
             wm::GWL_STYLE,
             (wm::WS_POPUP | wm::WS_VISIBLE | wm::WS_CLIPSIBLINGS) as isize,
         );
+        let active = front || wm::GetForegroundWindow() == hwnd;
+        let insert_after = if active { wm::HWND_TOPMOST } else { wm::HWND_NOTOPMOST };
         wm::SetWindowPos(
             hwnd,
-            std::ptr::null_mut(),
+            insert_after,
             m.left + (aw - w) / 2,
             m.top + (ah - h) / 2,
             w,
             h,
-            wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW,
+            wm::SWP_FRAMECHANGED | wm::SWP_SHOWWINDOW | if active { 0 } else { wm::SWP_NOACTIVATE },
         );
+        DISPLAY_HWND.store(hwnd as usize, Ordering::Release);
+        DISPLAY_MODE.store(if fill { 2 } else { 1 }, Ordering::Release);
         if front {
             wm::SetForegroundWindow(hwnd);
         }
     }
 }
 
+/// Promotes a borderless/fullscreen title window to `HWND_TOPMOST` while
+/// active and demotes it to `HWND_NOTOPMOST` on focus loss so Alt+Tab never
+/// traps other windows behind the game.
+fn sync_borderless_zorder(hwnd: HWND, active: bool) {
+    if DISPLAY_HWND.load(Ordering::Acquire) != hwnd as usize
+        || DISPLAY_MODE.load(Ordering::Acquire) == 0
+    {
+        return;
+    }
+    let insert_after = if active { wm::HWND_TOPMOST } else { wm::HWND_NOTOPMOST };
+    let z_only = wm::SWP_NOMOVE | wm::SWP_NOSIZE | wm::SWP_NOACTIVATE | wm::SWP_NOOWNERZORDER;
+    // SAFETY: Z-order only update on our tracked top-level title window.
+    unsafe {
+        wm::SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, z_only);
+    }
+}
+
 /// The mouse's movement comes to the title's window that is in front as raw
 /// input, for the stand-in pad's right stick (`gameinput::controls`); asked
-/// again at every activation while mouse look is active.
+/// again at every activation while mouse look is active. Skipped whenever the
+/// dedicated raw-mouse thread owns `RIDEV_INPUTSINK` registration.
 fn mouse_input(hwnd: HWND) {
     use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    if !crate::modules::gameinput::mouse_look_active() {
+    if !crate::modules::gameinput::mouse_look_active() || crate::mousehook::raw_thread_active() {
         return;
     }
     let device = RAWINPUTDEVICE {
@@ -446,7 +480,8 @@ fn mouse_input(hwnd: HWND) {
     }
 }
 
-/// Movement of the mouse from a `WM_INPUT` message.
+/// Movement of the mouse from a `WM_INPUT` message (fallback when the
+/// dedicated raw-mouse thread is disabled or unavailable).
 fn raw_mouse(lparam: LPARAM) {
     use windows_sys::Win32::UI::Input::{
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
@@ -467,12 +502,12 @@ fn raw_mouse(lparam: LPARAM) {
             && input.header.dwType == RIM_TYPEMOUSE
             && input.data.mouse.usFlags & 0x1 == 0
         {
-            crate::modules::gameinput::mouse_moved(
-                input.data.mouse.lLastX,
-                input.data.mouse.lLastY,
-            );
+            let dx = input.data.mouse.lLastX;
+            let dy = input.data.mouse.lLastY;
+            crate::modules::gameinput::mouse_moved(dx, dy);
+            crate::modules::gameinput::note_mouse_raw(dx, dy);
             // The direct 1:1 camera hook accumulates the same raw counts.
-            crate::mousehook::add_motion(input.data.mouse.lLastX, input.data.mouse.lLastY);
+            crate::mousehook::add_motion(dx, dy);
             // `VICTORY_VEHICLE_AUTO_CENTER=auto` holds the vehicle camera free
             // for 1.5 s after motion.
             crate::vehicle::note_mouse_motion();
@@ -480,14 +515,18 @@ fn raw_mouse(lparam: LPARAM) {
     }
 }
 
-/// While the title is in front and mouse look is active: keep the cursor
-/// inside the window's client area; release it otherwise.
+/// While the title is in front, mouse look is active, and the cursor is not
+/// manually unlocked (`F6`): keep the cursor inside the window's client area;
+/// release it otherwise.
 fn keep_cursor(hwnd: HWND, active: bool) {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     // SAFETY: plain calls on our window; out structures of their sizes.
     unsafe {
-        if !active || !crate::modules::gameinput::mouse_look_active() {
+        if !active
+            || !crate::modules::gameinput::mouse_look_active()
+            || crate::modules::gameinput::user_unlocked()
+        {
             wm::ClipCursor(std::ptr::null());
             return;
         }
@@ -506,29 +545,61 @@ fn keep_cursor(hwnd: HWND, active: bool) {
     }
 }
 
-/// The open world map's share of the window's mouse (`mapmouse`): while the
-/// map has the mouse the cursor is let go and its messages go to the map; when
-/// the map closes, the capture comes back. Returns `(the map has the mouse,
-/// the map took this message)`.
-fn map_mouse(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> (bool, bool) {
+/// The open world map's (`mapmouse`) or menu's (`gameinput::menumouse`) share
+/// of the window's mouse: while either has the mouse the cursor is let go and
+/// its messages go there; when UI closes, cursor capture comes back.
+/// Returns `(ui has the mouse, ui consumed this message)`.
+fn ui_mouse(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    focus_swallowed: bool,
+) -> (bool, bool) {
     static HAD: AtomicBool = AtomicBool::new(false);
     if crate::mapmouse::has_mouse() {
         let route = crate::mapmouse::route(message);
         HAD.store(true, Ordering::Relaxed);
         // SAFETY: a plain call.
         unsafe { wm::ClipCursor(std::ptr::null()) };
-        if route.to_map {
+        if !focus_swallowed && route.to_map {
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
         }
         return (true, route.to_map);
     }
+    if crate::modules::gameinput::menumouse::has_mouse() {
+        HAD.store(true, Ordering::Relaxed);
+        // SAFETY: a plain call.
+        unsafe { wm::ClipCursor(std::ptr::null()) };
+        if !focus_swallowed {
+            crate::modules::gameinput::menumouse::window_message(hwnd, message, wparam, lparam);
+        }
+        let consumed = matches!(
+            message,
+            wm::WM_MOUSEWHEEL
+                | wm::WM_LBUTTONDOWN
+                | wm::WM_LBUTTONUP
+                | wm::WM_RBUTTONDOWN
+                | wm::WM_RBUTTONUP
+                | wm::WM_MBUTTONDOWN
+                | wm::WM_MBUTTONUP
+                | wm::WM_XBUTTONDOWN
+                | wm::WM_XBUTTONUP
+        );
+        return (true, consumed);
+    }
     if HAD.swap(false, Ordering::Relaxed) {
-        // The map closed: the cursor goes back inside the window, hidden.
+        // The map / menu closed: restore cursor capture and hiding unless F6 unlocked.
         // SAFETY: a plain query.
         let front = unsafe { wm::GetForegroundWindow() } == hwnd;
         keep_cursor(hwnd, front);
-        // SAFETY: a plain call.
-        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        if front
+            && crate::modules::gameinput::mouse_look_active()
+            && !crate::modules::gameinput::user_unlocked()
+        {
+            // SAFETY: a plain call.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        }
     }
     (false, false)
 }
@@ -539,64 +610,6 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let (map_has_mouse, map_took) = map_mouse(hwnd, message, wparam, lparam);
-    match message {
-        wm::WM_INPUT if crate::modules::gameinput::mouse_look_active() && !map_has_mouse => {
-            raw_mouse(lparam)
-        }
-        // (The low word: WA_INACTIVE is 0.)
-        wm::WM_ACTIVATE => {
-            let active = wparam & 0xFFFF != 0;
-            if active {
-                mouse_input(hwnd);
-                display_later(hwnd);
-            } else {
-                // No button-up messages are coming: the map's presses are over.
-                crate::mapmouse::on_focus_lost();
-            }
-            if crate::modules::gameinput::mouse_look_active() && !map_has_mouse {
-                keep_cursor(hwnd, active);
-            }
-        }
-        wm::WM_SIZE | wm::WM_MOVE
-            if crate::modules::gameinput::mouse_look_active() && !map_has_mouse =>
-        {
-            // SAFETY: a plain query.
-            let front = unsafe { wm::GetForegroundWindow() } == hwnd;
-            keep_cursor(hwnd, front);
-        }
-        // No cursor over the picture while mouse look turns the camera.
-        wm::WM_SETCURSOR
-            if lparam & 0xFFFF == wm::HTCLIENT as isize
-                && crate::modules::gameinput::mouse_look_active()
-                && !map_has_mouse =>
-        {
-            // SAFETY: a plain call.
-            unsafe { wm::SetCursor(std::ptr::null_mut()) };
-            return 1;
-        }
-        // The wheel steps the weapon / radio D-pad while mouse look is active
-        // (the open map takes the wheel for its zoom instead).
-        wm::WM_MOUSEWHEEL
-            if crate::modules::gameinput::mouse_look_active() && !map_took =>
-        {
-            let delta = ((wparam >> 16) as u16) as i16;
-            crate::modules::gameinput::mouse_wheel(i32::from(delta));
-        }
-        // F7 (not a key repeat): toggle the first-person view while its hook is in.
-        wm::WM_KEYDOWN if wparam == 0x76 && lparam & (1 << 30) == 0 => {
-            crate::firstperson::toggle();
-        }
-        // F8 (not a key repeat): cycle the vehicle camera auto-center while hooked.
-        wm::WM_KEYDOWN if wparam == 0x77 && lparam & (1 << 30) == 0 => {
-            if crate::vehicle::auto_center_hook_active() {
-                crate::vehicle::cycle_auto_center();
-            }
-        }
-        // The system dark/light theme changed: re-apply the title bar theme.
-        wm::WM_SETTINGCHANGE => crate::modules::theme::apply_for_setting(hwnd, lparam),
-        _ => {}
-    }
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -612,10 +625,160 @@ extern "system" fn window_proc(
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
         return 0;
     }
+    // `VICTORY_HIDE_PAD_CURSOR=1`: synthetic `WM_SETCURSOR` hiding on pad use.
+    if let Some(handled) =
+        crate::modules::gameinput::handle_pad_cursor_message(hwnd, message, lparam)
+    {
+        return handled;
+    }
+    let focus_swallowed = crate::modules::gameinput::handle_focus_click(message, wparam, lparam);
+    let (ui_has_mouse, ui_took) = ui_mouse(hwnd, message, wparam, lparam, focus_swallowed);
+    let look_active = crate::modules::gameinput::mouse_look_active();
+    let unlocked = crate::modules::gameinput::user_unlocked();
+    if !focus_swallowed
+        && matches!(
+            message,
+            wm::WM_LBUTTONDOWN
+                | wm::WM_RBUTTONDOWN
+                | wm::WM_MBUTTONDOWN
+                | wm::WM_XBUTTONDOWN
+                | wm::WM_MOUSEWHEEL
+        )
+    {
+        crate::modules::gameinput::note_input(crate::modules::gameinput::LastInput::KeyboardMouse);
+    }
+    match message {
+        wm::WM_INPUT
+            if look_active && !ui_has_mouse && !crate::mousehook::raw_thread_active() =>
+        {
+            raw_mouse(lparam)
+        }
+        // (The low word: WA_INACTIVE is 0.)
+        wm::WM_ACTIVATE => {
+            let active = wparam & 0xFFFF != 0;
+            sync_borderless_zorder(hwnd, active);
+            if active {
+                victory_gpu::streamline::notify_focus_gained();
+                if look_active {
+                    crate::mousehook::ensure_raw_input_thread();
+                }
+                mouse_input(hwnd);
+                display_later(hwnd);
+            } else {
+                // No button-up messages are coming: clear latched / map / menu / motion state.
+                crate::mapmouse::on_focus_lost();
+                crate::modules::gameinput::on_focus_lost();
+            }
+            if look_active && !ui_has_mouse {
+                keep_cursor(hwnd, active);
+            }
+        }
+        wm::WM_KILLFOCUS => {
+            crate::mapmouse::on_focus_lost();
+            crate::modules::gameinput::on_focus_lost();
+        }
+        wm::WM_DISPLAYCHANGE | wm::WM_DPICHANGED => {
+            if DISPLAY_HWND.load(Ordering::Acquire) == hwnd as usize {
+                let mode = DISPLAY_MODE.load(Ordering::Acquire);
+                if mode != 0 {
+                    // SAFETY: `hwnd` is our tracked top-level title window.
+                    unsafe { apply_display(hwnd, mode == 2, false) };
+                }
+            }
+            if look_active && !ui_has_mouse {
+                // SAFETY: a plain query.
+                let front = unsafe { wm::GetForegroundWindow() } == hwnd;
+                keep_cursor(hwnd, front);
+            }
+        }
+        wm::WM_SIZE | wm::WM_MOVE if look_active && !ui_has_mouse => {
+            // SAFETY: a plain query.
+            let front = unsafe { wm::GetForegroundWindow() } == hwnd;
+            keep_cursor(hwnd, front);
+        }
+        // Cursor visibility over the client area: show arrow in UI/menus or when
+        // unlocked (`F6`), hide while mouse look owns the camera.
+        wm::WM_SETCURSOR if (lparam & 0xFFFF) as u32 == wm::HTCLIENT => {
+            if ui_has_mouse || unlocked {
+                // SAFETY: plain Win32 calls on the window thread; system arrow cursor.
+                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+                return 1;
+            }
+            if look_active {
+                // SAFETY: a plain call.
+                unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                return 1;
+            }
+        }
+        // The wheel feeds Layer 2 native weapon switching when enabled, else
+        // steps the weapon / radio D-pad (open map and menus take it first).
+        wm::WM_MOUSEWHEEL if look_active && !ui_took && !focus_swallowed => {
+            let delta = i32::from(((wparam >> 16) as u16) as i16);
+            if !crate::native_actions::note_wheel(delta) {
+                crate::modules::gameinput::mouse_wheel(delta);
+            }
+        }
+        // Live hotkeys (not key repeats).
+        wm::WM_KEYDOWN if lparam & (1 << 30) == 0 => match wparam {
+            // F5: toggle Force On-Foot mode (disables vehicle/aircraft remaps).
+            0x74 => {
+                crate::modules::gameinput::toggle_force_on_foot();
+            }
+            // F6: toggle manual cursor unlock.
+            0x75 => {
+                let now_unlocked = crate::modules::gameinput::toggle_cursor_unlock();
+                if now_unlocked {
+                    // SAFETY: plain Win32 calls on the window thread.
+                    unsafe {
+                        wm::ClipCursor(std::ptr::null());
+                        wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW));
+                    }
+                } else if look_active && !ui_has_mouse {
+                    // SAFETY: plain Win32 calls on the window thread.
+                    let front = unsafe { wm::GetForegroundWindow() } == hwnd;
+                    keep_cursor(hwnd, front);
+                    if front {
+                        // SAFETY: a plain call.
+                        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                    }
+                }
+            }
+            // F7: toggle first-person view while its hook is in.
+            0x76 => {
+                crate::firstperson::toggle();
+            }
+            // F8: cycle vehicle camera auto-center while hooked.
+            0x77 => {
+                if crate::vehicle::auto_center_hook_active() {
+                    crate::vehicle::cycle_auto_center();
+                }
+            }
+            // `[` / `]`: adjust direct camera aim sensitivity by -/+ 15%.
+            0xDB if crate::mousehook::active() && !ui_has_mouse && !unlocked => {
+                let sens = crate::mousehook::adjust_sensitivity(1.0 / 1.15);
+                tracing::info!(aim_sensitivity = sens, "aim sensitivity decreased ([)");
+            }
+            0xDD if crate::mousehook::active() && !ui_has_mouse && !unlocked => {
+                let sens = crate::mousehook::adjust_sensitivity(1.15);
+                tracing::info!(aim_sensitivity = sens, "aim sensitivity increased (])");
+            }
+            _ => {}
+        },
+        // The system dark/light theme changed: re-apply the title bar theme.
+        wm::WM_SETTINGCHANGE => crate::modules::theme::apply_for_setting(hwnd, lparam),
+        _ if !focus_swallowed && !ui_has_mouse => {
+            crate::modules::gameinput::note_button(message, wparam);
+        }
+        _ => {}
+    }
     // SAFETY: the procedure `hook` stored, called the way the system would.
     unsafe {
         let title = wm::GetPropW(hwnd, TITLE_PROC);
         if message == wm::WM_NCDESTROY {
+            if DISPLAY_HWND.load(Ordering::Acquire) == hwnd as usize {
+                DISPLAY_HWND.store(0, Ordering::Release);
+                DISPLAY_MODE.store(0, Ordering::Release);
+            }
             wm::RemovePropW(hwnd, TITLE_PROC);
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
@@ -650,10 +813,13 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     let late = finish.clone();
     // Not on the calling thread: titles hand the suspend to their window
     // thread and wait for it inside the routine.
-    std::thread::spawn(move || {
-        constrain_then_suspend(&CONSTRAINED, &ROUTINES);
-        finish("title suspended");
-    });
+    let _ = std::thread::Builder::new()
+        .name("victory-suspend".into())
+        .spawn(move || {
+            crate::title_thread();
+            constrain_then_suspend(&CONSTRAINED, &ROUTINES);
+            finish("title suspended");
+        });
     std::thread::spawn(move || {
         std::thread::sleep(SUSPEND_DEADLINE);
         late("title did not finish suspending in time");

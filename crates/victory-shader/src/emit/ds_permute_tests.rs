@@ -634,6 +634,7 @@ fn ds_permute_b32_refuses_non_compute_stages() {
             inputs: Vec::new(),
             input_addr: 0,
             db_shader_control: 0,
+            cb_shader_mask: 0,
             patches: Vec::new(),
         },
         code: code.clone(),

@@ -3,8 +3,10 @@
 //! offsets or byte-pattern signatures). What may and may not be stored here
 //! is defined in docs/asset-policy.md.
 
+pub mod hooks;
 pub mod pad;
 pub mod prompts;
+pub mod settings;
 pub mod sgd5;
 
 /// A specific build of the title executable we know how to run.
@@ -16,6 +18,9 @@ pub struct KnownBuild {
     pub blake3: &'static str,
     /// Checked offsets for the button prompt hook (`VICTORY_PROMPTS`).
     pub key_prompts: prompts::HookOffsets,
+    /// Camera turn-rate clamp removal patch (`0x87_52D4`, `ja +0x326` -> 6x NOP)
+    /// for crisp DLSS/FSR/FG motion vectors during fast mouse flicks.
+    pub turn_limit: Option<hooks::Load>,
 }
 
 /// Builds we support. The Series X master 1.0.2.1 — the same build the
@@ -28,7 +33,11 @@ pub const KNOWN_BUILDS: &[KnownBuild] = &[KnownBuild {
     key_prompts: prompts::HookOffsets {
         movie_address_builder: prompts::PointerOffset(0x62f_3388),
         string_assign: prompts::CodeOffset(0xeb_ba60),
+        class_lookup: prompts::CodeOffset(0x58f_2b90),
+        // push rsi; push rdi; push rbx; sub rsp, 0x60
+        class_lookup_entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60],
     },
+    turn_limit: Some(hooks::TURN_LIMIT_1_0_2_1),
 }];
 
 /// Looks up a build by the BLAKE3 hash of its executable.

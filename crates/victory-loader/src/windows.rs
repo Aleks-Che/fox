@@ -84,6 +84,10 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
     }
+    // Pre-patch `clzero` zeroing loops into native leaf thunks before any
+    // title threads start when the host CPU lacks AMD's `CLZERO`.
+    // SAFETY: just mapped, and no title code has run.
+    unsafe { crate::console_insn::patch_clzero_loops(loaded.base(), &loaded.info) }?;
     tracing::info!(
         base = format_args!("{:#x}", loaded.base()),
         preferred = format_args!("{:#x}", loaded.info.image_base),
